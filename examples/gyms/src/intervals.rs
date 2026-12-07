@@ -8,9 +8,9 @@ use canopy::{
     layout::{Edges, Layout, MeasureConstraints, Measurement},
     render::Render,
     style::{StyleRules, WidgetState, themes::Palette},
+    text,
 };
 use canopy_widgets::{Border, BoxGlyphs, Container, Frame, List, Selectable, Text};
-use unicode_width::UnicodeWidthStr;
 
 use crate::flex_row;
 
@@ -91,8 +91,7 @@ impl CounterItem {
 
     /// Label display width in cells.
     fn label_width(&self) -> u32 {
-        let label = self.label();
-        UnicodeWidthStr::width(label.as_str()).max(1) as u32
+        text::width(&self.label()).max(1)
     }
 
     /// Update the box layout based on the current label width.
@@ -120,10 +119,7 @@ impl CounterItem {
     fn sync_label(&self, ctx: &mut dyn Context) -> Result<()> {
         let label = self.label();
         if let Some(text) = ctx.unique_descendant::<Text>(ctx.node_id())? {
-            ctx.with_widget_mut(text, |text: &mut Text, _ctx| {
-                text.set_text(label);
-                Ok(())
-            })?;
+            ctx.update(text, |text: &mut Text| text.set_text(label))?;
         }
         self.update_box_layout(ctx)?;
         Ok(())
@@ -185,11 +181,11 @@ impl Intervals {
     }
 
     /// Execute a closure with mutable access to the list widget.
-    fn with_list<F, R>(&self, c: &mut dyn Context, mut f: F) -> Result<R>
+    fn with_list<F, R>(&self, c: &mut dyn Context, f: F) -> Result<R>
     where
-        F: FnMut(&mut List<CounterItem>, &mut dyn Context) -> Result<R>,
+        F: FnOnce(&mut List<CounterItem>, &mut dyn Context) -> Result<R>,
     {
-        c.with_unique_descendant::<List<CounterItem>, _>(|list, ctx| f(list, ctx))
+        c.with_unique_descendant::<List<CounterItem>, _>(f)
     }
 
     #[command]
@@ -245,7 +241,7 @@ impl Widget for Intervals {
 impl Register for Intervals {
     fn register(setup: &mut Setup) -> Result<()> {
         setup.add_commands::<Self>()?;
-        setup.add_commands::<List<CounterItem>>()?;
+        <List<CounterItem>>::register(setup)?;
         Ok(())
     }
 }

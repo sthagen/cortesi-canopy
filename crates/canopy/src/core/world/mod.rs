@@ -6,6 +6,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    num::NonZeroU64,
     rc::Rc,
     sync::Arc,
 };
@@ -13,7 +14,7 @@ use std::{
 use self::focus::DeferredFocusRepair;
 use super::{
     inputmap::InputMap,
-    notice::Notices,
+    notice::NoticeLog,
     poll::{Clock, SystemClock},
     wake::WakeRegistry,
     widget_access::{WidgetCellGuard, WidgetMutGuard, WidgetReadGuard},
@@ -25,7 +26,8 @@ use crate::{
     error::{Error, NodeOperationKind, Result},
     input::Event,
     layout::Layout,
-    style::StyleChange,
+    render::Glyphs,
+    style::themes::Palette,
     widget::Widget,
 };
 
@@ -43,6 +45,8 @@ mod focus;
 pub mod layout_driver;
 /// Open modals, their input admission, and retirement.
 pub mod modal;
+/// Guards for the core state that a call holds for its length.
+mod scope;
 /// Viewport scroll mutation and default input actions.
 pub mod scroll;
 /// Scoped application identity and index invariants.
@@ -55,12 +59,21 @@ mod tests;
 /// Arena mutation, structural invariants, and path helpers.
 mod tree;
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "The guards are crate-private, so their impls stay out of the public API."
+)]
+pub(crate) use scope::CoreOwner;
+
 /// Core state for the arena, layout engine, and focus.
 pub struct Core {
     /// Changes awaiting frame publication.
     pub(crate) changes: crate::ChangeSet,
     /// Node storage arena.
     pub(crate) nodes: NodeArena<Node>,
+    /// The measurement cache of layout passes, kept empty between passes
+    /// so each pass reuses its allocation.
+    measure_cache: layout_driver::MeasureCache,
     /// Application keys unique within explicit arena scopes.
     semantic_keys: HashMap<(NodeId, String), NodeId>,
     /// Open modals, innermost last.
@@ -71,8 +84,8 @@ pub struct Core {
     pub(crate) focus: Option<NodeId>,
     /// Exit code requested by a widget or command, if any.
     pub(crate) exit_requested: Option<i32>,
-    /// Pending style map to be applied before next render.
-    pub(crate) pending_style: Option<StyleChange>,
+    /// Theme to switch to before the next render.
+    pub(crate) pending_theme: Option<Palette>,
     /// Node that captures mouse events regardless of cursor position.
     pub(crate) mouse_capture: Option<NodeId>,
     /// Focus repair waiting for mutable callbacks to return their widget
@@ -90,8 +103,8 @@ pub struct Core {
     completion: completion::CompletionBatch,
     /// Cross-thread work handles synchronized with committed structural state.
     pub(crate) wake_registry: WakeRegistry,
-    /// Whether lifecycle cleanup is unwinding a failed tree edit.
-    rolling_back_tree_edit: bool,
+    /// The lifecycle cleanup that runs, which limits the work it may start.
+    cleanup: scope::Cleanup,
     /// Registered command specs.
     pub(crate) commands: CommandSet,
     /// Application and framework input bindings.
@@ -99,12 +112,14 @@ pub struct Core {
     /// Events in scope for command injection, innermost last.
     event_scope: Vec<Event>,
     /// Recoverable failures and the one the application shows.
-    pub(crate) notices: Notices,
+    pub(crate) notices: NoticeLog,
     /// Driver clock that widgets read through [`crate::ViewContext::now`].
     pub(crate) clock: Arc<dyn Clock>,
     /// Whether cells move: the motion settings allow it, and the adapter
     /// shows it.
     pub(crate) motion_active: bool,
+    /// The block mosaic characters that the terminal draws well.
+    pub(crate) glyphs: Glyphs,
 }
 
 /// Journal for one outermost tree edit and all nested edits it performs.
@@ -159,8 +174,8 @@ struct TreeStateSnapshot {
     focus: Option<NodeId>,
     /// Requested process exit.
     exit_requested: Option<i32>,
-    /// Pending style replacement.
-    pending_style: Option<StyleChange>,
+    /// Pending theme switch.
+    pending_theme: Option<Palette>,
     /// Mouse capture target.
     mouse_capture: Option<NodeId>,
     /// Deferred focus repair.
@@ -207,18 +222,19 @@ impl Core {
     pub fn new() -> Self {
         let mut nodes = NodeArena::new();
         let mut root_node = Node::new(Box::new(RootContainer), 1);
-        root_node.attachment_generation = Some(1);
+        root_node.attachment = Some(NonZeroU64::MIN);
         let root = nodes.insert(root_node);
 
         Self {
             changes: crate::ChangeSet::default(),
             nodes,
+            measure_cache: layout_driver::MeasureCache::default(),
             semantic_keys: HashMap::new(),
             modals: modal::ModalStack::default(),
             root,
             focus: None,
             exit_requested: None,
-            pending_style: None,
+            pending_theme: None,
             mouse_capture: None,
             deferred_focus_repair: None,
             tree_edit: None,
@@ -227,13 +243,14 @@ impl Core {
             callback_depth: 0,
             completion: completion::CompletionBatch::default(),
             wake_registry: WakeRegistry::default(),
-            rolling_back_tree_edit: false,
+            cleanup: scope::Cleanup::None,
             commands: CommandSet::default(),
             input_map: InputMap::new(),
             event_scope: Vec::new(),
-            notices: Notices::default(),
-            clock: Arc::new(SystemClock),
+            notices: NoticeLog::default(),
+            clock: Arc::new(SystemClock::default()),
             motion_active: false,
+            glyphs: Glyphs::default(),
         }
     }
 
@@ -250,7 +267,9 @@ impl Core {
     }
 
     /// Put an event in scope for command injection and return the previous
-    /// depth.
+    /// depth. Code outside tests puts an event in scope with
+    /// [`CoreOwner::enter_event`].
+    #[cfg(test)]
     pub(crate) fn push_event_scope(&mut self, event: &Event) -> usize {
         let depth = self.event_scope.len();
         self.event_scope.push(event.clone());
@@ -258,18 +277,9 @@ impl Core {
     }
 
     /// Restore the event scope to a previous depth.
+    #[cfg(test)]
     pub(crate) fn pop_event_scope(&mut self, depth: usize) {
         self.event_scope.truncate(depth);
-    }
-
-    /// Return the root node id.
-    pub fn root_id(&self) -> NodeId {
-        self.root
-    }
-
-    /// Return the currently focused node id, if any.
-    pub fn focus_id(&self) -> Option<NodeId> {
-        self.focus
     }
 
     /// Take a mutable reference to a widget for a single call.
@@ -293,10 +303,11 @@ impl Core {
         if let Some(node) = self.nodes.get_mut(node_id) {
             node.layout_dirty = true;
         }
-        self.callback_depth += 1;
-        let result = f(guard.widget_mut(), self);
+        let result = {
+            let mut scope = self.enter_callback();
+            f(guard.widget_mut(), &mut scope)
+        };
         drop(guard);
-        self.callback_depth -= 1;
         if self.callback_depth == 0 {
             self.run_deferred_focus_repair()?;
         }
@@ -324,8 +335,7 @@ impl Core {
     ) -> Result<R> {
         let node = self
             .nodes
-            .get(node_id)
-            .ok_or(Error::NodeNotFound(node_id))
+            .require(node_id)
             .map_err(|error| self.widget_operation_error(operation, node_id, error))?;
         let guard = WidgetReadGuard::borrow(node_id, node)
             .map_err(|error| self.widget_operation_error(operation, node_id, error))?;
@@ -338,20 +348,13 @@ impl Core {
         node_id: NodeId,
         f: impl FnOnce(&mut dyn Widget, &Self) -> R,
     ) -> Result<R> {
+        let operation = WidgetOperation::render("render access");
         let node = self
             .nodes
-            .get(node_id)
-            .ok_or(Error::NodeNotFound(node_id))
-            .map_err(|error| {
-                self.widget_operation_error(
-                    WidgetOperation::render("render access"),
-                    node_id,
-                    error,
-                )
-            })?;
-        let mut guard = WidgetMutGuard::borrow(node_id, node).map_err(|error| {
-            self.widget_operation_error(WidgetOperation::render("render access"), node_id, error)
-        })?;
+            .require(node_id)
+            .map_err(|error| self.widget_operation_error(operation, node_id, error))?;
+        let mut guard = WidgetMutGuard::borrow(node_id, node)
+            .map_err(|error| self.widget_operation_error(operation, node_id, error))?;
         Ok(f(guard.widget_mut(), self))
     }
 

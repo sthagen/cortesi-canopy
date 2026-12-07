@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     result,
     time::{Duration, Instant},
 };
@@ -18,8 +19,8 @@ use ruau_script_api::{
     ScriptApiLoad, ScriptApiQuery, ScriptApiResolution, ScriptApiResponse, ScriptApiSource,
     ScriptApiTask,
 };
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use schemars::{JsonSchema, Schema, SchemaGenerator};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::Value as JsonValue;
 use tmcp::{TOOL_ERROR_INTERNAL, schema::CallToolResult, tool_params};
 use tokio::{sync::oneshot, task::spawn_blocking};
@@ -149,31 +150,176 @@ pub struct ScriptErrorInfo {
 }
 
 /// Structured response for the `script_eval` tool and smoke runner.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+///
+/// The JSON form states the outcome as `success`, `state`, `value`, and
+/// `error`, which serde maps to and from [`Self::outcome`]. A report whose
+/// fields disagree does not parse.
+#[derive(Debug, Clone, PartialEq)]
 pub struct EvalReport {
     /// Execution identity and domain reset behavior for this request.
     pub metadata: ExecutionMetadata,
-    /// Whether the script completed successfully.
-    pub success: bool,
-    /// Final task state for the evaluation.
-    pub state: ScriptTaskState,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    /// Optional JSON-serializable script return value.
-    pub value: Option<JsonValue>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// How the evaluation ended: the script's return value, or the error of
+    /// a failure, a timeout, or a cancellation.
+    pub outcome: result::Result<JsonValue, ScriptErrorInfo>,
     /// Log lines emitted during evaluation.
     pub logs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     /// Assertion outcomes recorded during evaluation.
     pub assertions: Vec<ScriptAssertion>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     /// Typecheck diagnostics captured before execution.
     pub diagnostics: Vec<ScriptCheckDiagnostic>,
     /// Timing information for the request.
     pub timing: ScriptTiming,
+}
+
+impl EvalReport {
+    /// Return whether the script completed successfully.
+    pub fn success(&self) -> bool {
+        self.outcome.is_ok()
+    }
+
+    /// Return the final task state, which a failure derives from its error
+    /// type.
+    pub fn state(&self) -> ScriptTaskState {
+        match &self.outcome {
+            Ok(_) => ScriptTaskState::Completed,
+            Err(error) => error.error_type.into(),
+        }
+    }
+
+    /// Return the script's return value, if it completed.
+    pub fn value(&self) -> Option<&JsonValue> {
+        self.outcome.as_ref().ok()
+    }
+
+    /// Return the error, if the evaluation failed.
+    pub fn error(&self) -> Option<&ScriptErrorInfo> {
+        self.outcome.as_ref().err()
+    }
+}
+
+impl Serialize for EvalReport {
+    fn serialize<S: Serializer>(&self, serializer: S) -> result::Result<S::Ok, S::Error> {
+        EvalReportWire::from_report(self.clone()).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for EvalReport {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> result::Result<Self, D::Error> {
+        EvalReportWire::deserialize(deserializer)?
+            .into_report()
+            .map_err(de::Error::custom)
+    }
+}
+
+impl JsonSchema for EvalReport {
+    fn schema_name() -> Cow<'static, str> {
+        EvalReportWire::schema_name()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        EvalReportWire::json_schema(generator)
+    }
+}
+
+// The JSON form of an `EvalReport`, which the report's serde and schema
+// impls delegate to. It stays private, so no public impl names it. Its doc
+// comment is the schema's description, and its serialization attributes
+// keep defaults out of the schema.
+/// Structured response for the `script_eval` tool and smoke runner.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "EvalReport")]
+struct EvalReportWire {
+    /// Execution identity and domain reset behavior for this request.
+    metadata: ExecutionMetadata,
+    /// Whether the script completed successfully.
+    success: bool,
+    /// Final task state for the evaluation.
+    state: ScriptTaskState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional JSON-serializable script return value.
+    value: Option<JsonValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Log lines emitted during evaluation.
+    logs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Assertion outcomes recorded during evaluation.
+    assertions: Vec<ScriptAssertion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Typecheck diagnostics captured before execution.
+    diagnostics: Vec<ScriptCheckDiagnostic>,
+    /// Timing information for the request.
+    timing: ScriptTiming,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Error payload when evaluation fails.
-    pub error: Option<ScriptErrorInfo>,
+    error: Option<ScriptErrorInfo>,
+}
+
+impl EvalReportWire {
+    /// Read the report, failing when its fields disagree. A success without
+    /// a value returned null.
+    fn into_report(self) -> result::Result<EvalReport, String> {
+        let Self {
+            metadata,
+            success,
+            state,
+            value,
+            logs,
+            assertions,
+            diagnostics,
+            timing,
+            error,
+        } = self;
+        let outcome = match (success, error) {
+            (true, None) => Ok(value.unwrap_or(JsonValue::Null)),
+            (false, Some(error)) => Err(error),
+            (true, Some(_)) => return Err("a successful eval report carries an error".into()),
+            (false, None) => return Err("a failed eval report carries no error".into()),
+        };
+        let report = EvalReport {
+            metadata,
+            outcome,
+            logs,
+            assertions,
+            diagnostics,
+            timing,
+        };
+        if report.state() != state {
+            return Err(format!(
+                "an eval report's state {state:?} disagrees with its outcome, {:?}",
+                report.state()
+            ));
+        }
+        Ok(report)
+    }
+
+    /// Write the report. A success always states its value, also a null.
+    fn from_report(report: EvalReport) -> Self {
+        let success = report.success();
+        let state = report.state();
+        let EvalReport {
+            metadata,
+            outcome,
+            logs,
+            assertions,
+            diagnostics,
+            timing,
+        } = report;
+        let (value, error) = match outcome {
+            Ok(value) => (Some(value), None),
+            Err(error) => (None, Some(error)),
+        };
+        Self {
+            metadata,
+            success,
+            state,
+            value,
+            logs,
+            assertions,
+            diagnostics,
+            timing,
+            error,
+        }
+    }
 }
 
 /// Compact command availability record returned by bootstrap.
@@ -244,7 +390,7 @@ impl EvalReport {
                 let mut result = CallToolResult::new()
                     .with_structured_content(value)
                     .with_text_content(text);
-                if !self.success {
+                if !self.success() {
                     result = result.with_is_error(true);
                 }
                 result
@@ -260,25 +406,21 @@ impl EvalReport {
     pub(crate) fn error_only(
         error_type: ScriptErrorType,
         message: impl Into<String>,
-        diagnostics: Vec<ScriptCheckDiagnostic>,
         timing: ScriptTiming,
     ) -> Self {
         Self {
             metadata: ExecutionMetadata::default(),
-            success: false,
-            state: error_type.into(),
-            value: None,
-            logs: Vec::new(),
-            assertions: Vec::new(),
-            diagnostics,
-            timing,
-            error: Some(ScriptErrorInfo {
+            outcome: Err(ScriptErrorInfo {
                 error_type,
                 kind: None,
                 command: None,
                 owner: None,
                 message: message.into(),
             }),
+            logs: Vec::new(),
+            assertions: Vec::new(),
+            diagnostics: Vec::new(),
+            timing,
         }
     }
 }
@@ -330,7 +472,6 @@ impl AppFactory {
                 return EvalReport::error_only(
                     ScriptErrorType::Invalid,
                     error.to_string(),
-                    Vec::new(),
                     ScriptTiming::default(),
                 );
             }
@@ -342,7 +483,6 @@ impl AppFactory {
                         return EvalReport::error_only(
                             ScriptErrorType::Build,
                             error.to_string(),
-                            Vec::new(),
                             ScriptTiming::default(),
                         );
                     }
@@ -362,13 +502,7 @@ impl AppFactory {
             };
             match completion {
                 Ok(completion) => outcome_from(completion, timing),
-                Err(error) => failed_info(
-                    canopy_error_info(&error),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    timing,
-                ),
+                Err(error) => canopy_failure(&error, timing),
             }
         })();
         outcome.with_metadata(metadata)
@@ -382,14 +516,8 @@ pub fn bootstrap_for_canopy(
 ) -> CanopyResult<BootstrapResponse> {
     let api = canopy.script_api()?.to_string();
     metadata.api_digest = Some(stable_digest(&api));
-    let catalog =
-        script_api_catalog(api).map_err(|error| CanopyError::Invalid(error.to_string()))?;
-    let ScriptApiResolution::Response(overview) = catalog
-        .query(&ScriptApiQuery::default())
-        .map_err(|error| CanopyError::Invalid(error.to_string()))?
-    else {
-        unreachable!("Canopy declarations are ready")
-    };
+    let overview = query_script_api(api, &ScriptApiQuery::default())
+        .map_err(|error| CanopyError::Invalid(error.to_string()))?;
     let focus_commands = bootstrap_commands(canopy, CommandTarget::Focus)?;
     let default_commands = bootstrap_commands(canopy, CommandTarget::From(canopy.root_id()))?;
     Ok(BootstrapResponse {
@@ -475,7 +603,7 @@ fn bootstrap_commands(
                 missing_requirements: availability
                     .missing_requirements
                     .into_iter()
-                    .map(|requirement| requirement.as_str().to_string())
+                    .map(|requirement| requirement.label().to_string())
                     .collect(),
             }
         })
@@ -564,7 +692,6 @@ pub async fn evaluate_live_request(
             return EvalReport::error_only(
                 ScriptErrorType::Runtime,
                 message,
-                Vec::new(),
                 ScriptTiming::default(),
             )
             .with_metadata(context.unavailable_metadata());
@@ -574,7 +701,6 @@ pub async fn evaluate_live_request(
         return EvalReport::error_only(
             ScriptErrorType::Invalid,
             error.to_string(),
-            Vec::new(),
             ScriptTiming::default(),
         )
         .with_metadata(metadata);
@@ -593,13 +719,7 @@ async fn evaluate_live_request_inner(
     let ticket = match automation.submit_eval(eval_request(&request)) {
         Ok(ticket) => ticket,
         Err(error) => {
-            return failed_info(
-                canopy_error_info(&error),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                live_timing(start),
-            );
+            return canopy_failure(&error, live_timing(start));
         }
     };
     match ticket.completion.await {
@@ -607,7 +727,6 @@ async fn evaluate_live_request_inner(
         Err(error) => EvalReport::error_only(
             ScriptErrorType::Runtime,
             format!("live evaluation completion channel closed: {error}"),
-            Vec::new(),
             live_timing(start),
         ),
     }
@@ -644,31 +763,35 @@ fn outcome_from(completion: EvalOutcome, timing: ScriptTiming) -> EvalReport {
         Ok(value) => match value.to_external_json_value() {
             Ok(value) => EvalReport {
                 metadata: ExecutionMetadata::default(),
-                success: true,
-                state: ScriptTaskState::Completed,
-                value: Some(value),
+                outcome: Ok(value),
                 logs,
                 assertions,
                 diagnostics,
                 timing,
-                error: None,
             },
-            Err(error) => failure_with_logs(
-                &crate::Error::from(error),
+            // The value has no JSON form, which is a runtime failure.
+            Err(error) => failed_info(
+                ScriptErrorInfo {
+                    error_type: ScriptErrorType::Runtime,
+                    kind: None,
+                    command: None,
+                    owner: None,
+                    message: error.to_string(),
+                },
                 logs,
                 assertions,
                 diagnostics,
                 timing,
             ),
         },
-        Err(_) if diagnostics.iter().any(ScriptCheckDiagnostic::is_error) => {
-            EvalReport::error_only(
+        Err(_) if diagnostics.iter().any(ScriptCheckDiagnostic::is_error) => EvalReport {
+            diagnostics,
+            ..EvalReport::error_only(
                 ScriptErrorType::Typecheck,
                 "script failed Luau type checking",
-                diagnostics,
                 timing,
             )
-        }
+        },
         Err(error) => failed_info(
             canopy_error_info(&error),
             logs,
@@ -706,19 +829,14 @@ fn eval_request(request: &ScriptEvalRequest) -> EvalRequest {
     }
 }
 
-/// Build a failed outcome while preserving logs, assertions, and diagnostics.
-fn failure_with_logs(
-    error: &crate::Error,
-    logs: Vec<String>,
-    assertions: Vec<ScriptAssertion>,
-    diagnostics: Vec<ScriptCheckDiagnostic>,
-    timing: ScriptTiming,
-) -> EvalReport {
+/// Build a failed outcome from a canopy error that left no logs,
+/// assertions, or diagnostics.
+fn canopy_failure(error: &CanopyError, timing: ScriptTiming) -> EvalReport {
     failed_info(
-        script_error_info(error),
-        logs,
-        assertions,
-        diagnostics,
+        canopy_error_info(error),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
         timing,
     )
 }
@@ -733,28 +851,11 @@ fn failed_info(
 ) -> EvalReport {
     EvalReport {
         metadata: ExecutionMetadata::default(),
-        success: false,
-        state: info.error_type.into(),
-        value: None,
+        outcome: Err(info),
         logs,
         assertions,
         diagnostics,
         timing,
-        error: Some(info),
-    }
-}
-
-/// Build structured script error information from a canopy or automation error.
-fn script_error_info(error: &crate::Error) -> ScriptErrorInfo {
-    if let crate::Error::Canopy(error) = error {
-        return canopy_error_info(error);
-    }
-    ScriptErrorInfo {
-        error_type: ScriptErrorType::Runtime,
-        kind: None,
-        command: None,
-        owner: None,
-        message: error.to_string(),
     }
 }
 
@@ -900,7 +1001,7 @@ mod tests {
         };
         let first = factory.evaluate(&request);
         let second = factory.evaluate(&request);
-        assert!(first.success && second.success);
+        assert!(first.success() && second.success());
         assert_ne!(first.metadata.instance_id, second.metadata.instance_id);
         assert_eq!(first.metadata.app, "persistent-test");
         assert_eq!(first.metadata.reset, ResetPolicy::External);
@@ -948,7 +1049,7 @@ mod tests {
                 screen: Some(screen),
                 ..ScriptEvalRequest::new("return 1")
             });
-            assert!(!outcome.success);
+            assert!(!outcome.success());
             assert_eq!(outcome.metadata.screen, Some(screen));
             assert_eq!(outcome.metadata.api_digest, None);
         }
@@ -987,7 +1088,7 @@ mod tests {
             }),
             ..ScriptEvalRequest::new("return 1")
         });
-        assert!(!outcome.success);
+        assert!(!outcome.success());
         assert_eq!(changes.load(Ordering::SeqCst), 0);
     }
 
@@ -1034,10 +1135,14 @@ mod tests {
             }),
             ..ScriptEvalRequest::new(contracts::SCRIPT)
         });
-        assert!(result.success, "{result:?}");
+        assert!(result.success(), "{result:?}");
         assert_eq!(
-            result.value,
-            Some(contracts::expected().to_external_json_value()?)
+            result.value(),
+            Some(
+                &contracts::expected()
+                    .to_external_json_value()
+                    .expect("the expected value is JSON")
+            )
         );
         Ok(())
     }
@@ -1121,9 +1226,9 @@ declare command: {
             ..ScriptEvalRequest::new("return canopy.capture()")
         };
         let outcome = factory.evaluate(&request);
-        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(outcome.success(), "{:?}", outcome.error());
         let capture: ScreenCapture =
-            serde_json::from_value(outcome.value.expect("value")).expect("capture");
+            serde_json::from_value(outcome.value().cloned().expect("value")).expect("capture");
         assert_eq!((capture.width, capture.height), (12, 3));
         assert_eq!(capture.rows.len(), 3);
         assert!(!capture.styles.is_empty());
@@ -1140,10 +1245,10 @@ declare command: {
             "#
             .to_string(),
         ));
-        assert!(outcome.success);
-        assert_eq!(outcome.state, ScriptTaskState::Completed);
+        assert!(outcome.success());
+        assert_eq!(outcome.state(), ScriptTaskState::Completed);
         assert_eq!(outcome.logs, vec!["hello"]);
-        assert_eq!(outcome.value, Some(JsonValue::from(7)));
+        assert_eq!(outcome.value(), Some(&JsonValue::from(7)));
     }
 
     #[test]
@@ -1153,8 +1258,8 @@ declare command: {
             "local root = canopy.root()\nprint(root)\nreturn root".to_string(),
         ));
 
-        assert!(outcome.success);
-        let value = outcome.value.expect("node token");
+        assert!(outcome.success());
+        let value = outcome.value().cloned().expect("node token");
         assert_eq!(value["type"], JsonValue::String("NodeId".to_string()));
         assert!(value["token"].is_string());
         assert_eq!(outcome.logs, vec![value["token"].as_str().unwrap()]);
@@ -1174,9 +1279,9 @@ declare command: {
             )
         });
 
-        assert!(outcome.success);
-        assert_eq!(outcome.state, ScriptTaskState::Completed);
-        assert_eq!(outcome.value, Some(JsonValue::from(6)));
+        assert!(outcome.success());
+        assert_eq!(outcome.state(), ScriptTaskState::Completed);
+        assert_eq!(outcome.value(), Some(&JsonValue::from(6)));
     }
 
     #[test]
@@ -1187,10 +1292,10 @@ declare command: {
             ..ScriptEvalRequest::new("while true do end")
         });
 
-        assert!(!outcome.success);
-        assert_eq!(outcome.state, ScriptTaskState::TimedOut);
+        assert!(!outcome.success());
+        assert_eq!(outcome.state(), ScriptTaskState::TimedOut);
         assert_eq!(
-            outcome.error.as_ref().map(|error| error.error_type),
+            outcome.error().map(|error| error.error_type),
             Some(ScriptErrorType::Timeout)
         );
     }
@@ -1201,10 +1306,10 @@ declare command: {
         let outcome = factory.evaluate(&ScriptEvalRequest::new(
             r#"script_target.set("bad")"#.to_string(),
         ));
-        assert!(!outcome.success);
-        assert_eq!(outcome.state, ScriptTaskState::Failed);
+        assert!(!outcome.success());
+        assert_eq!(outcome.state(), ScriptTaskState::Failed);
         assert_eq!(
-            outcome.error.as_ref().map(|error| error.error_type),
+            outcome.error().map(|error| error.error_type),
             Some(ScriptErrorType::Typecheck)
         );
         assert!(!outcome.diagnostics.is_empty());
@@ -1217,9 +1322,9 @@ declare command: {
             r#"canopy.call_named("missing::command", {})"#.to_string(),
         ));
 
-        assert!(!outcome.success);
-        assert_eq!(outcome.state, ScriptTaskState::Failed);
-        let error = outcome.error.as_ref().expect("structured error");
+        assert!(!outcome.success());
+        assert_eq!(outcome.state(), ScriptTaskState::Failed);
+        let error = outcome.error().expect("structured error");
         assert_eq!(error.error_type, ScriptErrorType::Runtime);
         assert_eq!(error.kind, Some(ScriptErrorKind::UnknownCommand));
         assert_eq!(error.command.as_deref(), Some("missing::command"));
@@ -1230,11 +1335,11 @@ declare command: {
     fn evaluation_reports_json_conversion_errors() -> crate::Result<()> {
         let outcome = test_factory().evaluate(&ScriptEvalRequest::new("return function() end"));
 
-        assert!(!outcome.success);
-        assert_eq!(outcome.state, ScriptTaskState::Failed);
-        assert_eq!(outcome.value, None);
+        assert!(!outcome.success());
+        assert_eq!(outcome.state(), ScriptTaskState::Failed);
+        assert_eq!(outcome.value(), None);
         assert_eq!(
-            outcome.error.as_ref().map(|error| error.error_type),
+            outcome.error().map(|error| error.error_type),
             Some(ScriptErrorType::Runtime)
         );
         Ok(())
@@ -1259,24 +1364,24 @@ declare command: {
         let completion = canopy.eval(EvalRequest::new("return script_target.get()"))?;
         let outcome = outcome_from(completion, ScriptTiming::default());
 
-        assert!(outcome.success);
-        assert_eq!(outcome.state, ScriptTaskState::Completed);
-        assert_eq!(outcome.value, Some(JsonValue::from(31)));
+        assert!(outcome.success());
+        assert_eq!(outcome.state(), ScriptTaskState::Completed);
+        assert_eq!(outcome.value(), Some(&JsonValue::from(31)));
         Ok(())
     }
     #[test]
     fn cancellation_has_a_distinct_task_state() {
-        let outcome = failure_with_logs(
-            &crate::Error::Canopy(CanopyError::ScriptCancelled),
+        let outcome = failed_info(
+            canopy_error_info(&CanopyError::ScriptCancelled),
             vec!["before cancellation".to_string()],
             Vec::new(),
             Vec::new(),
             ScriptTiming::default(),
         );
-        assert_eq!(outcome.state, ScriptTaskState::Cancelled);
+        assert_eq!(outcome.state(), ScriptTaskState::Cancelled);
         assert_eq!(outcome.logs, vec!["before cancellation"]);
         assert_eq!(
-            outcome.error.as_ref().unwrap().kind,
+            outcome.error().unwrap().kind,
             Some(ScriptErrorKind::ScriptCancelled)
         );
     }
@@ -1316,5 +1421,213 @@ declare command: {
             assert_eq!(info.kind, Some(kind), "{error}");
             assert_eq!(info.kind, Some(error.script_kind()), "{error}");
         }
+    }
+}
+#[cfg(test)]
+mod report_tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::{ExecutionMode, ResetPolicy};
+
+    /// A report that ends with `outcome`.
+    fn report(outcome: result::Result<JsonValue, ScriptErrorInfo>) -> EvalReport {
+        EvalReport {
+            metadata: ExecutionMetadata::default(),
+            outcome,
+            logs: vec!["log".into()],
+            assertions: Vec::new(),
+            diagnostics: Vec::new(),
+            timing: ScriptTiming::default(),
+        }
+    }
+
+    /// A failure of `error_type`.
+    fn failed(error_type: ScriptErrorType) -> result::Result<JsonValue, ScriptErrorInfo> {
+        Err(ScriptErrorInfo {
+            error_type,
+            kind: None,
+            command: None,
+            owner: None,
+            message: "failed".into(),
+        })
+    }
+
+    #[test]
+    fn a_report_keeps_its_json_form_and_round_trips() -> serde_json::Result<()> {
+        let schema = serde_json::to_value(schemars::schema_for!(EvalReport))?;
+        let properties: Vec<&String> = schema["properties"]
+            .as_object()
+            .expect("the schema lists its properties")
+            .keys()
+            .collect();
+        assert_eq!(
+            properties,
+            [
+                "assertions",
+                "diagnostics",
+                "error",
+                "logs",
+                "metadata",
+                "state",
+                "success",
+                "timing",
+                "value"
+            ]
+        );
+        assert_eq!(
+            schema["required"],
+            json!(["metadata", "success", "state", "timing"])
+        );
+        assert_eq!(schema["title"], "EvalReport");
+        assert_eq!(
+            schema["description"],
+            "Structured response for the `script_eval` tool and smoke runner."
+        );
+        let cases = [
+            (
+                Ok(json!(7)),
+                json!({"success": true, "state": "completed", "value": 7}),
+            ),
+            (
+                Ok(JsonValue::Null),
+                json!({"success": true, "state": "completed", "value": null}),
+            ),
+            (
+                failed(ScriptErrorType::Runtime),
+                json!({"success": false, "state": "failed", "error": {"type": "runtime"}}),
+            ),
+            (
+                failed(ScriptErrorType::Timeout),
+                json!({"success": false, "state": "timed_out", "error": {"type": "timeout"}}),
+            ),
+            (
+                failed(ScriptErrorType::Cancelled),
+                json!({"success": false, "state": "cancelled", "error": {"type": "cancelled"}}),
+            ),
+        ];
+        for (outcome, expected) in cases {
+            let report = report(outcome);
+            let encoded = serde_json::to_value(&report)?;
+            for key in encoded.as_object().expect("an object").keys() {
+                assert!(properties.contains(&key), "{key} is not in the schema");
+            }
+            for (key, value) in expected.as_object().expect("an object") {
+                match value {
+                    JsonValue::Object(fields) => {
+                        for (field, value) in fields {
+                            assert_eq!(&encoded[key][field], value, "{key}.{field}");
+                        }
+                    }
+                    value => assert_eq!(&encoded[key], value, "{key}"),
+                }
+            }
+            assert_eq!(
+                encoded.get("value").is_some(),
+                expected.get("value").is_some(),
+                "{encoded}"
+            );
+            assert_eq!(encoded.get("error").is_some(), !report.success());
+            let decoded: EvalReport = serde_json::from_value(encoded)?;
+            assert_eq!(decoded, report);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_success_without_a_value_reads_as_null() -> serde_json::Result<()> {
+        let mut encoded = serde_json::to_value(report(Ok(json!(7))))?;
+        encoded.as_object_mut().expect("an object").remove("value");
+        let decoded: EvalReport = serde_json::from_value(encoded)?;
+        assert_eq!(decoded.outcome, Ok(JsonValue::Null));
+        Ok(())
+    }
+
+    #[test]
+    fn the_wire_form_matches_its_golden_text() -> serde_json::Result<()> {
+        let metadata = ExecutionMetadata {
+            app: "app".into(),
+            execution: ExecutionMode::LiveSession,
+            instance_id: "session".into(),
+            screen: Some(ScreenSize {
+                width: 80,
+                height: 24,
+            }),
+            reset: ResetPolicy::External,
+            fixture: None,
+            api_digest: Some("digest".into()),
+        };
+        let timing = ScriptTiming {
+            build_ms: 1,
+            exec_ms: 2,
+            total_ms: 3,
+        };
+        let success = EvalReport {
+            metadata: metadata.clone(),
+            outcome: Ok(json!({"rows": 2})),
+            logs: Vec::new(),
+            assertions: Vec::new(),
+            diagnostics: Vec::new(),
+            timing: timing.clone(),
+        };
+        let failure = EvalReport {
+            metadata,
+            outcome: Err(ScriptErrorInfo {
+                error_type: ScriptErrorType::Runtime,
+                kind: Some(ScriptErrorKind::UnknownCommand),
+                command: Some("list.next".into()),
+                owner: Some("list".into()),
+                message: "no such command".into(),
+            }),
+            logs: vec!["before".into()],
+            assertions: Vec::new(),
+            diagnostics: Vec::new(),
+            timing,
+        };
+        let metadata_text = concat!(
+            r#""metadata":{"app":"app","execution":"live-session","#,
+            r#""instance_id":"session","screen":{"width":80,"height":24},"#,
+            r#""reset":"external","fixture":null,"api_digest":"digest"}"#,
+        );
+        let timing_text = r#""timing":{"build_ms":1,"exec_ms":2,"total_ms":3}"#;
+        let golden = [
+            (
+                success,
+                format!(
+                    r#"{{{metadata_text},"success":true,"state":"completed","value":{{"rows":2}},{timing_text}}}"#
+                ),
+            ),
+            (
+                failure,
+                format!(
+                    concat!(
+                        r#"{{{metadata_text},"success":false,"state":"failed","logs":["before"],"#,
+                        r#"{timing_text},"error":{{"type":"runtime","kind":"unknown_command","#,
+                        r#""command":"list.next","owner":"list","message":"no such command"}}}}"#,
+                    ),
+                    metadata_text = metadata_text,
+                    timing_text = timing_text,
+                ),
+            ),
+        ];
+        for (report, text) in golden {
+            assert_eq!(serde_json::to_string(&report)?, text);
+            assert_eq!(serde_json::from_str::<EvalReport>(&text)?, report);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_inconsistent_report_does_not_parse() -> serde_json::Result<()> {
+        let mut encoded = serde_json::to_value(report(failed(ScriptErrorType::Timeout)))?;
+        encoded["state"] = json!("failed");
+        assert!(serde_json::from_value::<EvalReport>(encoded.clone()).is_err());
+        encoded["state"] = json!("completed");
+        encoded["success"] = json!(true);
+        assert!(serde_json::from_value::<EvalReport>(encoded.clone()).is_err());
+        encoded.as_object_mut().expect("an object").remove("error");
+        encoded["success"] = json!(false);
+        assert!(serde_json::from_value::<EvalReport>(encoded).is_err());
+        Ok(())
     }
 }

@@ -1,7 +1,7 @@
 use super::Core;
 use crate::{
     ChangeOutcome, NodeId,
-    core::{context::CoreViewContext, widget_access::WidgetReadGuard},
+    core::{context::CoreViewContext, inputmap::ModeHolder, widget_access::WidgetReadGuard},
     error::{Error, Result},
     geom::RectI32,
     layout::RevealAlign,
@@ -38,12 +38,6 @@ pub(super) enum DeferredFocusRepair {
 }
 
 impl Core {
-    /// Check whether a node is on the focus path.
-    pub fn is_on_focus_path(&self, node: NodeId) -> bool {
-        self.focus
-            .is_some_and(|focus| self.is_ancestor_or_self(node, focus))
-    }
-
     /// Does the node have terminal focus?
     pub fn is_focused(&self, node: NodeId) -> bool {
         self.focus == Some(node)
@@ -57,15 +51,13 @@ impl Core {
     /// Apply one validated focus transition. `None` clears focus.
     pub(crate) fn transition_focus(&mut self, target: Option<NodeId>) -> Result<ChangeOutcome> {
         if let Some(node) = target {
-            self.validate_attached_node(node)?;
-            if !self.modal_admits(node) {
-                return Err(Error::Invalid("node is outside the active modal".into()));
-            }
+            self.validate_admitted_node(node)?;
         }
         if self.focus == target {
             Ok(ChangeOutcome::Unchanged)
         } else {
             self.focus = target;
+            self.sync_mode_holders();
             if let Some(node) = target {
                 self.queue_node_reveal(node, RevealAlign::Nearest, None);
             }
@@ -74,13 +66,62 @@ impl Core {
         }
     }
 
+    /// Hold the keymap `mode` for `holder`, as [`InputMap::enter_mode`]
+    /// describes. The root holds a mode everywhere.
+    ///
+    /// [`InputMap::enter_mode`]: crate::core::inputmap::InputMap
+    pub(crate) fn enter_mode(&mut self, mode: &str, holder: NodeId) -> Result<()> {
+        let holder = self.mode_holder(holder);
+        self.input_map.enter_mode(mode, holder)
+    }
+
+    /// Drop the hold of `holder` on the keymap `mode`.
+    pub(crate) fn leave_mode(&mut self, mode: &str, holder: NodeId) -> Result<()> {
+        let holder = self.mode_holder(holder);
+        self.input_map.leave_mode(mode, holder)
+    }
+
+    /// Return the mode holder that `node` stands for.
+    fn mode_holder(&self, node: NodeId) -> ModeHolder {
+        if node == self.root {
+            ModeHolder::Root
+        } else {
+            ModeHolder::Node(node)
+        }
+    }
+
+    /// Give the binding registry the focus path, which decides the active
+    /// modes, and drop the holds of removed nodes. A tree edit can still roll
+    /// back, so the holds of the nodes it removes stay until it commits.
+    pub(crate) fn sync_mode_holders(&mut self) {
+        let mut path = Vec::new();
+        let mut current = self.focus;
+        while let Some(node) = current {
+            path.push(node);
+            current = self.nodes.get(node).and_then(|node| node.parent);
+        }
+        path.reverse();
+        let editing = self.tree_edit.is_some();
+        let nodes = &self.nodes;
+        self.input_map
+            .sync_mode_holders(path, |node| editing || nodes.contains_key(node));
+    }
+
     /// Validate that a node exists and belongs to the active tree.
     pub(crate) fn validate_attached_node(&self, node: NodeId) -> Result<()> {
-        if !self.nodes.contains_key(node) {
-            return Err(Error::NodeNotFound(node));
-        }
+        self.nodes.require(node)?;
         if !self.is_attached_to_root(node) {
             return Err(Error::NodeDetached(node));
+        }
+        Ok(())
+    }
+
+    /// Validate that a node belongs to the active tree and that the active
+    /// modal admits it.
+    fn validate_admitted_node(&self, node: NodeId) -> Result<()> {
+        self.validate_attached_node(node)?;
+        if !self.modal_admits(node) {
+            return Err(Error::Invalid("node is outside the active modal".into()));
         }
         Ok(())
     }
@@ -106,13 +147,6 @@ impl Core {
             .collect()
     }
 
-    /// Return the focused node when it is a focus candidate under `root`.
-    pub fn focused_within(&self, root: NodeId) -> Option<NodeId> {
-        let focused = self.focus?;
-        (is_focus_candidate(self, focused, true) && self.is_ancestor_or_self(root, focused))
-            .then_some(focused)
-    }
-
     /// Focus the first node that accepts focus in the pre-order traversal of
     /// the subtree at root.
     pub fn focus_first(&mut self, root: NodeId) -> Result<ChangeOutcome> {
@@ -123,25 +157,30 @@ impl Core {
         }
     }
 
-    /// Focus the next node in the pre-order traversal of root.
+    /// Focus the next node in the pre-order traversal of root. Focus stays
+    /// where it is when the subtree has no node that takes it.
     pub fn focus_next(&mut self, root: NodeId) -> Result<ChangeOutcome> {
         if let Some(current) = self.focus
-            && let Some(target) = find_next_focus(self, root, current, false)
+            && let Some(target) = find_next_focus(self, root, current)
         {
             return self.set_focus(target);
         }
-        self.transition_focus(first_focusable(self, root))
+        self.focus_first(root)
     }
 
-    /// Focus the previous node in the pre-order traversal of `root`.
+    /// Focus the previous node in the pre-order traversal of `root`. Focus
+    /// stays where it is when the subtree has no node that takes it.
     pub fn focus_prev(&mut self, root: NodeId) -> Result<ChangeOutcome> {
         if let Some(current) = self.focus
             && let Some(target) = find_prev_focus(self, root, current)
         {
             return self.set_focus(target);
         }
-
-        self.transition_focus(find_last_focusable(self, root))
+        if let Some(target) = find_last_focusable(self, root) {
+            self.set_focus(target)
+        } else {
+            Ok(ChangeOutcome::Unchanged)
+        }
     }
 
     /// Move focus within the subtree at `root`.
@@ -221,10 +260,30 @@ impl Core {
         }
         let candidate = match lost {
             Some(hint) => self.recovery_candidate(Some(hint), require_view),
-            None => find_next_focus(self, self.root, focus, false)
+            None => self
+                .named_focus(focus, require_view)
+                .or_else(|| find_next_focus(self, self.root, focus))
                 .or_else(|| first_focusable(self, self.root)),
         };
         self.transition_focus(candidate)
+    }
+
+    /// Return the node that takes the focus of `node`, as the widget's
+    /// `focus_target` names it: the target, or its first descendant that
+    /// takes focus. A target outside the descendants of `node` names
+    /// nothing.
+    fn named_focus(&self, node: NodeId, require_view: bool) -> Option<NodeId> {
+        let target = focus_target(self, node)?;
+        if target == node || !self.is_ancestor_or_self(node, target) {
+            return None;
+        }
+        let accept = Candidates {
+            require_view,
+            admit_taken: false,
+        };
+        self.subtree_pre_order(target)
+            .into_iter()
+            .find(|id| accept.admits(self, *id))
     }
 
     /// Choose where focus goes after it left the tree: the first hint
@@ -265,6 +324,7 @@ impl Core {
             self.defer_focus_repair(lost)?;
         }
         self.ensure_mouse_capture_valid()?;
+        self.sync_mode_holders();
         self.debug_assert_tree_invariants();
         Ok(())
     }
@@ -356,10 +416,7 @@ impl Core {
     /// Apply one validated mouse-capture transition.
     fn transition_mouse_capture(&mut self, target: Option<NodeId>) -> Result<ChangeOutcome> {
         if let Some(node) = target {
-            self.validate_attached_node(node)?;
-            if !self.modal_admits(node) {
-                return Err(Error::Invalid("node is outside the active modal".into()));
-            }
+            self.validate_admitted_node(node)?;
         }
         if self.mouse_capture == target {
             Ok(ChangeOutcome::Unchanged)
@@ -430,15 +487,9 @@ fn first_focusable(core: &Core, root: NodeId) -> Option<NodeId> {
 }
 
 /// Find the next focusable node after `target`, preferring nodes with views.
-/// If `skip_subtree` is true, traversal skips `target`'s children.
-fn find_next_focus(
-    core: &Core,
-    root: NodeId,
-    target: NodeId,
-    skip_subtree: bool,
-) -> Option<NodeId> {
+fn find_next_focus(core: &Core, root: NodeId, target: NodeId) -> Option<NodeId> {
     prefer_view(false, |accept| {
-        find_next_with(core, root, target, skip_subtree, accept)
+        find_next_with(core, root, target, false, accept)
     })
 }
 
@@ -531,6 +582,14 @@ fn focus_acceptance(core: &Core, node_id: NodeId) -> Option<bool> {
     let widget = WidgetReadGuard::borrow(node_id, node).ok()?;
     let ctx = CoreViewContext::new(core, node_id);
     Some(widget.widget().accept_focus(&ctx))
+}
+
+/// Return the node that the widget of `node_id` names to take its focus.
+fn focus_target(core: &Core, node_id: NodeId) -> Option<NodeId> {
+    let node = core.nodes.get(node_id)?;
+    let widget = WidgetReadGuard::borrow(node_id, node).ok()?;
+    let ctx = CoreViewContext::new(core, node_id);
+    widget.widget().focus_target(&ctx)
 }
 
 /// Return whether focus may occupy this node apart from widget acceptance: it

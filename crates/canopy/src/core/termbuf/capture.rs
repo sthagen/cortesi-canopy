@@ -3,10 +3,7 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
 use super::TermBuf;
-use crate::{
-    geom::Point,
-    style::{AttrSet, Color, ResolvedStyle},
-};
+use crate::style::{AttrSet, Color, ResolvedStyle};
 
 /// The cells of a terminal buffer as styled text: each row is a list of runs
 /// of text in one style. A renderer outside the terminal, such as a
@@ -78,10 +75,7 @@ impl TermBuf {
         let mut rows = Vec::with_capacity(self.size.h as usize);
         for y in 0..self.size.h {
             let mut runs: Vec<CaptureRun> = Vec::new();
-            for x in 0..self.size.w {
-                let cell = self
-                    .get(Point { x, y })
-                    .expect("buffer coordinates should always be valid");
+            for cell in self.row(y) {
                 // The base cell of a wide grapheme holds its text and style,
                 // and the run that holds it covers the continuation too.
                 if cell.continuation {
@@ -125,8 +119,8 @@ impl TermBuf {
 
 /// Serialize a color as `#rrggbb`.
 fn hex<S: Serializer>(rgb: &[u8; 3], serializer: S) -> Result<S::Ok, S::Error> {
-    let [r, g, b] = rgb;
-    serializer.serialize_str(&format!("#{r:02x}{g:02x}{b:02x}"))
+    let [r, g, b] = *rgb;
+    serializer.serialize_str(&Color::Rgb { r, g, b }.to_hex())
 }
 
 /// Return whether no attribute is on.
@@ -159,15 +153,10 @@ fn parse_attrs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<AttrSet, D:
 /// Deserialize a color from `#rrggbb`.
 fn unhex<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 3], D::Error> {
     let text = String::deserialize(deserializer)?;
-    let digits = text
-        .strip_prefix('#')
-        .filter(|digits| digits.len() == 6 && digits.is_ascii())
-        .ok_or_else(|| D::Error::custom(format!("color `{text}` is not #rrggbb")))?;
-    let channel = |at: usize| {
-        u8::from_str_radix(&digits[at..at + 2], 16)
-            .map_err(|_| D::Error::custom(format!("color `{text}` is not #rrggbb")))
-    };
-    Ok([channel(0)?, channel(2)?, channel(4)?])
+    let (r, g, b) = Color::from_hex(&text)
+        .ok_or_else(|| D::Error::custom(format!("color `{text}` is not #rrggbb")))?
+        .rgb();
+    Ok([r, g, b])
 }
 
 #[cfg(test)]
@@ -208,5 +197,11 @@ mod tests {
         let mut unknown = json;
         unknown["styles"][1]["attrs"] = serde_json::json!(["Bold"]);
         assert!(serde_json::from_value::<ScreenCapture>(unknown).is_err());
+    }
+
+    #[test]
+    fn a_capture_color_rejects_a_signed_channel() {
+        let style = serde_json::json!({ "fg": "#+f+f+f", "bg": "#000000" });
+        assert!(serde_json::from_value::<CaptureStyle>(style).is_err());
     }
 }

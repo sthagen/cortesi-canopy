@@ -131,7 +131,7 @@ impl Widget for Hello {
         context.add_child(
             context.node_id(),
             StatusBar::new()
-                .with_left(Text::new("hello").with_style("status_bar/text"))
+                .with_left(Text::new("hello"))
                 .with_right(KeyHint::for_command(Root::call_toggle_help(), "help")),
         )?;
         context.set_focus(context.node_id()).map(|_| ())
@@ -205,17 +205,34 @@ preparation runs startup scripts, calculates geometry, and then calls
 ## 3. Launch
 
 One `AppFactory` serves every launch mode. It pairs `AppMetadata` with a
-closure that builds a fresh application on demand, so `src/main.rs` only has
-to parse arguments and choose a mode:
+closure that builds a fresh application on demand. The library builds it, so
+`src/main.rs` and the tests share one factory:
+
+```rust
+/// Return the factory that builds the application for each run, with the
+/// user configuration of `home`.
+///
+/// The counter lives in the widget tree, so each run owns its state and the
+/// factory declares [`ResetPolicy::Isolated`].
+pub fn factory(home: Option<ConfigHome>) -> AppFactory {
+    AppFactory::new(
+        AppMetadata {
+            app: "hello".into(),
+            reset: ResetPolicy::Isolated,
+        },
+        move || create_app(home.as_ref()).map_err(McpError::app),
+    )
+}
+```
+
+`src/main.rs` only has to parse arguments and choose a mode:
 
 ```rust
 use std::{path::PathBuf, process::ExitCode};
 
 use anyhow::{Context, Result};
 use canopy::terminal::RunOptions;
-use canopy_mcp::{
-    AppFactory, AppMetadata, ConfigHome, Error as McpError, LaunchMode, ResetPolicy, launch,
-};
+use canopy_mcp::{ConfigHome, LaunchMode, launch};
 use clap::{Parser, Subcommand};
 
 /// Minimal Canopy application.
@@ -277,14 +294,7 @@ fn main() -> Result<ExitCode> {
             .with_context(|| format!("write default config to {}", home.path().display()))?;
     }
 
-    let factory = AppFactory::new(
-        AppMetadata {
-            app: "hello".into(),
-            reset: ResetPolicy::Isolated,
-        },
-        move || hello::create_app(home.as_ref()).map_err(McpError::app),
-    );
-    Ok(launch(factory, mode)?)
+    Ok(launch(hello::factory(home), mode)?)
 }
 ```
 
@@ -304,8 +314,9 @@ fixture to return the application to a known state between evaluations.
 
 The command line chooses a `LaunchMode`, and nothing else changes between modes.
 `Run` starts the interactive terminal UI, and an optional socket path adds live
-MCP automation. `HeadlessMcp` serves automation over stdio. `Api` prints the
-generated Luau API and exits.
+MCP automation, and its `RunOptions` set the terminal input behavior.
+`HeadlessMcp` serves automation over stdio. The binary prints the generated
+Luau API itself, for `--api`, before it chooses a mode.
 
 At this point `cargo run -p hello` renders the application.
 
@@ -335,7 +346,10 @@ resolves no configuration home, so the headless command needs no extra flag.
 
 `canopyctl` spawns the application from the directory that holds
 `.canopyctl.toml`, and `mcp_args` substitutes `{socket}` for the live socket
-path.
+path. The sockets of a run go to `tmp/` beside `.canopyctl.toml`, or to the
+directory that `[app].socket_dir` names, relative to that file. A Unix socket
+path holds at most 103 bytes on macOS and 107 on Linux, and the longest name
+that `canopyctl` adds is about 36 bytes, so keep that directory short.
 
 Each script in `smoke/` is one test. Scripts call commands, send keys, and
 assert:
@@ -376,16 +390,9 @@ the workspace root, so the test walks up out of the crate directory to reach it:
 #[test]
 fn luau_smoke_suite_passes() -> Result<()> {
     let suite_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../smoke");
-    let factory = AppFactory::new(
-        AppMetadata {
-            app: "hello".into(),
-            reset: ResetPolicy::Isolated,
-        },
-        // The suite never mounts a user script root, so a run cannot
-        // depend on or modify developer configuration.
-        || hello::create_app(None).map_err(McpError::app),
-    );
-    let result = run_suite(&factory, &SuiteConfig::new(suite_dir))?;
+    // The suite never mounts a user script root, so a run cannot
+    // depend on or modify developer configuration.
+    let result = run_suite(&hello::factory(None), &SuiteConfig::new(suite_dir))?;
     assert!(result.success(), "{result:#?}");
     assert_eq!(result.scripts.len(), 1, "all checked-in smoke scripts ran");
     assert!(result.scripts.iter().all(|script| {

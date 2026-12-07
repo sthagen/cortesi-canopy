@@ -1,4 +1,4 @@
-use unicode_segmentation::UnicodeSegmentation;
+use std::borrow::Cow;
 
 use super::termbuf::{MotionStyle, TermBuf};
 use crate::{
@@ -10,6 +10,43 @@ use crate::{
         Coverage, MotionClocks, ResolvedStyle, Style, StyleManager, StyleMap, effects::Effect,
     },
 };
+
+/// The block mosaic characters that the terminal draws well.
+///
+/// Which characters a terminal draws cleanly depends on the terminal and its
+/// font, and Canopy cannot detect it. An application sets it, and widgets
+/// that draw pictures or large text, such as image views, font banners, and
+/// big text, choose their symbols from it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Glyphs {
+    /// The block elements, plus the octants, sextants, bars, and smooth
+    /// mosaics of Symbols for Legacy Computing. It draws the best pictures,
+    /// and it is the default. Some fonts lack these mosaics.
+    #[default]
+    Full,
+    /// The block elements, U+2580 to U+259F, except the shades. Nearly every
+    /// terminal font has them, so this is the fallback for a font that lacks
+    /// the mosaics of the full set.
+    Blocks,
+}
+
+impl Glyphs {
+    /// Every setting.
+    pub const ALL: [Self; 2] = [Self::Full, Self::Blocks];
+
+    /// The name of the setting, in lower case.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Blocks => "blocks",
+            Self::Full => "full",
+        }
+    }
+
+    /// The setting with a name, as [`Self::name`] gives it.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|glyphs| glyphs.name() == name)
+    }
+}
 
 /// The trait implemented by renderers.
 pub trait RenderBackend {
@@ -149,6 +186,8 @@ pub struct Render<'a> {
     origin: Offset,
     /// Current effect stack, applied in order to resolved styles.
     effects: &'a [Effect],
+    /// The block mosaic characters that the terminal draws well.
+    glyphs: Glyphs,
     /// Frame state, absent when rendering outside a frame.
     frame: Option<RenderFrame<'a>>,
 }
@@ -172,8 +211,21 @@ impl<'a> Render<'a> {
             clip,
             origin: Offset::between(screen_origin, clip.tl),
             effects: &[],
+            glyphs: Glyphs::default(),
             frame: None,
         }
+    }
+
+    /// Set the block mosaic characters that the terminal draws well.
+    pub(crate) fn with_glyphs(mut self, glyphs: Glyphs) -> Self {
+        self.glyphs = glyphs;
+        self
+    }
+
+    /// The block mosaic characters that the terminal draws well, as the
+    /// application set them.
+    pub fn glyphs(&self) -> Glyphs {
+        self.glyphs
     }
 
     /// Attach the frame state for one node's render.
@@ -194,10 +246,10 @@ impl<'a> Render<'a> {
             return;
         }
         let screen = self.translate_point(location);
-        let effects = self.effects.to_vec();
         let Some(frame) = self.frame.as_mut() else {
             return;
         };
+        let effects = self.effects.to_vec();
         let node = frame.node;
         frame.cursors.retain(|cursor| cursor.node != node);
         frame.cursors.push(DeclaredCursor {
@@ -252,6 +304,77 @@ impl<'a> Render<'a> {
         self
     }
 
+    /// Run `paint` on a renderer whose point zero lies at `origin` of this
+    /// one. Its drawing clips to this renderer's visible cells at or past
+    /// `origin`, so a widget can paint a part of its view through code that
+    /// draws from point zero.
+    pub fn with_origin<R>(
+        &mut self,
+        origin: geom::Point,
+        paint: impl FnOnce(&mut Render<'_>) -> R,
+    ) -> R {
+        let effects = self.effects;
+        self.scoped(origin, effects, paint)
+    }
+
+    /// Run `paint` with `effect` on top of the effect stack, so every style
+    /// that it resolves takes the effect too.
+    pub fn with_effect<R>(
+        &mut self,
+        effect: Effect,
+        paint: impl FnOnce(&mut Render<'_>) -> R,
+    ) -> R {
+        let mut effects = self.effects.to_vec();
+        effects.push(effect);
+        self.scoped(geom::Point::ZERO, &effects, paint)
+    }
+
+    /// Run `paint` on a renderer that shares this one's targets, with point
+    /// zero at `origin` and the effect stack `effects`.
+    fn scoped<R>(
+        &mut self,
+        origin: geom::Point,
+        effects: &[Effect],
+        paint: impl FnOnce(&mut Render<'_>) -> R,
+    ) -> R {
+        // The visible cells at or past the origin, in the scoped renderer's
+        // coordinates. A clip wholly before the origin leaves nothing visible.
+        let clip = self
+            .clip
+            .intersect(geom::Rect::new(
+                origin.x,
+                origin.y,
+                u32::MAX - origin.x,
+                u32::MAX - origin.y,
+            ))
+            .map_or(geom::Rect::new(0, 0, 0, 0), |visible| {
+                geom::Rect::new(
+                    visible.tl.x - origin.x,
+                    visible.tl.y - origin.y,
+                    visible.w,
+                    visible.h,
+                )
+            });
+        let mut scoped = Render {
+            buf: &mut *self.buf,
+            style: &mut *self.style,
+            stylemap: self.stylemap,
+            clip,
+            origin: Offset {
+                x: self.origin.x + i64::from(origin.x),
+                y: self.origin.y + i64::from(origin.y),
+            },
+            effects,
+            glyphs: self.glyphs,
+            frame: self.frame.as_mut().map(|frame| RenderFrame {
+                node: frame.node,
+                clocks: frame.clocks,
+                cursors: &mut *frame.cursors,
+            }),
+        };
+        paint(&mut scoped)
+    }
+
     /// Apply the current effect stack to a style.
     /// Use this when you have a Style from a source other than the style
     /// manager.
@@ -265,26 +388,18 @@ impl<'a> Render<'a> {
 
     /// Resolve a style by name and apply the current effect stack.
     pub fn resolve_style(&self, name: &str) -> Style {
-        let base = self.style.get(self.stylemap, name);
-        self.apply_effects(base)
+        self.apply_effects(self.resolve_base_style(name))
+    }
+
+    /// Resolve a style by name without the effect stack. A widget that
+    /// applies the effects itself, after its own drawing, starts here.
+    pub fn resolve_base_style(&self, name: &str) -> Style {
+        self.style.get(self.stylemap, name)
     }
 
     /// Push a style layer.
     pub fn push_layer(&mut self, name: &str) {
         self.style.push_layer(name);
-    }
-
-    /// Apply a named style to the painted grapheme at a point, preserving its
-    /// text.
-    pub fn restyle(&mut self, style: &str, point: geom::Point) {
-        if self.clip.contains_point(point) {
-            let style = self.resolve_style(style);
-            let at = self.translate_point(point);
-            self.buf
-                .restyle_grapheme(at, style.resolve_at(self.clip, point));
-            let clip = self.clip;
-            self.mark_motion(&style, geom::Rect::new(at.x, at.y, 1, 1), clip);
-        }
     }
 
     /// Fill a rectangle with a specified character. Writes out of bounds will
@@ -295,6 +410,9 @@ impl<'a> Render<'a> {
         };
         let style = self.resolve_style(style);
         let adjusted = self.translate_rect(intersection);
+        if let Some(solid) = style.resolve_solid() {
+            return self.buf.fill(&solid, adjusted, c);
+        }
         let origin = self.origin;
         self.buf
             .fill_with(adjusted, c, |p| style.resolve_at(r, untranslate(origin, p)))?;
@@ -305,7 +423,7 @@ impl<'a> Render<'a> {
     /// Print text in the specified line. If the text is wider than the
     /// rectangle, it will be truncated; if it is shorter, it will be padded.
     pub fn text(&mut self, style: &str, l: geom::Line, txt: &str) -> Result<()> {
-        let line_rect = geom::Rect::new(l.tl.x, l.tl.y, l.w, 1);
+        let line_rect = l.rect();
         let Some(intersection) = line_rect.intersect(self.clip) else {
             return Ok(());
         };
@@ -313,16 +431,28 @@ impl<'a> Render<'a> {
 
         let skip_amount = intersection.tl.x.saturating_sub(l.tl.x) as usize;
         let (out, _) = text::slice_by_columns(txt, skip_amount, intersection.w as usize);
+        // A wide character that the clip's left edge cuts is dropped, and its
+        // visible cell stays blank, so the text after it keeps its column.
+        let lead = if out.is_empty() {
+            0
+        } else {
+            let start = out.as_ptr() as usize - txt.as_ptr() as usize;
+            text::width(&txt[..start]) as usize - skip_amount
+        };
+        let out: Cow<'_, str> = if lead == 0 {
+            Cow::Borrowed(out)
+        } else {
+            Cow::Owned(format!("{}{out}", " ".repeat(lead)))
+        };
         let adjusted_line = geom::Line {
             tl: self.translate_point(intersection.tl),
             w: intersection.w,
         };
         let origin = self.origin;
-        self.buf.text_with(adjusted_line, out, |p| {
+        self.buf.text_with(adjusted_line, &out, |p| {
             style.resolve_at(line_rect, untranslate(origin, p))
         })?;
-        let area = geom::Rect::new(adjusted_line.tl.x, adjusted_line.tl.y, adjusted_line.w, 1);
-        self.mark_motion(&style, area, line_rect);
+        self.mark_motion(&style, adjusted_line.rect(), line_rect);
         Ok(())
     }
 
@@ -338,13 +468,13 @@ impl<'a> Render<'a> {
         runs: impl IntoIterator<Item = (&'r str, &'r str)>,
     ) -> Result<u32> {
         let base = self.resolve_style(base);
-        let line_rect = geom::Rect::new(l.tl.x, l.tl.y, l.w, 1);
+        let line_rect = l.rect();
         let end = l.tl.x.saturating_add(l.w);
         let mut x = l.tl.x;
         'runs: for (style, run) in runs {
             let mut merged = base.clone();
             merged.fg = self.resolve_style(style).fg;
-            for grapheme in run.graphemes(true) {
+            for grapheme in text::graphemes(run) {
                 let width = u32::try_from(text::grapheme_width(grapheme)).unwrap_or(u32::MAX);
                 if x.saturating_add(width) > end {
                     break 'runs;

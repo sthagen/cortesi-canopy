@@ -68,29 +68,20 @@ pub trait OutcomeTarget {
 
 /// Define an instrumented test node.
 ///
-/// `node!(Type)` names the node after its type; `node!(Type, "name")` overrides
-/// that name. A trailing identifier adds a `#[command]` method of that name
-/// which records its own call.
+/// `node!(Type)` names the node after its type. A trailing identifier adds a
+/// `#[command]` method of that name which records its own call, and a
+/// literal before it overrides the node's name.
 macro_rules! node {
     ($type:ident) => {
         node!(@node $type, stringify!($type), {});
     };
-    ($type:ident, $name:literal) => {
-        node!(@node $type, $name, {});
-    };
     ($type:ident, $command:ident) => {
-        node!(@node $type, stringify!($type), {
-            #[command]
-            /// A command that only this node kind carries.
-            pub fn $command(&self, _core: &mut dyn Context) -> Result<()> {
-                TSTATE.with(|s| {
-                    s.borrow_mut().add_command(&self.name(), stringify!($command));
-                });
-                Ok(())
-            }
-        });
+        node!(@command $type, stringify!($type), $command);
     };
     ($type:ident, $name:literal, $command:ident) => {
+        node!(@command $type, $name, $command);
+    };
+    (@command $type:ident, $name:expr, $command:ident) => {
         node!(@node $type, $name, {
             #[command]
             /// A command that only this node kind carries.

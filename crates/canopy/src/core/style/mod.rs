@@ -1,21 +1,24 @@
-pub mod animation;
+mod animation;
 /// Color helpers.
 mod color;
-/// Style effects system.
 pub mod effects;
 pub mod themes;
 
 use std::{
-    collections::HashMap,
+    cell::RefCell,
     f64::consts::TAU,
     iter,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-pub(crate) use animation::MotionClocks;
 pub use animation::{Animation, AnimationStart, Easing, Pause, Repeat};
+pub(crate) use animation::{MotionClocks, Rest, ease_in_out};
 pub use color::{Color, Mix, hex_byte};
+use foldhash::HashMap;
 
 use crate::geom;
 
@@ -51,16 +54,6 @@ pub mod roles {
     }
 }
 
-/// A style replacement requested during a turn and applied before the next
-/// render.
-#[derive(Clone, Debug)]
-pub(crate) enum StyleChange {
-    /// Switch to a theme, reapplying every widget style rule set.
-    Theme(themes::Palette),
-    /// Replace the whole style map.
-    Map(StyleMap),
-}
-
 /// Style rules a widget crate or application derives from the palette.
 pub(crate) type WidgetStyles = Box<dyn Fn(&themes::Palette, StyleRules<'_>)>;
 
@@ -75,6 +68,9 @@ pub enum WidgetState {
     Disabled,
     /// The widget is pressed or explicitly active.
     Pressed,
+    /// The widget holds a value its owner cannot use, such as an expression
+    /// that does not compile.
+    Invalid,
 }
 
 impl WidgetState {
@@ -85,6 +81,7 @@ impl WidgetState {
             Self::Selected => "selected",
             Self::Disabled => "disabled",
             Self::Pressed => "active",
+            Self::Invalid => "invalid",
         }
     }
 }
@@ -107,7 +104,7 @@ pub enum Attr {
 }
 
 /// A set of active text attributes.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
 pub struct AttrSet {
     /// Bold flag.
     pub bold: bool,
@@ -121,20 +118,6 @@ pub struct AttrSet {
     pub overline: bool,
     /// Underline flag.
     pub underline: bool,
-}
-
-impl Default for AttrSet {
-    /// Construct an empty set of text attributes.
-    fn default() -> Self {
-        Self {
-            bold: false,
-            crossedout: false,
-            dim: false,
-            italic: false,
-            overline: false,
-            underline: false,
-        }
-    }
 }
 
 impl AttrSet {
@@ -243,8 +226,8 @@ impl Drift {
 pub struct GradientSpec {
     /// Gradient angle in degrees (0 = left to right, 90 = top to bottom).
     pub angle_deg: f32,
-    /// Ordered list of gradient stops.
-    pub stops: Vec<GradientStop>,
+    /// Ordered list of gradient stops, never empty.
+    stops: Vec<GradientStop>,
     /// The space that mixes colors between stops.
     pub mix: Mix,
     /// How the gradient moves across its rectangle. `None` holds it still.
@@ -268,6 +251,11 @@ impl GradientSpec {
             drift: None,
             pause: Pause::Idle,
         }
+    }
+
+    /// The stops in offset order. A gradient always has at least one.
+    pub fn stops(&self) -> &[GradientStop] {
+        &self.stops
     }
 
     /// Replace the mixing space.
@@ -337,8 +325,17 @@ impl GradientSpec {
         self.drift.filter(|drift| !drift.period().is_zero())
     }
 
-    /// Return the position of a point along the gradient, 0.0 to 1.0.
+    /// Return the position of a point along the gradient, 0.0 to 1.0. The
+    /// point stands for the middle of its cell.
     fn ratio_at(&self, rect: geom::Rect, point: geom::Point) -> f32 {
+        let x = point.x.saturating_sub(rect.tl.x) as f32 + 0.5;
+        let y = point.y.saturating_sub(rect.tl.y) as f32 + 0.5;
+        self.ratio_within(rect, x, y)
+    }
+
+    /// Return the position along the gradient, 0.0 to 1.0, of `(x, y)`
+    /// within `rect`, in cells from its top left corner.
+    fn ratio_within(&self, rect: geom::Rect, local_x: f32, local_y: f32) -> f32 {
         if rect.w == 0 || rect.h == 0 {
             return 0.0;
         }
@@ -357,8 +354,6 @@ impl GradientSpec {
             },
         );
 
-        let local_x = point.x.saturating_sub(rect.tl.x) as f32 + 0.5;
-        let local_y = point.y.saturating_sub(rect.tl.y) as f32 + 0.5;
         let dot = dir_x * local_x + dir_y * local_y;
         if (max_dot - min_dot).abs() < f32::EPSILON {
             0.0
@@ -369,9 +364,6 @@ impl GradientSpec {
 
     /// Blend between gradient stops for a normalized ratio.
     fn color_for_ratio(&self, ratio: f32) -> Color {
-        if self.stops.len() == 1 {
-            return self.stops[0].color;
-        }
         let ratio = ratio.clamp(0.0, 1.0);
         let mut prev = &self.stops[0];
         for stop in &self.stops[1..] {
@@ -382,7 +374,7 @@ impl GradientSpec {
             }
             prev = stop;
         }
-        self.stops.last().expect("gradient stops exist").color
+        prev.color
     }
 }
 
@@ -421,7 +413,21 @@ impl Paint {
         }
     }
 
+    /// Resolve the paint at `(x, y)` within `rect`, in cells from its top
+    /// left corner, at rest. Unlike [`Self::resolve`], which takes the middle
+    /// of a cell, the position can fall anywhere, so a gradient resolves finer
+    /// than a cell. A position outside `rect` takes the color at its nearest
+    /// end.
+    pub fn resolve_within(&self, rect: geom::Rect, x: f32, y: f32) -> Color {
+        match self {
+            Self::Solid(color) => *color,
+            Self::Gradient(spec) => spec.color_for_ratio(spec.ratio_within(rect, x, y)),
+            Self::Animated(animation) => animation.rest(),
+        }
+    }
+
     /// Resolve the paint at a location, at rest.
+    #[inline]
     pub fn resolve(&self, rect: geom::Rect, point: geom::Point) -> Color {
         match self {
             Self::Solid(color) => *color,
@@ -562,6 +568,7 @@ pub struct Style {
 
 impl Style {
     /// Resolve the style at a location within a rectangle.
+    #[inline]
     pub fn resolve_at(&self, rect: geom::Rect, point: geom::Point) -> ResolvedStyle {
         ResolvedStyle::new(
             self.fg.resolve(rect, point),
@@ -662,7 +669,7 @@ fn path_segments(path: &str) -> impl Iterator<Item = &str> {
 
 /// Return the canonical map key for a style path: non-empty components joined
 /// by `/`.
-fn canonical_path(path: &str) -> String {
+pub(crate) fn canonical_path(path: &str) -> String {
     let mut key = String::with_capacity(path.len());
     for part in path_segments(path) {
         if !key.is_empty() {
@@ -678,6 +685,15 @@ fn canonical_path(path: &str) -> String {
 pub struct StyleMap {
     /// Path-to-style map.
     styles: HashMap<String, PartialStyle>,
+    /// Identity of the rules, which changes with every insertion, so a
+    /// resolved style can be reused while it stays the same.
+    generation: u64,
+}
+
+/// Return a style map generation that no map has had.
+fn next_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl StyleMap {
@@ -690,7 +706,8 @@ impl StyleMap {
     /// Construct a style map with defaults.
     pub fn new() -> Self {
         let mut cs = Self {
-            styles: HashMap::new(),
+            styles: HashMap::default(),
+            generation: next_generation(),
         };
         cs.insert_style(
             "/",
@@ -708,7 +725,7 @@ impl StyleMap {
     /// # Example
     ///
     /// ```
-    /// use canopy::style::{StyleMap, solarized};
+    /// use canopy::style::{Color, StyleMap};
     ///
     /// let mut style_map = StyleMap::new();
     /// style_map
@@ -737,6 +754,7 @@ impl StyleMap {
 
     /// Insert a partial style at a path.
     fn insert_style(&mut self, path: &str, style: PartialStyle) {
+        self.generation = next_generation();
         self.styles
             .entry(canonical_path(path))
             .and_modify(|existing| *existing = style.join(existing))
@@ -891,7 +909,7 @@ impl<'a> StyleRules<'a> {
 /// So given a layer stack ["foo", "bar"], and an attempt to look up "text",
 /// we try the following lookups in order: ["foo/bar/text", "bar/text",
 /// "foo/text", "text", "foo/bar", "bar", "foo", ""].
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug)]
 pub(crate) struct StyleManager {
     /// Current render level.
     level: usize,
@@ -899,6 +917,21 @@ pub(crate) struct StyleManager {
     layers: Vec<String>,
     /// Render levels corresponding to layers.
     layer_levels: Vec<usize>,
+    /// Number of each layer stack seen, by its layers.
+    stacks: HashMap<Vec<String>, usize>,
+    /// Number of the current layer stack.
+    stack: usize,
+    /// Styles resolved so far.
+    resolved: RefCell<Resolved>,
+}
+
+/// Styles resolved from one style map generation.
+#[derive(Debug, Default)]
+struct Resolved {
+    /// Generation of the style map the styles came from.
+    generation: u64,
+    /// Styles by path, for each layer stack by number.
+    styles: Vec<HashMap<String, Style>>,
 }
 
 impl Default for StyleManager {
@@ -914,7 +947,22 @@ impl StyleManager {
             level: 0,
             layers: vec![],
             layer_levels: vec![0],
+            stacks: HashMap::from_iter([(Vec::new(), 0)]),
+            stack: 0,
+            resolved: RefCell::default(),
         }
+    }
+
+    /// Number the current layer stack.
+    fn enter_stack(&mut self) {
+        self.stack = match self.stacks.get(self.layers.as_slice()) {
+            Some(&stack) => stack,
+            None => {
+                let stack = self.stacks.len();
+                self.stacks.insert(self.layers.clone(), stack);
+                stack
+            }
+        };
     }
 
     /// Increment the render level.
@@ -925,9 +973,13 @@ impl StyleManager {
     /// Decrement the render level and pop any layers at this level.
     pub fn pop(&mut self) {
         if self.level != 0 {
+            let layers = self.layers.len();
             while self.layer_levels.last() == Some(&self.level) {
                 self.layers.pop();
                 self.layer_levels.pop();
+            }
+            if self.layers.len() != layers {
+                self.enter_stack();
             }
             self.level -= 1;
         }
@@ -937,12 +989,30 @@ impl StyleManager {
     pub fn push_layer(&mut self, name: &str) {
         self.layers.push(name.to_owned());
         self.layer_levels.push(self.level);
+        self.enter_stack();
     }
 
-    /// Resolve a style path.
+    /// Resolve a style path, reusing an earlier resolution under the same
+    /// layers and rules.
     pub fn get(&self, smap: &StyleMap, path: &str) -> Style {
-        let path: Vec<&str> = path_segments(path).collect();
-        self.resolve(smap, &self.layers, &path)
+        let mut resolved = self.resolved.borrow_mut();
+        if resolved.generation != smap.generation {
+            resolved.generation = smap.generation;
+            resolved.styles.clear();
+        }
+        if resolved.styles.len() <= self.stack {
+            resolved
+                .styles
+                .resize_with(self.stack + 1, HashMap::default);
+        }
+        let styles = &mut resolved.styles[self.stack];
+        if let Some(style) = styles.get(path) {
+            return style.clone();
+        }
+        let segments: Vec<&str> = path_segments(path).collect();
+        let style = self.resolve(smap, &self.layers, &segments);
+        styles.insert(path.to_owned(), style.clone());
+        style
     }
 
     /// Resolve a style using a path and a layer specification, ignoring
@@ -997,12 +1067,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_manager_resolves_again_when_its_layers_or_rules_change() {
+        let mut map = StyleMap::new();
+        map.rules().fg("dialog/text", Color::Red).apply();
+        let mut manager = StyleManager::new();
+        let fg = |manager: &StyleManager, map: &StyleMap| manager.get(map, "text").fg;
+        assert_eq!(fg(&manager, &map), Paint::Solid(Color::White));
+        manager.push();
+        manager.push_layer("dialog");
+        assert_eq!(fg(&manager, &map), Paint::Solid(Color::Red));
+        map.rules().fg("dialog/text", Color::Blue).apply();
+        assert_eq!(fg(&manager, &map), Paint::Solid(Color::Blue));
+        manager.pop();
+        assert_eq!(fg(&manager, &map), Paint::Solid(Color::White));
+    }
+
+    #[test]
     fn stock_roles_preserve_fallback_across_decorative_levels() {
         let mut map = StyleMap::new();
         map.rules()
             .fg("button/active/text", Color::Red)
             .fg("button/active/border", Color::Blue)
-            .fg("input/text", Color::Green)
             .apply();
         let mut manager = StyleManager::new();
         manager.push_layer("button");
@@ -1013,9 +1098,6 @@ mod tests {
         manager.push();
         assert_eq!(manager.get(&map, roles::TEXT), label);
         assert_eq!(manager.get(&map, roles::BORDER), border);
-        let mut input = StyleManager::new();
-        input.push_layer("input");
-        input.push_layer(WidgetState::Focused.layer());
     }
 
     #[test]
@@ -1102,7 +1184,7 @@ mod tests {
     }
 
     #[test]
-    fn the_focus_ground_leans_from_the_background_toward_the_accent() {
+    fn the_focus_ground_leans_from_the_background_toward_the_focus_colour() {
         for palette in [
             themes::default_dark(),
             themes::solarized_dark(),
@@ -1112,8 +1194,8 @@ mod tests {
         ] {
             let focus = palette.focus_bg();
             assert_ne!(focus, palette.bg, "the focus ground stands out");
-            assert_ne!(focus, palette.accent, "the focus ground stays a ground");
-            assert_eq!(focus, palette.bg.mix(palette.accent, 0.13, Mix::Rgb));
+            assert_ne!(focus, palette.focus, "the focus ground stays a ground");
+            assert_eq!(focus, palette.bg.mix(palette.focus, 0.07, Mix::Rgb));
         }
     }
 
@@ -1538,7 +1620,7 @@ mod tests {
             spec.color_at(rect, point)
         );
         let paused = MotionClocks {
-            paused: true,
+            rest: Rest::Idle,
             ..at(500)
         };
         assert_eq!(
@@ -1601,7 +1683,7 @@ mod tests {
         );
         // A busy gradient swings on while the operator is idle.
         let paused = MotionClocks {
-            paused: true,
+            rest: Rest::Idle,
             ..at(250)
         };
         assert_eq!(

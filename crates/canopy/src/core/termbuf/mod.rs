@@ -5,8 +5,6 @@
 
 use std::{collections::BTreeMap, ops::Range};
 
-use unicode_segmentation::UnicodeSegmentation;
-
 use crate::{
     core::text,
     error::{Error, Result},
@@ -65,20 +63,13 @@ impl RenderLimits {
                 limit: self.max_height,
             });
         }
-        let width = usize::try_from(size.w).map_err(|_| Error::RenderCellCountOverflow {
+        let overflow = || Error::RenderCellCountOverflow {
             width: size.w,
             height: size.h,
-        })?;
-        let height = usize::try_from(size.h).map_err(|_| Error::RenderCellCountOverflow {
-            width: size.w,
-            height: size.h,
-        })?;
-        let cells = width
-            .checked_mul(height)
-            .ok_or(Error::RenderCellCountOverflow {
-                width: size.w,
-                height: size.h,
-            })?;
+        };
+        let width = usize::try_from(size.w).map_err(|_| overflow())?;
+        let height = usize::try_from(size.h).map_err(|_| overflow())?;
+        let cells = width.checked_mul(height).ok_or_else(overflow)?;
         if cells > self.max_cells {
             return Err(Error::RenderCellLimit {
                 requested: cells,
@@ -96,7 +87,7 @@ impl Default for RenderLimits {
 }
 
 /// A terminal cell with glyph and style.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Cell {
     /// Base glyph character.
     pub ch: char,
@@ -108,7 +99,35 @@ pub struct Cell {
     pub continuation: bool,
 }
 
+impl PartialEq for Cell {
+    /// Compare the cheap fields first, since a frame diff compares every cell.
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.ch == other.ch
+            && self.continuation == other.continuation
+            && self.style == other.style
+            && (self.suffix.is_empty() && other.suffix.is_empty() || self.suffix == other.suffix)
+    }
+}
+
 impl Cell {
+    /// Make this cell a single glyph, in place, so a write neither drops
+    /// nor allocates a suffix.
+    #[inline]
+    fn set(&mut self, ch: char, style: ResolvedStyle) {
+        self.ch = ch;
+        self.suffix.clear();
+        self.style = style;
+        self.continuation = false;
+    }
+
+    /// Make this cell continue a wide glyph, in place.
+    #[inline]
+    fn set_continuation(&mut self, style: ResolvedStyle) {
+        self.set(NULL, style);
+        self.continuation = true;
+    }
+
     /// Construct a cell containing a single glyph.
     fn new(ch: char, style: ResolvedStyle) -> Self {
         Self {
@@ -116,16 +135,6 @@ impl Cell {
             suffix: String::new(),
             style,
             continuation: false,
-        }
-    }
-
-    /// Construct a continuation cell for a wide glyph.
-    fn continuation(style: ResolvedStyle) -> Self {
-        Self {
-            ch: NULL,
-            suffix: String::new(),
-            style,
-            continuation: true,
         }
     }
 
@@ -166,6 +175,9 @@ impl Cell {
             return 1;
         }
         if self.suffix.is_empty() {
+            if self.ch.is_ascii_graphic() || self.ch == ' ' {
+                return 1;
+            }
             let mut encoded = [0; 4];
             return text::grapheme_width(self.ch.encode_utf8(&mut encoded));
         }
@@ -239,6 +251,29 @@ impl TermBuf {
         })
     }
 
+    /// Construct a buffer as `new_with_limits` does, painting over `spare`
+    /// when it has the same size, to save its allocation.
+    pub(crate) fn reuse_with_limits(
+        spare: Option<Self>,
+        size: Size,
+        ch: char,
+        style: ResolvedStyle,
+        limits: RenderLimits,
+    ) -> Result<Self> {
+        match spare {
+            Some(mut buf) if buf.size == size => {
+                validate_cell_character(ch)?;
+                limits.cell_count(size)?;
+                for cell in &mut buf.cells {
+                    cell.set(ch, style);
+                }
+                buf.motion.clear();
+                Ok(buf)
+            }
+            _ => Self::new_with_limits(size, ch, style, limits),
+        }
+    }
+
     /// Return the buffer size.
     pub fn size(&self) -> Size {
         self.size
@@ -258,6 +293,12 @@ impl TermBuf {
         let x = usize::try_from(p.x).ok()?;
         let y = usize::try_from(p.y).ok()?;
         y.checked_mul(width)?.checked_add(x)
+    }
+
+    /// Return the cells of row `y`.
+    fn row(&self, y: u32) -> &[Cell] {
+        let width = self.size.w as usize;
+        &self.cells[y as usize * width..(y as usize + 1) * width]
     }
 
     /// Return the absolute cell range of the complete grapheme at a cell index.
@@ -287,7 +328,9 @@ impl TermBuf {
         }
         if let Some(range) = self.grapheme_span(index) {
             self.clear_motion(range.start);
-            self.cells[range].fill(Cell::new(NULL, style));
+            for cell in &mut self.cells[range] {
+                cell.set(NULL, style);
+            }
         }
     }
 
@@ -306,7 +349,7 @@ impl TermBuf {
             return Ok(());
         };
         self.clear_for_write(index, style);
-        self.cells[index] = Cell::new(ch, style);
+        self.cells[index].set(ch, style);
         Ok(())
     }
 
@@ -321,6 +364,14 @@ impl TermBuf {
         if width == 0 {
             return Ok(0);
         }
+        // A control character stands alone in its grapheme. A line break
+        // measures one column, but a terminal would move its cursor instead
+        // of drawing it, so the column paints blank.
+        let grapheme = if grapheme.chars().any(char::is_control) {
+            " "
+        } else {
+            grapheme
+        };
         let Some(index) = self.idx(p) else {
             return Ok(0);
         };
@@ -330,23 +381,35 @@ impl TermBuf {
         }
         self.clear_graphemes(index, width, style);
         let mut chars = grapheme.chars();
-        let ch = chars.next().unwrap_or(' ');
-        let suffix: String = chars.collect();
-        self.cells[index] = Cell {
-            ch,
-            suffix,
-            style,
-            continuation: false,
-        };
+        let cell = &mut self.cells[index];
+        cell.set(chars.next().unwrap_or(' '), style);
+        cell.suffix.push_str(chars.as_str());
         for offset in 1..width {
-            self.cells[index + offset] = Cell::continuation(style);
+            self.cells[index + offset].set_continuation(style);
         }
         Ok(width)
     }
 
     /// Fill a rectangle with a glyph and style.
     pub fn fill(&mut self, style: &ResolvedStyle, r: Rect, ch: char) -> Result<()> {
-        self.fill_with(r, ch, |_| *style)
+        validate_cell_character(ch)?;
+        let Some(isec) = self.rect().intersect(r) else {
+            return Ok(());
+        };
+        let width = self.size.w as usize;
+        for y in isec.tl.y..isec.bottom() {
+            let start = y as usize * width + isec.tl.x as usize;
+            let end = start + isec.w as usize;
+            // Only a wide glyph across an edge reaches outside the row, and
+            // the fill overwrites the rest.
+            self.clear_for_write(start, *style);
+            self.clear_for_write(end - 1, *style);
+            self.clear_motion_range(start..end);
+            for cell in &mut self.cells[start..end] {
+                cell.set(ch, *style);
+            }
+        }
+        Ok(())
     }
 
     /// Fill a rectangle, resolving the style separately for each cell.
@@ -358,8 +421,8 @@ impl TermBuf {
     ) -> Result<()> {
         validate_cell_character(ch)?;
         if let Some(isec) = self.rect().intersect(r) {
-            let end_y = isec.tl.y.saturating_add(isec.h);
-            let end_x = isec.tl.x.saturating_add(isec.w);
+            let end_y = isec.bottom();
+            let end_x = isec.right();
             for y in isec.tl.y..end_y {
                 let row_start = y as usize * self.size.w as usize;
                 for x in isec.tl.x..end_x {
@@ -367,25 +430,11 @@ impl TermBuf {
                     let style = style_at(point);
                     let index = row_start + x as usize;
                     self.clear_for_write(index, style);
-                    self.cells[index] = Cell::new(ch, style);
+                    self.cells[index].set(ch, style);
                 }
             }
         }
         Ok(())
-    }
-
-    /// Restyle the complete grapheme at a cell without changing its text.
-    pub(crate) fn restyle_grapheme(&mut self, location: Point, style: ResolvedStyle) {
-        let Some(idx) = self.idx(location) else {
-            return;
-        };
-        let Some(range) = self.grapheme_span(idx) else {
-            return;
-        };
-        self.clear_motion(range.start);
-        for cell in &mut self.cells[range] {
-            cell.style = style;
-        }
     }
 
     /// Draw text clipped to the given line.
@@ -406,13 +455,13 @@ impl TermBuf {
         let Some(isec) = self.rect().intersect(l.rect()) else {
             return Ok(());
         };
-        let offset = isec.tl.x.saturating_sub(l.tl.x) as usize;
+        // The buffer starts at the origin, so the line starts inside it.
         let max = isec.w as usize;
-        let (out, _) = text::slice_by_columns(txt, offset, max);
+        let (out, _) = text::slice_by_columns(txt, 0, max);
         let mut col = 0usize;
         let mut x = isec.tl.x;
 
-        for grapheme in out.graphemes(true) {
+        for grapheme in text::graphemes(out) {
             let width = text::grapheme_width(grapheme);
             if width == 0 {
                 continue;
@@ -446,7 +495,7 @@ impl TermBuf {
     }
 
     /// Validate the canonical base-plus-continuation cell representation.
-    fn validate_canonical(&self) -> Result<()> {
+    pub(crate) fn validate_canonical(&self) -> Result<()> {
         let width = usize::try_from(self.size.w)
             .map_err(|_| Error::Internal("terminal buffer width does not fit usize".into()))?;
         if width == 0 {
@@ -502,14 +551,7 @@ impl TermBuf {
     pub fn rows(&self) -> Vec<Vec<String>> {
         let mut rows = Vec::with_capacity(self.size.h as usize);
         for y in 0..self.size.h {
-            let mut row = Vec::with_capacity(self.size.w as usize);
-            for x in 0..self.size.w {
-                let cell = self
-                    .get(Point { x, y })
-                    .expect("buffer coordinates should always be valid");
-                row.push(cell.rendered_text());
-            }
-            rows.push(row);
+            rows.push(self.row(y).iter().map(Cell::rendered_text).collect());
         }
         rows
     }
@@ -521,10 +563,7 @@ impl TermBuf {
             if y > 0 {
                 out.push('\n');
             }
-            for x in 0..self.size.w {
-                let cell = self
-                    .get(Point { x, y })
-                    .expect("buffer coordinates should always be valid");
+            for cell in self.row(y) {
                 cell.push_text(&mut out);
             }
         }
@@ -534,35 +573,56 @@ impl TermBuf {
     /// Diff this terminal buffer against a previous state, emitting changes
     /// to the provided render backend. The caller flushes the backend.
     pub fn emit_diff<R: RenderBackend>(&self, prev: &Self, backend: &mut R) -> Result<()> {
-        self.validate_canonical()?;
         prev.validate_canonical()?;
+        self.validate_canonical()?;
+        self.write_diff(prev, backend)
+    }
+
+    /// Diff this buffer against `prev` as `emit_diff` does, for buffers the
+    /// caller knows are canonical.
+    pub(crate) fn write_diff<R: RenderBackend>(&self, prev: &Self, backend: &mut R) -> Result<()> {
         if self.size != prev.size {
-            return self.emit(backend);
+            return self.write(backend);
         }
-        if self.cells == prev.cells {
+        // Whether each row differs from the row the terminal shows there.
+        let mut dirty: Vec<bool> = (0..self.size.h)
+            .map(|y| self.row(y) != prev.row(y))
+            .collect();
+        if !dirty.contains(&true) {
             return Ok(());
         }
-        if backend.supports_line_shift() {
-            let full = self.rect();
-            if let Some(shift) = detect_row_shift_in_rect(self, prev, full, MAX_ROW_SHIFT) {
-                return render_shifted_rect(self, backend, full, shift);
+        let scroll = backend
+            .supports_line_shift()
+            .then(|| detect_scroll(self, prev, &dirty))
+            .flatten();
+        let scroll = match scroll {
+            Some((scroll, reused)) => {
+                backend.shift_lines(scroll.top, scroll.bottom, scroll.shift)?;
+                for y in scroll.top..=scroll.bottom {
+                    dirty[y as usize] = true;
+                }
+                for y in reused {
+                    dirty[y as usize] = false;
+                }
+                Some(scroll)
             }
-            if let Some((rect, shift)) = detect_inner_shift(self, prev, MAX_ROW_SHIFT) {
-                return render_shifted_rect(self, backend, rect, shift);
-            }
-        }
+            None => None,
+        };
         let width = self.size.w as usize;
         let can_shift = backend.supports_char_shift();
-        let mut text = String::new();
+        let mut out = Emission::default();
         for y in 0..self.size.h {
-            let row_start = y as usize * width;
-            let row_end = row_start + width;
-            let current_row = &self.cells[row_start..row_end];
-            let prev_row = &prev.cells[row_start..row_end];
-
-            if current_row == prev_row {
+            let current_row = self.row(y);
+            let source = scroll.map_or(Some(y), |scroll| scroll.source(y));
+            let Some(source) = source else {
+                // The scroll exposed the row, so all of it repaints.
+                render_line_range(backend, current_row, y, 0, width, &mut out)?;
+                continue;
+            };
+            if !dirty[y as usize] {
                 continue;
             }
+            let prev_row = prev.row(source);
 
             if can_shift
                 && let Some(shift) = detect_line_shift(current_row, prev_row, MAX_LINE_SHIFT)
@@ -571,10 +631,10 @@ impl TermBuf {
                 let gap = shift.unsigned_abs() as usize;
                 backend.shift_chars(Point { x: 0, y }, shift)?;
                 if shift > 0 {
-                    render_line_range(backend, current_row, y, 0, gap, &mut text)?;
+                    render_line_range(backend, current_row, y, 0, gap, &mut out)?;
                 } else {
                     let start = width.saturating_sub(gap);
-                    render_line_range(backend, current_row, y, start, gap, &mut text)?;
+                    render_line_range(backend, current_row, y, start, gap, &mut out)?;
                 }
                 continue;
             }
@@ -603,7 +663,7 @@ impl TermBuf {
                     continue;
                 }
 
-                render_line_range(backend, current_row, y, start_x, end_x - start_x, &mut text)?;
+                render_line_range(backend, current_row, y, start_x, end_x - start_x, &mut out)?;
                 x = end_x;
             }
         }
@@ -615,13 +675,16 @@ impl TermBuf {
     /// backend.
     pub fn emit<R: RenderBackend>(&self, backend: &mut R) -> Result<()> {
         self.validate_canonical()?;
+        self.write(backend)
+    }
+
+    /// Emit this buffer in full as `emit` does, for a buffer the caller
+    /// knows is canonical.
+    pub(crate) fn write<R: RenderBackend>(&self, backend: &mut R) -> Result<()> {
         let width = self.size.w as usize;
-        let mut text = String::new();
+        let mut out = Emission::default();
         for y in 0..self.size.h {
-            let row_start = y as usize * width;
-            let row_end = row_start + width;
-            let row = &self.cells[row_start..row_end];
-            render_line_range(backend, row, y, 0, width, &mut text)?;
+            render_line_range(backend, self.row(y), y, 0, width, &mut out)?;
         }
         Ok(())
     }
@@ -680,184 +743,72 @@ fn detect_line_shift(current: &[Cell], prev: &[Cell], max_shift: usize) -> Optio
     None
 }
 
-/// Check whether two buffers have matching borders and a shifted interior.
-fn detect_inner_shift(current: &TermBuf, prev: &TermBuf, max_shift: usize) -> Option<(Rect, i32)> {
-    if current.size != prev.size {
-        return None;
-    }
-    if current.size.w <= 2 || current.size.h <= 2 {
-        return None;
-    }
-    if !borders_match(current, prev) {
-        return None;
-    }
-    if !side_columns_are_uniform(current) {
-        return None;
-    }
-
-    let rect = Rect::new(1, 1, current.size.w - 2, current.size.h - 2);
-    let shift = detect_row_shift_in_rect(current, prev, rect, max_shift)?;
-    Some((rect, shift))
+/// Rows `top..=bottom` that the terminal scrolls by `shift` rows, positive
+/// moving them down, before a diff repaints what still differs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Scroll {
+    /// First row of the region.
+    top: u32,
+    /// Last row of the region.
+    bottom: u32,
+    /// Rows the region moves, positive moving them down.
+    shift: i32,
 }
 
-/// Check that the outer border cells match between buffers.
-fn borders_match(current: &TermBuf, prev: &TermBuf) -> bool {
-    if current.size != prev.size {
-        return false;
-    }
-
-    let width = current.size.w as usize;
-    let height = current.size.h as usize;
-    if width == 0 || height == 0 {
-        return false;
-    }
-
-    let top = &current.cells[..width];
-    let prev_top = &prev.cells[..width];
-    if top != prev_top {
-        return false;
-    }
-
-    if height > 1 {
-        let bottom_start = (height - 1) * width;
-        let bottom = &current.cells[bottom_start..bottom_start + width];
-        let prev_bottom = &prev.cells[bottom_start..bottom_start + width];
-        if bottom != prev_bottom {
-            return false;
+impl Scroll {
+    /// Return the previous row that terminal row `y` shows after the scroll:
+    /// `None` for a row the scroll exposes, and `y` outside the region.
+    fn source(self, y: u32) -> Option<u32> {
+        if !(self.top..=self.bottom).contains(&y) {
+            return Some(y);
         }
+        let source = i64::from(y) - i64::from(self.shift);
+        (i64::from(self.top)..=i64::from(self.bottom))
+            .contains(&source)
+            .then_some(source as u32)
     }
-
-    if width > 1 && height > 2 {
-        for row in 1..height - 1 {
-            let row_start = row * width;
-            let row_end = row_start + width - 1;
-            if current.cells[row_start] != prev.cells[row_start]
-                || current.cells[row_end] != prev.cells[row_end]
-            {
-                return false;
-            }
-        }
-    }
-
-    true
 }
 
-/// Check that every interior row shares one first cell and one last cell. The
-/// production backend scrolls the full terminal width, so an interior shift is
-/// only safe when the side columns look the same after the scroll moves them.
-fn side_columns_are_uniform(buf: &TermBuf) -> bool {
-    let width = buf.size.w as usize;
-    let height = buf.size.h as usize;
-    let first = &buf.cells[width];
-    let last = &buf.cells[2 * width - 1];
-    (1..height - 1).all(|row| {
-        let row_start = row * width;
-        &buf.cells[row_start] == first && &buf.cells[row_start + width - 1] == last
-    })
-}
-
-/// Check whether two buffers are identical up to a vertical shift within a
-/// rect.
-fn detect_row_shift_in_rect(
+/// Find the scroll that lets the most changed rows show a previous row
+/// whole, if it saves more rows than it costs, and the rows it lets show
+/// their previous row.
+///
+/// A scroll costs the rows it exposes, and the unchanged rows inside its
+/// region, which it moves away.
+fn detect_scroll(
     current: &TermBuf,
     prev: &TermBuf,
-    rect: Rect,
-    max_shift: usize,
-) -> Option<i32> {
-    let height = rect.h as i32;
-    if rect.w == 0 || rect.h == 0 {
-        return None;
-    }
-
-    let max = max_shift.min(height.saturating_sub(2) as usize);
-    if max == 0 {
-        return None;
-    }
-
-    for shift in 1..=max {
-        let shift = shift as i32;
-        if buffer_matches_shift_in_rect(current, prev, rect, shift) {
-            return Some(shift);
-        }
-        if buffer_matches_shift_in_rect(current, prev, rect, -shift) {
-            return Some(-shift);
-        }
-    }
-    None
-}
-
-/// Shift the rows of `rect` on the backend and repaint the rows the shift
-/// exposed.
-fn render_shifted_rect<R: RenderBackend>(
-    buf: &TermBuf,
-    backend: &mut R,
-    rect: Rect,
-    shift: i32,
-) -> Result<()> {
-    backend.shift_lines(rect.tl.y, rect.tl.y + rect.h - 1, shift)?;
-    let width = buf.size.w as usize;
-    let count = shift.unsigned_abs();
-    let exposed = if shift > 0 {
-        rect.tl.y..rect.tl.y + count
-    } else {
-        rect.tl.y + rect.h - count..rect.tl.y + rect.h
-    };
-    // The backend scrolls the full terminal width, so repaint the whole exposed
-    // row.
-    let mut text = String::new();
-    for y in exposed {
-        let row_start = y as usize * width;
-        let row = &buf.cells[row_start..row_start + width];
-        render_line_range(backend, row, y, 0, width, &mut text)?;
-    }
-    Ok(())
-}
-
-/// Determine whether two buffers match for a given vertical shift within a
-/// rect.
-fn buffer_matches_shift_in_rect(current: &TermBuf, prev: &TermBuf, rect: Rect, shift: i32) -> bool {
-    if shift == 0 {
-        return false;
-    }
-
-    let height = rect.h as i32;
-    if shift.unsigned_abs() as i32 >= height {
-        return false;
-    }
-
-    let width = current.size.w as usize;
-    let rect_x = rect.tl.x as usize;
-    let rect_w = rect.w as usize;
-    if rect_x + rect_w > width {
-        return false;
-    }
-
-    let rect_top = rect.tl.y as i32;
-    let rect_bottom = rect_top + rect.h as i32;
-
-    if shift > 0 {
-        for y in rect_top + shift..rect_bottom {
-            let row = y as usize * width;
-            let prev_row = (y - shift) as usize * width;
-            let cur_slice = &current.cells[row + rect_x..row + rect_x + rect_w];
-            let prev_slice = &prev.cells[prev_row + rect_x..prev_row + rect_x + rect_w];
-            if cur_slice != prev_slice {
-                return false;
-            }
-        }
-    } else {
-        let limit = rect_bottom + shift;
-        for y in rect_top..limit {
-            let row = y as usize * width;
-            let prev_row = (y - shift) as usize * width;
-            let cur_slice = &current.cells[row + rect_x..row + rect_x + rect_w];
-            let prev_slice = &prev.cells[prev_row + rect_x..prev_row + rect_x + rect_w];
-            if cur_slice != prev_slice {
-                return false;
+    changed: &[bool],
+) -> Option<(Scroll, Vec<u32>)> {
+    let height = current.size.h;
+    let mut best: Option<(usize, Scroll, Vec<u32>)> = None;
+    for magnitude in 1..=MAX_ROW_SHIFT as i32 {
+        for shift in [magnitude, -magnitude] {
+            let reused: Vec<u32> = (0..height)
+                .filter(|&y| {
+                    let source = i64::from(y) - i64::from(shift);
+                    changed[y as usize]
+                        && (0..i64::from(height)).contains(&source)
+                        && current.row(y) == prev.row(source as u32)
+                })
+                .collect();
+            let (Some(&first), Some(&last)) = (reused.first(), reused.last()) else {
+                continue;
+            };
+            let (top, bottom) = if shift > 0 {
+                (first - shift.unsigned_abs(), last)
+            } else {
+                (first, last + shift.unsigned_abs())
+            };
+            let moved = (top..=bottom).filter(|&y| !changed[y as usize]).count();
+            let cost = moved + shift.unsigned_abs() as usize;
+            let saved = reused.len().saturating_sub(cost);
+            if saved > best.as_ref().map_or(0, |(saved, ..)| *saved) {
+                best = Some((saved, Scroll { top, bottom, shift }, reused));
             }
         }
     }
-    true
+    best.map(|(_, scroll, reused)| (scroll, reused))
 }
 
 /// Determine whether the current line matches the previous line shifted by
@@ -883,6 +834,16 @@ fn line_matches_shift(current: &[Cell], prev: &[Cell], shift: i32) -> bool {
     }
 }
 
+/// The state of one emission: the text of the run it is writing, and the
+/// style the backend last took.
+#[derive(Default)]
+struct Emission {
+    /// Text of the current run.
+    text: String,
+    /// Style the backend last took, which later runs in it need not repeat.
+    style: Option<ResolvedStyle>,
+}
+
 /// Render a slice of a single line using style runs from the current buffer.
 fn render_line_range<R: RenderBackend>(
     backend: &mut R,
@@ -890,7 +851,7 @@ fn render_line_range<R: RenderBackend>(
     y: u32,
     start: usize,
     len: usize,
-    text: &mut String,
+    out: &mut Emission,
 ) -> Result<()> {
     let Some((start, end)) = grapheme_range(row, start, len) else {
         return Ok(());
@@ -898,7 +859,7 @@ fn render_line_range<R: RenderBackend>(
 
     let mut x = start;
     while x < end {
-        x = render_styled_cells(backend, row, y, x, end, text)?;
+        x = render_styled_cells(backend, row, y, x, end, out)?;
     }
     Ok(())
 }
@@ -910,9 +871,10 @@ fn render_styled_cells<R: RenderBackend>(
     y: u32,
     start: usize,
     end: usize,
-    text: &mut String,
+    out: &mut Emission,
 ) -> Result<usize> {
     let style = &row[start].style;
+    let text = &mut out.text;
     text.clear();
     let mut x = start;
     let mut split_after_wide = false;
@@ -936,7 +898,11 @@ fn render_styled_cells<R: RenderBackend>(
         x += 1;
     }
 
-    backend.style(style)?;
+    if out.style != Some(*style) {
+        backend.style(style)?;
+        out.style = Some(*style);
+    }
+    let text = &out.text;
     if text.is_empty() {
         backend.text(Point { x: start as u32, y }, " ")?;
         return Ok(x.max(start + 1));

@@ -132,6 +132,14 @@ impl RouteWinner {
 }
 
 impl Core {
+    /// Return the node a probe starts from: `requested`, or else the focus,
+    /// or else the root. It must be attached.
+    pub(crate) fn probe_focus(&self, requested: Option<NodeId>) -> Result<NodeId> {
+        let focus = requested.or(self.focus).unwrap_or(self.root);
+        self.validate_attached_node(focus)?;
+        Ok(focus)
+    }
+
     /// Explain where `key` would go if the route started at `requested`.
     ///
     /// The walk consults the same resolver and widget predictions as key
@@ -141,9 +149,21 @@ impl Core {
         requested: Option<NodeId>,
         key: Key,
     ) -> Result<KeyRouteExplanation> {
-        let focus = requested.or(self.focus).unwrap_or(self.root);
-        self.validate_attached_node(focus)?;
+        let focus = self.probe_focus(requested)?;
         let focus_path = self.path_of(self.root, focus);
+        Ok(self.explain_key_from(focus, &focus_path, key))
+    }
+
+    /// Explain where `key` would go from `focus`, an attached node whose path
+    /// is `focus_path`, so a caller that explains many keys walks to the focus
+    /// once.
+    pub(crate) fn explain_key_from(
+        &self,
+        focus: NodeId,
+        focus_path: &Path,
+        key: Key,
+    ) -> KeyRouteExplanation {
+        let focus_path = focus_path.clone();
         if self.effective_transient_mode().is_some() {
             let outcome = match self.transient_winner(focus, key) {
                 Some((node, path, record)) => {
@@ -151,19 +171,19 @@ impl Core {
                 }
                 None => RouteOutcome::TransientDismiss,
             };
-            return Ok(KeyRouteExplanation {
+            return KeyRouteExplanation {
                 key,
                 focus,
                 focus_path,
                 steps: Vec::new(),
                 outcome,
-            });
+            };
         }
         let mut steps = Vec::new();
         let mut outcome = RouteOutcome::Unhandled;
         for (node, path) in self.route(focus) {
             let widget = self.predict_key(node, key, focus);
-            let selected = self.select_key_binding(node, &path, key, focus, &[]);
+            let selected = self.select_key_binding(node, &path, key, focus);
             steps.push(KeyRouteStep {
                 node,
                 path: path.clone(),
@@ -183,13 +203,13 @@ impl Core {
                 break;
             }
         }
-        Ok(KeyRouteExplanation {
+        KeyRouteExplanation {
             key,
             focus,
             focus_path,
             steps,
             outcome,
-        })
+        }
     }
 }
 

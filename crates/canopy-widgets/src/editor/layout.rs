@@ -1,6 +1,5 @@
 use canopy::{geom::Point, text};
 use icu_segmenter::{LineSegmenter, LineSegmenterBorrowed, options::LineBreakOptions};
-use unicode_segmentation::UnicodeSegmentation;
 
 use super::WrapMode;
 use crate::text_buffer::{LineChange, TextBuffer, TextPosition};
@@ -36,7 +35,7 @@ impl Wrap {
     fn caret_limit(self) -> usize {
         match self.mode {
             WrapMode::None => usize::MAX,
-            WrapMode::Soft => self.width,
+            WrapMode::Soft | WrapMode::Spaces => self.width,
         }
     }
 }
@@ -113,13 +112,34 @@ pub struct LayoutCache {
     total_lines: usize,
     /// Maximum display width across all lines.
     max_line_width: usize,
-    /// Cached wrap parameters.
-    wrap: Wrap,
-    /// Cached buffer revision.
-    revision: u64,
+    /// The wrap parameters and the buffer revision of the last build, or
+    /// `None` before the first.
+    built: Option<(Wrap, u64)>,
 }
 
 impl LayoutCache {
+    /// Account retained line and wrap vectors on the preparing worker.
+    pub(super) fn storage_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let mut bytes = self
+            .lines
+            .capacity()
+            .saturating_mul(size_of::<LineLayout>())
+            .saturating_add(
+                self.line_offsets
+                    .capacity()
+                    .saturating_mul(size_of::<usize>()),
+            );
+        for line in &self.lines {
+            bytes = bytes.saturating_add(
+                line.segments
+                    .capacity()
+                    .saturating_mul(size_of::<WrapSegment>()),
+            );
+        }
+        bytes
+    }
+
     /// Construct a new layout cache.
     pub fn new() -> Self {
         Self {
@@ -127,45 +147,38 @@ impl LayoutCache {
             line_offsets: vec![0],
             total_lines: 0,
             max_line_width: 0,
-            // No wrap parameters have a width of zero, so the first sync
-            // rebuilds.
-            wrap: Wrap {
-                mode: WrapMode::None,
-                width: 0,
-                tab_stop: 4,
-                caret: false,
-            },
-            revision: 0,
+            built: None,
         }
     }
 
     /// Synchronize layout state with the buffer and wrapping parameters.
     pub fn sync(&mut self, buffer: &mut TextBuffer, wrap: Wrap) {
-        if self.wrap != wrap {
-            let _ = buffer.take_change();
-            self.rebuild_all(buffer, wrap);
-            return;
-        }
-
         let revision = buffer.revision();
-        if revision == self.revision {
-            return;
+        match self.built {
+            Some((built, at)) if built == wrap => {
+                if at == revision {
+                    return;
+                }
+                match buffer.take_change() {
+                    Some(change) => {
+                        self.apply_change(buffer, wrap, change);
+                        self.built = Some((wrap, revision));
+                    }
+                    None => self.rebuild_all(buffer, wrap),
+                }
+            }
+            _ => {
+                let _ = buffer.take_change();
+                self.rebuild_all(buffer, wrap);
+            }
         }
-
-        if let Some(change) = buffer.take_change() {
-            self.apply_change(buffer, change);
-        } else {
-            self.rebuild_all(buffer, wrap);
-        }
-
-        self.revision = revision;
     }
 
     /// Return the cached `(total_lines, max_line_width)` when the cache is
     /// current for the buffer and the wrap parameters. A stale cache returns
     /// `None` so the caller can fall back to a direct scan.
     pub fn metrics_for(&self, buffer: &TextBuffer, wrap: Wrap) -> Option<(usize, usize)> {
-        (self.wrap == wrap && self.revision == buffer.revision())
+        (self.built == Some((wrap, buffer.revision())))
             .then_some((self.total_lines, self.max_line_width))
     }
 
@@ -173,10 +186,11 @@ impl LayoutCache {
     /// for the buffer and the tab stop. Line widths do not depend on
     /// wrapping.
     pub fn widest_for(&self, buffer: &TextBuffer, tab_stop: usize) -> Option<usize> {
-        (self.wrap.width > 0
-            && self.wrap.tab_stop == tab_stop
-            && self.revision == buffer.revision())
-        .then_some(self.max_line_width)
+        self.built
+            .is_some_and(|(wrap, revision)| {
+                wrap.tab_stop == tab_stop && revision == buffer.revision()
+            })
+            .then_some(self.max_line_width)
     }
 
     /// Return the total number of display lines.
@@ -200,15 +214,15 @@ impl LayoutCache {
     /// Map a text position to display coordinates.
     pub fn point_for_position(&self, buffer: &TextBuffer, position: TextPosition) -> Point {
         let line = position.line.min(self.lines.len().saturating_sub(1));
-        let Some(layout) = self.lines.get(line) else {
+        let (Some(layout), Some((wrap, _))) = (self.lines.get(line), self.built) else {
             return Point { x: 0, y: 0 };
         };
-        let display_col = buffer.column_for_position(position, self.wrap.tab_stop);
+        let display_col = buffer.column_for_position(position, wrap.tab_stop);
         segment_point(
             layout,
             display_col,
             self.line_offset(line),
-            self.wrap.caret_limit(),
+            wrap.caret_limit(),
         )
     }
 
@@ -219,7 +233,7 @@ impl LayoutCache {
     /// the wrap width, past which hanging blanks do not show.
     pub fn position_in_row(&self, buffer: &TextBuffer, row: usize, column: usize) -> TextPosition {
         let line = self.line_for_display(row);
-        let Some(layout) = self.lines.get(line) else {
+        let (Some(layout), Some((wrap, _))) = (self.lines.get(line), self.built) else {
             return TextPosition::new(0, 0);
         };
         let index = row
@@ -233,57 +247,48 @@ impl LayoutCache {
         } else {
             segment.width().saturating_sub(1)
         }
-        .min(self.wrap.caret_limit());
+        .min(wrap.caret_limit());
         buffer.position_for_column(
             line,
             segment.start_col.saturating_add(column.min(widest)),
-            self.wrap.tab_stop,
+            wrap.tab_stop,
         )
     }
 
-    /// Return the logical line index for a display line.
+    /// Return the logical line index for a display line, or the last line
+    /// for a display line past the end.
     pub(crate) fn line_for_display(&self, y: usize) -> usize {
-        if self.line_offsets.len() <= 1 {
-            return 0;
-        }
-        let mut low = 0usize;
-        let mut high = self.line_offsets.len().saturating_sub(1);
-        while low < high {
-            let mid = (low + high).div_ceil(2);
-            if self.line_offsets[mid] <= y {
-                low = mid;
-            } else {
-                high = mid.saturating_sub(1);
-            }
-        }
-        low.min(self.lines.len().saturating_sub(1))
+        self.line_offsets
+            .partition_point(|&offset| offset <= y)
+            .saturating_sub(1)
+            .min(self.lines.len().saturating_sub(1))
     }
 
     /// Rebuild the entire layout cache.
     fn rebuild_all(&mut self, buffer: &TextBuffer, wrap: Wrap) {
         self.lines.clear();
-        let line_count = buffer.line_count().max(1);
-        for line in 0..line_count {
-            self.lines.push(layout_line(&buffer.line_text(line), wrap));
+        self.lines
+            .extend(buffer.lines().map(|line| layout_line(&line, wrap)));
+        if self.lines.is_empty() {
+            self.lines.push(layout_line("", wrap));
         }
         self.rebuild_offsets();
-        self.wrap = wrap;
-        self.revision = buffer.revision();
+        self.built = Some((wrap, buffer.revision()));
     }
 
     /// Apply an incremental line change to the layout cache.
-    fn apply_change(&mut self, buffer: &TextBuffer, change: LineChange) {
+    fn apply_change(&mut self, buffer: &TextBuffer, wrap: Wrap, change: LineChange) {
         let start = change.start_line.min(self.lines.len());
         let end = start
             .saturating_add(change.old_line_count)
             .min(self.lines.len());
         let new_end = start.saturating_add(change.new_line_count);
         let replacement: Vec<_> = (start..new_end)
-            .map(|line| layout_line(&buffer.line_text(line), self.wrap))
+            .map(|line| layout_line(&buffer.line_text(line), wrap))
             .collect();
         self.lines.splice(start..end, replacement);
         if self.lines.is_empty() {
-            self.lines.push(layout_line("", self.wrap));
+            self.lines.push(layout_line("", wrap));
         }
         self.rebuild_offsets();
     }
@@ -312,7 +317,7 @@ pub fn point_for_position(buffer: &TextBuffer, position: TextPosition, wrap: Wra
     let layout_of = |index| layout_line(&buffer.line_text(index), wrap);
     let row = match wrap.mode {
         WrapMode::None => line,
-        WrapMode::Soft => (0..line)
+        WrapMode::Soft | WrapMode::Spaces => (0..line)
             .map(|index| layout_of(index).display_lines())
             .sum(),
     };
@@ -337,8 +342,8 @@ fn segment_point(layout: &LineLayout, display_col: usize, row: usize, limit: usi
 pub fn metrics(buffer: &TextBuffer, wrap: Wrap) -> (usize, usize) {
     let mut lines = 0usize;
     let mut max_width = 1usize;
-    for line in 0..buffer.line_count().max(1) {
-        let layout = layout_line(&buffer.line_text(line), wrap);
+    for line in buffer.lines() {
+        let layout = layout_line(&line, wrap);
         lines = lines.saturating_add(layout.display_lines());
         max_width = max_width.max(layout.display_width);
     }
@@ -365,6 +370,21 @@ fn is_blank(grapheme: &str) -> bool {
     matches!(grapheme, " " | "\t")
 }
 
+/// Return the byte offsets of `text` where a row may break when it breaks
+/// only after blanks: each grapheme that follows a blank and is not one.
+fn blank_breaks(text: &str) -> Vec<usize> {
+    let mut breaks = Vec::new();
+    let mut after_blank = false;
+    for (byte, grapheme) in text::grapheme_indices(text) {
+        let blank = is_blank(grapheme);
+        if after_blank && !blank {
+            breaks.push(byte);
+        }
+        after_blank = blank;
+    }
+    breaks
+}
+
 /// Build layout segments for a single logical line.
 ///
 /// Soft wrapping fills each row with graphemes. When a grapheme does not
@@ -376,11 +396,34 @@ fn is_blank(grapheme: &str) -> bool {
 /// row follows, where the caret after them shows.
 pub fn layout_line(text: &str, wrap: Wrap) -> LineLayout {
     let wrap_width = wrap.width.max(1);
+    // Printable ASCII is one column per byte, so a line of it that needs no
+    // breaks is one segment.
+    if text::printable_ascii(text) && (!wrap.mode.wraps() || text.len() <= wrap_width) {
+        let end = Mark {
+            char: text.len(),
+            col: text.len(),
+        };
+        return LineLayout {
+            segments: vec![WrapSegment::between(Mark { char: 0, col: 0 }, end)],
+            display_width: text.len(),
+        };
+    }
+    layout_graphemes(text, wrap)
+}
+
+/// Lay out a line as `layout_line` does, grapheme by grapheme.
+fn layout_graphemes(text: &str, wrap: Wrap) -> LineLayout {
+    let wrap_width = wrap.width.max(1);
     // A grapheme takes no more columns than bytes, except a tab, so a short
     // line without tabs fits its row and needs no breaks.
     let fits = text.len() <= wrap_width && !text.contains('\t');
-    let mut breaks =
-        (wrap.mode == WrapMode::Soft && !fits).then(|| LINE_BREAKS.segment_str(text).peekable());
+    let mut breaks = (wrap.mode.wraps() && !fits).then(|| {
+        let breaks: Box<dyn Iterator<Item = usize>> = match wrap.mode {
+            WrapMode::Spaces => Box::new(blank_breaks(text).into_iter()),
+            _ => Box::new(LINE_BREAKS.segment_str(text)),
+        };
+        breaks.peekable()
+    });
     let mut segments = Vec::new();
     let mut next = Mark { char: 0, col: 0 };
     let mut start = next;
@@ -393,7 +436,7 @@ pub fn layout_line(text: &str, wrap: Wrap) -> LineLayout {
     // Whether the last grapheme hangs past the end of its row.
     let mut hanging = false;
 
-    for (byte, grapheme) in text.grapheme_indices(true) {
+    for (byte, grapheme) in text::grapheme_indices(text) {
         let width = text::cell_width(grapheme, next.col, wrap.tab_stop);
         let blank = is_blank(grapheme);
         if let Some(breaks) = breaks.as_mut() {
@@ -464,11 +507,49 @@ mod tests {
     }
 
     #[test]
+    fn an_ascii_line_lays_out_as_its_graphemes_do() {
+        for text in ["", "a", "hello world", "the quick brown fox jumps", "  x  "] {
+            for width in [1, 3, 5, 11, 40] {
+                for mode in [WrapMode::None, WrapMode::Soft, WrapMode::Spaces] {
+                    for caret in [false, true] {
+                        let wrap = Wrap::new(mode, width, 4, caret);
+                        assert_eq!(
+                            layout_line(text, wrap),
+                            layout_graphemes(text, wrap),
+                            "{text:?} {width} {mode:?} {caret}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wrap_layout_splits_lines() {
         let line = "hello";
         let layout = layout_line(line, soft(2));
         assert_eq!(layout.segments.len(), 3);
         assert_eq!(layout.display_width, 5);
+    }
+
+    #[test]
+    fn spaces_wrap_breaks_only_after_blanks() {
+        let rows = |text: &str, width| -> Vec<String> {
+            let chars: Vec<char> = text.chars().collect();
+            layout_line(text, Wrap::new(WrapMode::Spaces, width, 4, true))
+                .segments
+                .iter()
+                .map(|segment| chars[segment.start_char..segment.end_char].iter().collect())
+                .collect()
+        };
+        assert_eq!(rows("the quick brown fox", 10), ["the quick ", "brown fox"]);
+        // A hyphen or a slash keeps its word whole.
+        assert_eq!(
+            rows("a well-known and/or", 11),
+            ["a ", "well-known ", "and/or"]
+        );
+        // A word wider than a row still breaks between graphemes.
+        assert_eq!(rows("abcdefgh", 3), ["abc", "def", "gh"]);
     }
 
     #[test]
@@ -604,11 +685,11 @@ mod tests {
                 let row: String = chars[segment.start_char..segment.end_char].iter().collect();
                 let trimmed = row.trim_end_matches([' ', '\t']);
                 let mut col = segment.start_col;
-                for grapheme in trimmed.graphemes(true) {
+                for grapheme in text::graphemes(trimmed) {
                     col += text::cell_width(grapheme, col, 4);
                 }
                 prop_assert!(
-                    col - segment.start_col <= width || trimmed.graphemes(true).count() == 1,
+                    col - segment.start_col <= width || text::graphemes(trimmed).count() == 1,
                     "row {row:?} is too wide for {width}",
                 );
             }
@@ -623,7 +704,7 @@ mod tests {
             let mut cache = LayoutCache::new();
             cache.sync(&mut buffer, soft(width));
             let mut column = 0;
-            for grapheme in iter::once("").chain(text.graphemes(true)) {
+            for grapheme in iter::once("").chain(text::graphemes(&text)) {
                 column += grapheme.chars().count();
                 let position = TextPosition::new(0, column);
                 let cached = cache.point_for_position(&buffer, position);
@@ -631,6 +712,27 @@ mod tests {
                 prop_assert!(cached.x as usize <= width);
             }
         }
+    }
+
+    #[test]
+    fn a_cache_answers_only_once_built_and_while_current() {
+        let mut buffer = TextBuffer::new("ab\tc");
+        let mut cache = LayoutCache::new();
+        assert_eq!(cache.metrics_for(&buffer, soft(4)), None);
+        assert_eq!(cache.widest_for(&buffer, 4), None);
+        assert_eq!(
+            cache.point_for_position(&buffer, TextPosition::new(0, 2)),
+            Point { x: 0, y: 0 }
+        );
+        cache.sync(&mut buffer, soft(4));
+        assert_eq!(cache.metrics_for(&buffer, soft(4)), Some((2, 5)));
+        assert_eq!(cache.metrics_for(&buffer, soft(3)), None);
+        assert_eq!(cache.widest_for(&buffer, 4), Some(5));
+        assert_eq!(cache.widest_for(&buffer, 8), None);
+        buffer.insert_text("d");
+        assert_eq!(cache.metrics_for(&buffer, soft(4)), None);
+        cache.sync(&mut buffer, soft(4));
+        assert_eq!(cache.metrics_for(&buffer, soft(4)), Some((2, 6)));
     }
 
     #[test]
@@ -697,6 +799,8 @@ mod tests {
         assert_eq!(cache.line_for_display(0), 0);
         assert_eq!(cache.line_for_display(1), 1);
         assert_eq!(cache.line_for_display(2), 1);
+        assert_eq!(cache.line_for_display(9), 1);
+        assert_eq!(LayoutCache::new().line_for_display(0), 0);
     }
 
     #[test]

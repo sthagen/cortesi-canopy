@@ -51,8 +51,9 @@ pub enum AnimationStart {
 /// When repeating motion holds at rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Pause {
-    /// While the operator is idle or the terminal lacks focus. Decoration
-    /// pauses so, and costs nothing while nobody watches it.
+    /// While the terminal lacks focus, or after the operator has given no
+    /// input for the idle pause, minutes by default. Decoration pauses so,
+    /// and costs nothing while nobody watches it.
     #[default]
     Idle,
     /// Never. A busy indicator moves for as long as it shows, so that the
@@ -63,14 +64,14 @@ pub enum Pause {
 impl Pause {
     /// Return whether repeating motion holds at rest at the clocks' time.
     pub(crate) fn holds(self, clocks: &MotionClocks) -> bool {
-        self == Self::Idle && clocks.paused
+        self == Self::Idle && clocks.rest.paused()
     }
 }
 
 /// The time that binds an [`AnimationStart::Shown`] animation, shared by its
 /// clones.
 #[derive(Clone, Default)]
-pub(crate) struct ShownAt(Arc<OnceLock<Instant>>);
+pub struct ShownAt(Arc<OnceLock<Instant>>);
 
 impl ShownAt {
     /// Return the bound time.
@@ -99,7 +100,7 @@ impl PartialEq for ShownAt {
 
 /// The clocks that motion evaluates against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MotionClocks {
+pub struct MotionClocks {
     /// Current driver time.
     pub now: Instant,
     /// Shared start of [`AnimationStart::Epoch`] animations.
@@ -109,10 +110,35 @@ pub(crate) struct MotionClocks {
     /// Start of the primary cursor's motion: its last change, or the last
     /// input event if that is later.
     pub cursor: Instant,
-    /// Whether repeating motion holds at rest, while idle or unfocused.
-    pub paused: bool,
-    /// Whether the terminal has focus.
-    pub focused: bool,
+    /// How far motion has come to rest.
+    pub rest: Rest,
+}
+
+/// How far motion has come to rest, each step holding more still.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rest {
+    /// Everything moves.
+    Moving,
+    /// The blink pause passed: the primary cursor holds at rest, and
+    /// repeating motion still moves.
+    CursorResting,
+    /// The idle pause passed: repeating motion holds at rest too.
+    Idle,
+    /// The terminal lacks focus: everything holds, and the primary cursor
+    /// shows dimmed.
+    Unfocused,
+}
+
+impl Rest {
+    /// Return whether repeating motion holds at rest.
+    pub(crate) fn paused(self) -> bool {
+        matches!(self, Self::Idle | Self::Unfocused)
+    }
+
+    /// Return whether the primary cursor holds at rest.
+    pub(crate) fn cursor_rests(self) -> bool {
+        self != Self::Moving
+    }
 }
 
 impl MotionClocks {
@@ -124,8 +150,7 @@ impl MotionClocks {
             epoch: now,
             last_input: now,
             cursor: now,
-            paused: false,
-            focused: true,
+            rest: Rest::Moving,
         }
     }
 }
@@ -133,8 +158,9 @@ impl MotionClocks {
 /// Colors over time: stops over one run, a run length, and a repeat.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Animation {
-    /// Colors over one run, as gradient stops are colors over space.
-    pub stops: Vec<GradientStop>,
+    /// Colors over one run, as gradient stops are colors over space. Never
+    /// empty.
+    stops: Vec<GradientStop>,
     /// Length of one run.
     pub duration: Duration,
     /// What follows one run.
@@ -170,6 +196,11 @@ impl Animation {
         }
     }
 
+    /// The stops in offset order. An animation always has at least one.
+    pub fn stops(&self) -> &[GradientStop] {
+        &self.stops
+    }
+
     /// Fade once from `from` to `to`, from the first frame that shows it.
     pub fn fade(from: Color, to: Color, duration: Duration) -> Self {
         Self::new(
@@ -193,7 +224,8 @@ impl Animation {
 
     /// Show `on` for `on_time`, then `off` for `off_time`, in a loop.
     pub fn blink(on: Color, off: Color, on_time: Duration, off_time: Duration) -> Self {
-        let duration = on_time + off_time;
+        // A blink too long for a duration holds its first color.
+        let duration = on_time.saturating_add(off_time);
         let split = if duration.is_zero() {
             1.0
         } else {
@@ -396,7 +428,10 @@ impl Animation {
         if self.easing != Easing::Hold {
             let next = clocks.now + sample;
             return Some(match self.repeat {
-                Repeat::Once => next.min(start + self.duration),
+                // A run that ends past the clock's range samples on.
+                Repeat::Once => start
+                    .checked_add(self.duration)
+                    .map_or(next, |end| next.min(end)),
                 Repeat::Loop | Repeat::Alternate => next,
             });
         }
@@ -440,7 +475,7 @@ fn nanos(n: u128) -> Duration {
 }
 
 /// Ease a position with a cubic in-out curve.
-pub(crate) fn ease_in_out(t: f32) -> f32 {
+pub fn ease_in_out(t: f32) -> f32 {
     if t < 0.5 {
         4.0 * t * t * t
     } else {
@@ -532,7 +567,7 @@ mod tests {
         let t0 = Instant::now();
         let blink = Animation::blink(Color::White, Color::Black, MS(600), MS(400));
         let paused = MotionClocks {
-            paused: true,
+            rest: Rest::Idle,
             ..clocks(t0, 700)
         };
         assert_eq!(blink.color(&paused), Color::White);
@@ -545,7 +580,7 @@ mod tests {
         let blink =
             Animation::blink(Color::White, Color::Black, MS(600), MS(400)).with_pause(Pause::Never);
         let paused = MotionClocks {
-            paused: true,
+            rest: Rest::Idle,
             ..clocks(t0, 700)
         };
         assert_eq!(blink.color(&paused), Color::Black);
@@ -568,5 +603,21 @@ mod tests {
         };
         assert_eq!(held.color(&after), Color::White);
         assert_eq!(held.next_change(&after, sample), Some(t0 + MS(2250)));
+    }
+
+    #[test]
+    fn a_blink_too_long_for_a_duration_holds_its_first_color() {
+        let t0 = Instant::now();
+        let blink = Animation::blink(Color::White, Color::Black, Duration::MAX, MS(400));
+        assert_eq!(blink.duration, Duration::MAX);
+        assert_eq!(blink.color(&clocks(t0, 1000)), Color::White);
+    }
+
+    #[test]
+    fn a_run_that_ends_past_the_clocks_range_samples_on() {
+        let t0 = Instant::now();
+        let fade = Animation::fade(Color::White, Color::Black, Duration::MAX);
+        fade.bind_shown(t0);
+        assert_eq!(fade.next_change(&clocks(t0, 0), MS(33)), Some(t0 + MS(33)));
     }
 }

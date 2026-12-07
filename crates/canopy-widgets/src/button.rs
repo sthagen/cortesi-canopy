@@ -7,14 +7,13 @@ use canopy::{
     commands::{CommandCall, CommandStatus},
     derive_commands,
     error::Result,
-    geom::{Line, Rect, Size},
+    geom::{FrameRects, Line, Rect, Size},
     layout::{Layout, MeasureConstraints, Measurement},
     render::Render,
     runtime::WidgetSemantics,
     style::{WidgetState, roles},
     text,
 };
-use unicode_segmentation::UnicodeSegmentation;
 
 use crate::border::BoxGlyphs;
 
@@ -172,6 +171,12 @@ impl Button {
         self.active = active;
     }
 
+    /// Replace the label, so a button can show the state of what it
+    /// changes. A label of another width takes effect at the next layout.
+    pub fn set_label(&mut self, label: impl Into<String>) {
+        self.label = label.into();
+    }
+
     /// Return the size that the button takes: its label with padding, in the
     /// rows of its look.
     pub fn size(&self) -> Size {
@@ -295,52 +300,6 @@ impl Button {
         }
         Ok(())
     }
-
-    /// Draw a box border of `glyphs` around `area`.
-    fn draw_border(render: &mut Render, area: Rect, glyphs: BoxGlyphs) -> Result<()> {
-        let right = area.tl.x + area.w - 1;
-        let bottom = area.tl.y + area.h - 1;
-        let span = area.w.saturating_sub(2);
-        let border = roles::BORDER;
-        render.text(
-            border,
-            Line::new(area.tl.x, area.tl.y, 1),
-            &glyphs.topleft.to_string(),
-        )?;
-        render.fill(
-            border,
-            Rect::new(area.tl.x + 1, area.tl.y, span, 1),
-            glyphs.horizontal,
-        )?;
-        render.text(
-            border,
-            Line::new(right, area.tl.y, 1),
-            &glyphs.topright.to_string(),
-        )?;
-        for y in area.tl.y + 1..bottom {
-            render.text(
-                border,
-                Line::new(area.tl.x, y, 1),
-                &glyphs.vertical.to_string(),
-            )?;
-            render.text(border, Line::new(right, y, 1), &glyphs.vertical.to_string())?;
-        }
-        render.text(
-            border,
-            Line::new(area.tl.x, bottom, 1),
-            &glyphs.bottomleft.to_string(),
-        )?;
-        render.fill(
-            border,
-            Rect::new(area.tl.x + 1, bottom, span, 1),
-            glyphs.horizontal,
-        )?;
-        render.text(
-            border,
-            Line::new(right, bottom, 1),
-            &glyphs.bottomright.to_string(),
-        )
-    }
 }
 
 impl Register for Button {
@@ -407,9 +366,7 @@ impl Widget for Button {
             }
             ButtonLook::Bordered(glyphs) => {
                 rndr.fill("fill", area, ' ')?;
-                if area.h >= 3 && area.w >= 2 {
-                    Self::draw_border(rndr, area, glyphs)?;
-                }
+                glyphs.draw(rndr, roles::BORDER, FrameRects::new(area, 1))?;
             }
         }
         self.draw_label(rndr, area)
@@ -426,7 +383,7 @@ impl Widget for Button {
 /// The range is a whole grapheme cluster, so a highlighted letter keeps any
 /// mark that belongs to it rather than being split from it.
 fn accelerator_range(label: &str, accelerator: char) -> Option<Range<usize>> {
-    label.grapheme_indices(true).find_map(|(offset, grapheme)| {
+    text::grapheme_indices(label).find_map(|(offset, grapheme)| {
         names_grapheme(grapheme, accelerator).then(|| offset..offset + grapheme.len())
     })
 }
@@ -894,7 +851,10 @@ mod tests {
             .notices()
             .last()
             .expect("the failed activation is a notice");
-        assert_eq!(notice.source, NoticeSource::Binding);
+        assert_eq!(
+            notice.failure.expect("a caught failure").source,
+            NoticeSource::Binding
+        );
         Ok(())
     }
 
@@ -1253,14 +1213,9 @@ mod tests {
             ] {
                 setup.bind(
                     input,
-                    BindingOptions {
-                        show_in_help: true,
-                        path: Some("**/dialog/**/".parse()?),
-                        tier: BindingTier::Framework(GUARDED),
-                        description: description.to_string(),
-                        source: None,
-                        phase: Some(BindingPhase::AfterWidget),
-                    },
+                    BindingOptions::new(BindingTier::Framework(GUARDED), description)
+                        .with_path("**/dialog/**/".parse()?)
+                        .with_phase(BindingPhase::AfterWidget),
                     BindingAction::Command(Button::call_press()),
                 )?;
             }

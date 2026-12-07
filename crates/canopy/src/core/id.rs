@@ -7,18 +7,45 @@ use std::{
 
 use slotmap::{SlotMap, new_key_type};
 
+use crate::core::error::{Error, Result};
+
 new_key_type! {
     /// Arena key kept private so slotmap's sentinel-key API cannot leak.
     struct RawNodeId;
 }
 
 /// Opaque identifier for a node in an application tree.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(RawNodeId);
 
-impl Debug for NodeId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_tuple("NodeId").field(&self.0).finish()
+/// A widget node and the incarnation it held when the stamp was taken.
+///
+/// A node keeps its ID when its widget is replaced, so work that belongs to
+/// one widget checks the stamp: a stamp of a node that is gone, or that holds
+/// another widget now, has expired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WidgetStamp {
+    /// The node.
+    node: NodeId,
+    /// The widget incarnation of the node.
+    incarnation: u64,
+}
+
+impl WidgetStamp {
+    /// Stamp `node` with its current incarnation.
+    pub(crate) const fn new(node: NodeId, incarnation: u64) -> Self {
+        Self { node, incarnation }
+    }
+
+    /// Return the node.
+    #[must_use]
+    pub const fn node(self) -> NodeId {
+        self.node
+    }
+
+    /// Return the widget incarnation.
+    pub(crate) const fn incarnation(self) -> u64 {
+        self.incarnation
     }
 }
 
@@ -50,6 +77,17 @@ impl<T> NodeArena<T> {
     /// Mutably borrow the value for an identifier.
     pub fn get_mut(&mut self, id: NodeId) -> Option<&mut T> {
         self.0.get_mut(id.0)
+    }
+
+    /// Borrow the value for an identifier, or fail with `Error::NodeNotFound`.
+    pub fn require(&self, id: NodeId) -> Result<&T> {
+        self.get(id).ok_or(Error::NodeNotFound(id))
+    }
+
+    /// Mutably borrow the value for an identifier, or fail with
+    /// `Error::NodeNotFound`.
+    pub fn require_mut(&mut self, id: NodeId) -> Result<&mut T> {
+        self.get_mut(id).ok_or(Error::NodeNotFound(id))
     }
 
     /// Remove and return the value for an identifier.

@@ -1,6 +1,6 @@
 {
   "title": "Canopy widgets",
-  "generated": 1790923088,
+  "generated": 1795421653,
   "font_size": 14.0,
   "scale": 2.0,
   "sizes": [
@@ -8,42 +8,239 @@
   ],
   "pages": [
     {
-      "id": "biggym",
+      "id": "big",
       "title": "Big text gym",
       "caption": "Custom text in BigText, fitted to its area, with every setting beside it.",
-      "script": "biggym.luau",
+      "script": "big.luau",
       "shots": [
         {
           "size": "110x36",
-          "file": "biggym-110x36.png",
+          "file": "big-110x36.png",
           "width": 1870,
           "height": 1332
         }
       ]
     },
     {
-      "id": "biggym-area",
+      "id": "big-area",
       "title": "Big text in an area",
       "caption": "A smaller area, centered, in a gradient: the fit takes a smaller face.",
-      "script": "biggym.luau",
+      "script": "big.luau",
       "shots": [
         {
           "size": "110x36",
-          "file": "biggym-area-110x36.png",
+          "file": "big-area-110x36.png",
           "width": 1870,
           "height": 1332
         }
       ]
     },
     {
-      "id": "biggym-ladder",
+      "id": "big-ladder",
       "title": "Big text ladder",
       "caption": "The text in every face, at the scale of the settings.",
-      "script": "biggym.luau",
+      "script": "big.luau",
       "shots": [
         {
           "size": "110x36",
-          "file": "biggym-ladder-110x36.png",
+          "file": "big-ladder-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "big-halves",
+      "title": "Big text in half blocks",
+      "caption": "The same area in half blocks, for a font without octants: the ladder loses the step between each two half-block scales.",
+      "script": "big.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "big-halves-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "block-edit",
+      "title": "Block editor",
+      "caption": "e opens Canopy's editor on the marked block's source, in its place between the rendered blocks above and below.",
+      "script": "block-edit.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "block-edit-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "block-edit-typed",
+      "title": "Typing",
+      "caption": "The editor grows with its text, and the blocks below move down.",
+      "script": "block-edit.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "block-edit-typed-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "block-edit-committed",
+      "title": "Committed",
+      "caption": "Esc commits: the reader shows the new text on the same rows, and the host applies the edit to its own copy.",
+      "script": "block-edit.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "block-edit-committed-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "block-edit-tall",
+      "title": "Tall block",
+      "caption": "The editor on a block taller than the view opens at the line the view showed.",
+      "script": "block-edit.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "block-edit-tall-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "block-edit-discard",
+      "title": "Discard",
+      "caption": "Ctrl-x asks before it discards the changes; k returns to the editor.",
+      "script": "block-edit.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "block-edit-discard-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "block-edit-locked",
+      "title": "Locked",
+      "caption": "While the host locks the blocks, e shows the host's notice instead of an editor.",
+      "script": "block-edit.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "block-edit-locked-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "block-cursor",
+      "title": "Block cursor",
+      "caption": "A bar in the left margin marks every row of one edit unit: here the title.",
+      "script": "blocks.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "block-cursor-110x36.png",
+          "width": 1870,
+          "height": 1332,
+          "missing": [
+            "界",
+            "👩",
+            "💻"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "block-cursor-paragraph",
+      "title": "Next unit",
+      "caption": "j and k move the cursor a unit at a time; a paragraph is all its source lines.",
+      "script": "blocks.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "block-cursor-paragraph-110x36.png",
+          "width": 1870,
+          "height": 1332,
+          "missing": [
+            "界",
+            "👩",
+            "💻"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "block-cursor-object",
+      "title": "Object in a unit",
+      "caption": "Tab moves the object cursor inside the block cursor, which follows to the object's unit.",
+      "script": "blocks.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "block-cursor-object-110x36.png",
+          "width": 1870,
+          "height": 1332,
+          "missing": [
+            "界",
+            "👩",
+            "💻"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "block-cursor-list",
+      "title": "List items",
+      "caption": "Each list item is a unit of its own, nested items included.",
+      "script": "blocks.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "block-cursor-list-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "block-cursor-tall",
+      "title": "Tall unit",
+      "caption": "A unit taller than the view shows its top as the cursor enters it.",
+      "script": "blocks.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "block-cursor-tall-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "block-cursor-tall-paged",
+      "title": "Paging a tall unit",
+      "caption": "Inside a tall unit, j scrolls a page less two rows and the cursor stays.",
+      "script": "blocks.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "block-cursor-tall-paged-110x36.png",
           "width": 1870,
           "height": 1332
         }
@@ -64,14 +261,14 @@
       ]
     },
     {
-      "id": "chartgym",
+      "id": "chart",
       "title": "Charts",
       "caption": "Big numbers, meters, sparklines, and column charts, updating live.",
-      "script": "chartgym.luau",
+      "script": "chart.luau",
       "shots": [
         {
           "size": "110x36",
-          "file": "chartgym-110x36.png",
+          "file": "chart-110x36.png",
           "width": 1870,
           "height": 1332
         }
@@ -81,7 +278,7 @@
       "id": "big-text",
       "title": "Big text",
       "caption": "The faces of BigText at scale 1: Canopy's compact numerals, then the sizes of Tamzen.",
-      "script": "chartgym.luau",
+      "script": "chart.luau",
       "shots": [
         {
           "size": "110x36",
@@ -92,28 +289,42 @@
       ]
     },
     {
-      "id": "editorgym",
+      "id": "editor",
       "title": "Editor",
       "caption": "The multi-line editor.",
-      "script": "editorgym.luau",
+      "script": "editor.luau",
       "shots": [
         {
           "size": "110x36",
-          "file": "editorgym-110x36.png",
+          "file": "editor-110x36.png",
           "width": 1870,
           "height": 1332
         }
       ]
     },
     {
-      "id": "fontgym",
+      "id": "font",
       "title": "Font banners",
       "caption": "TrueType fonts drawn as large text for banners and headers.",
-      "script": "fontgym.luau",
+      "script": "font.luau",
       "shots": [
         {
           "size": "110x36",
-          "file": "fontgym-110x36.png",
+          "file": "font-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "font-blocks",
+      "title": "Font banners in block elements",
+      "caption": "The banners in the block elements alone, for a font without the mosaics.",
+      "script": "font.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "font-blocks-110x36.png",
           "width": 1870,
           "height": 1332
         }
@@ -122,7 +333,7 @@
     {
       "id": "imgview",
       "title": "Image viewer",
-      "caption": "An image drawn in the terminal.",
+      "caption": "An image drawn in the terminal, in octants, sextants, and smooth mosaics.",
       "script": "imgview.luau",
       "shots": [
         {
@@ -134,10 +345,434 @@
       ]
     },
     {
+      "id": "imgview-blocks",
+      "title": "Image in block elements",
+      "caption": "The same image in the block elements alone, for a font without the mosaics: coarser edges.",
+      "script": "imgview.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "imgview-blocks-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "imgview-glyphs",
+      "title": "Glyph chart",
+      "caption": "Every glyph of the full tier between bars, and runs that should join.",
+      "script": "imgview.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "imgview-glyphs-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "rendered",
+      "title": "Markdown",
+      "caption": "Rendered hierarchy, links, code cards, and shared table previews.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "rendered-110x36.png",
+          "width": 1870,
+          "height": 1332,
+          "missing": [
+            "界",
+            "👩",
+            "💻"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "document-menu",
+      "title": "Document menu",
+      "caption": "Gym controls live in which-key menus; d lists the fixtures.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "document-menu-110x36.png",
+          "width": 1870,
+          "height": 1332,
+          "missing": [
+            "界",
+            "👩",
+            "💻"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "selected-link",
+      "title": "Selected link",
+      "caption": "The object cursor selects a readable label with an inspectable destination.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "selected-link-110x36.png",
+          "width": 1870,
+          "height": 1332,
+          "missing": [
+            "界",
+            "👩",
+            "💻"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "code-inspector",
+      "title": "Code inspector",
+      "caption": "The code inspector pins the exact payload for selection and copy.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "code-inspector-110x36.png",
+          "width": 1870,
+          "height": 1332,
+          "missing": [
+            "界",
+            "👩",
+            "💻"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "table-inspector",
+      "title": "Table rectangle",
+      "caption": "The shared TableView inspector navigates and selects the complete dataset.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "table-inspector-110x36.png",
+          "width": 1870,
+          "height": 1332,
+          "missing": [
+            "界",
+            "👩",
+            "💻"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cell-detail",
+      "title": "Full cell detail",
+      "caption": "Full values remain readable and copyable beyond one-line previews.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "cell-detail-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "wide-table-inspector",
+      "title": "Wide table",
+      "caption": "Every value shows in full: values wrap within columns that fit the inspector.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "wide-table-inspector-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "search",
+      "title": "Search hidden payloads",
+      "caption": "Search covers complete code, table, and source-card content.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "search-110x36.png",
+          "width": 1870,
+          "height": 1332,
+          "missing": [
+            "界",
+            "👩",
+            "💻"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "quotes",
+      "title": "Quote rails",
+      "caption": "A quote's rail runs unbroken past the lists, code cards, tables, and nested quotes it holds.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "quotes-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "alerts",
+      "title": "Alert tones",
+      "caption": "Alerts colour their rail and label by tone; common labels from other tools take the closest kind.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "alerts-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "images",
+      "title": "Embedded images",
+      "caption": "An image alone in its paragraph shows the host's image in block mosaics; an Obsidian embed takes its width.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "images-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "embeds",
+      "title": "Note embeds",
+      "caption": "An embed shows the section of the note it names, and a link that names nothing shows faint.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "embeds-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "headings",
+      "title": "Heading weights",
+      "caption": "All six heading levels in one run, each over a line of body text, to compare their weights.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "headings-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "source-inspector",
+      "title": "Pinned source",
+      "caption": "The source inspector pins the displayed revision and retains original syntax.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "source-inspector-110x36.png",
+          "width": 1870,
+          "height": 1332,
+          "missing": [
+            "界",
+            "👩",
+            "💻"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "source",
+      "title": "Source presentation",
+      "caption": "A sibling Source surface over the same accepted bytes and epoch.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "source-110x36.png",
+          "width": 1870,
+          "height": 1332,
+          "missing": [
+            "界",
+            "👩",
+            "💻"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "receiving-code",
+      "title": "Receiving code",
+      "caption": "A receiving code card is visible while earlier content remains interactive.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "receiving-code-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "literal-table",
+      "title": "Open table",
+      "caption": "Trailing tables remain literal Markdown until their interpretation is stable.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "literal-table-110x36.png",
+          "width": 1870,
+          "height": 1332,
+          "missing": [
+            "界",
+            "👩",
+            "💻"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "complete-table",
+      "title": "Published grid",
+      "caption": "A following block publishes the shared prepared table and its inspector together.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "complete-table-110x36.png",
+          "width": 1870,
+          "height": 1332,
+          "missing": [
+            "界",
+            "👩",
+            "💻"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "aborted",
+      "title": "Aborted stream",
+      "caption": "Accepted source stays available after an explicit abort.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "aborted-110x36.png",
+          "width": 1870,
+          "height": 1332,
+          "missing": [
+            "界",
+            "👩",
+            "💻"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "unavailable",
+      "title": "Unavailable browser action",
+      "caption": "An unsafe destination remains inspectable with Open disabled.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "unavailable-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "syntax-limit",
+      "title": "Syntax limit",
+      "caption": "A large immutable code payload opens as plain text above the syntax cap.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "syntax-limit-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "partial-source",
+      "title": "Partial file",
+      "caption": "A labeled retained prefix offers Source while Rendered is unavailable.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "partial-source-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "ascii-light-narrow",
+      "title": "ASCII, light, narrow",
+      "caption": "The whole gym uses a 40-column view, portable decoration, and the light palette.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "ascii-light-narrow-110x36.png",
+          "width": 1870,
+          "height": 1332,
+          "missing": [
+            "界",
+            "👩",
+            "💻"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "narrow-table-scrolled",
+      "title": "Sideways scroll",
+      "caption": "A grid too wide for the inspector even with narrowed columns scrolls sideways.",
+      "script": "markdown.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "narrow-table-scrolled-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
       "id": "widgets",
       "title": "Widgets",
       "caption": "Buttons in each look and state, inputs, a selector, and a dropdown.",
-      "script": "stylegym.luau",
+      "script": "style.luau",
       "shots": [
         {
           "size": "110x36",
@@ -151,7 +786,7 @@
       "id": "palette",
       "title": "Themes",
       "caption": "The palette of a theme, and the roles that its rules colour.",
-      "script": "stylegym.luau",
+      "script": "style.luau",
       "shots": [
         {
           "size": "110x36",
@@ -165,7 +800,7 @@
       "id": "syntax",
       "title": "Syntax",
       "caption": "Code in the syntax colours of the theme.",
-      "script": "stylegym.luau",
+      "script": "style.luau",
       "shots": [
         {
           "size": "110x36",
@@ -174,8 +809,184 @@
           "height": 1332
         }
       ]
+    },
+    {
+      "id": "table",
+      "title": "TableView",
+      "caption": "Fixed headers and row numbers over a keyed table, with full Unicode cell values.",
+      "script": "table.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "table-110x36.png",
+          "width": 1870,
+          "height": 1332,
+          "missing": [
+            "↵",
+            "界"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "table-selection",
+      "title": "Table selection",
+      "caption": "Rectangle membership spans rows and columns; TSV copy preserves the full values.",
+      "script": "table.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "table-selection-110x36.png",
+          "width": 1870,
+          "height": 1332,
+          "missing": [
+            "↵",
+            "界"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "table-scrolled",
+      "title": "Table scrolling",
+      "caption": "The body scrolls on both axes while the header and gutter remain fixed.",
+      "script": "table.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "table-scrolled-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "table-ascii",
+      "title": "ASCII table",
+      "caption": "The same data revision uses compact widths and the ASCII glyph preset.",
+      "script": "table.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "table-ascii-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "gym-view",
+      "title": "Gym view selector",
+      "caption": "Every gym shares Full, Narrow, and Short views through Ctrl+l.",
+      "script": "table.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "gym-view-110x36.png",
+          "width": 1870,
+          "height": 1332
+        }
+      ]
+    },
+    {
+      "id": "table-narrow",
+      "title": "Narrow gym",
+      "caption": "The table, status, and footer share the 40-column viewport.",
+      "script": "table.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "table-narrow-110x36.png",
+          "width": 1870,
+          "height": 1332,
+          "missing": [
+            "界"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "table-short",
+      "title": "Short gym",
+      "caption": "The whole gym fits within 12 rows, leaving horizontal navigation unchanged.",
+      "script": "table.luau",
+      "shots": [
+        {
+          "size": "110x36",
+          "file": "table-short-110x36.png",
+          "width": 1870,
+          "height": 1332,
+          "missing": [
+            "界",
+            "🦀"
+          ]
+        }
+      ]
+    }
+  ],
+  "sections": [
+    {
+      "script": "big.luau",
+      "title": "Big",
+      "summary": "The big text gym: the text fitted to the whole stage, then to a smaller area in the middle with a gradient, and its ladder of every face."
+    },
+    {
+      "script": "block-edit.luau",
+      "title": "Block edit",
+      "summary": "The block editor: the Blocks gym's reader, which edits the marked block in place and gives each edit to a host that keeps its own copy of the text."
+    },
+    {
+      "script": "blocks.luau",
+      "title": "Blocks",
+      "summary": "The block cursor: the Markdown gym's reader, resting in Interact."
+    },
+    {
+      "script": "cedit.luau",
+      "title": "Cedit",
+      "summary": "The Code editor gym, as it opens."
+    },
+    {
+      "script": "chart.luau",
+      "title": "Chart",
+      "summary": "The Charts gym, as it opens, and its page of big text."
+    },
+    {
+      "script": "editor.luau",
+      "title": "Editor",
+      "summary": "The Editor gym, as it opens."
+    },
+    {
+      "script": "font.luau",
+      "title": "Font",
+      "summary": "The Font banners gym, as it opens in the full tier, then in the block elements."
+    },
+    {
+      "script": "imgview.luau",
+      "title": "Imgview",
+      "summary": "The Image viewer gym, as it opens in the full tier, then in the block elements, then its chart of the glyphs of each tier."
+    },
+    {
+      "script": "markdown.luau",
+      "title": "Markdown",
+      "summary": "Explicit targets keep queries valid from the automation root and modal focus."
+    },
+    {
+      "script": "style.luau",
+      "title": "Style",
+      "summary": "The style gym: the stock widgets, the palette of a theme, and its syntax colours."
+    },
+    {
+      "script": "table.luau",
+      "title": "Table",
+      "summary": null
     }
   ],
   "failures": [],
-  "missing_glyphs": []
+  "missing_glyphs": [
+    "↵",
+    "界",
+    "👩",
+    "💻",
+    "🦀"
+  ]
 }

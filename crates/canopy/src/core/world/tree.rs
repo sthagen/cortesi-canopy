@@ -1,6 +1,17 @@
-use std::{cell::RefCell, collections::HashSet, rc::Rc};
+use std::{
+    collections::HashSet,
+    mem,
+    num::NonZeroU64,
+    panic::{AssertUnwindSafe, catch_unwind},
+    rc::Rc,
+    thread,
+};
 
-use super::{focus::FocusRecoveryHint, *};
+use super::{
+    focus::FocusRecoveryHint,
+    scope::{CleanupOp, CoreOwner},
+    *,
+};
 use crate::{
     core::{
         context::CoreContext,
@@ -29,14 +40,14 @@ impl TreeStateSnapshot {
             root: core.root,
             focus: core.focus,
             exit_requested: core.exit_requested,
-            pending_style: core.pending_style.clone(),
+            pending_theme: core.pending_theme,
             mouse_capture: core.mouse_capture,
             deferred_focus_repair: core.deferred_focus_repair,
         }
     }
 
     /// Restore a previously captured core state.
-    fn restore(self, core: &mut Core) {
+    pub(super) fn restore(self, core: &mut Core) {
         core.completion.requests.truncate(self.removal_checkpoint);
         core.nodes = self.nodes;
         core.semantic_keys = self.semantic_keys;
@@ -45,9 +56,10 @@ impl TreeStateSnapshot {
         core.root = self.root;
         core.focus = self.focus;
         core.exit_requested = self.exit_requested;
-        core.pending_style = self.pending_style;
+        core.pending_theme = self.pending_theme;
         core.mouse_capture = self.mouse_capture;
         core.deferred_focus_repair = self.deferred_focus_repair;
+        core.sync_mode_holders();
     }
 }
 
@@ -62,11 +74,11 @@ impl TreeEditJournal {
     }
 }
 
-impl MountedWidget {
-    /// Return the stable identity of this widget cell.
-    fn identity(&self) -> usize {
-        Rc::as_ptr(&self.widget) as usize
-    }
+/// Return the identity of a widget cell, which stays stable across node
+/// snapshots and replacement. The journal of a tree edit records mounted and
+/// unmounted widgets by it.
+fn cell_identity<T>(cell: &Rc<T>) -> usize {
+    Rc::as_ptr(cell) as usize
 }
 
 impl Core {
@@ -79,6 +91,11 @@ impl Core {
         generation
     }
 
+    /// Allocate an attachment generation, which is never zero.
+    fn next_attachment(&mut self) -> NonZeroU64 {
+        NonZeroU64::new(self.next_generation()).expect("generations start above zero")
+    }
+
     /// Update provisional attachment identities in the subtree at `root`
     /// after it moved.
     ///
@@ -88,14 +105,14 @@ impl Core {
     fn refresh_attachment_generations(&mut self, root: NodeId) {
         let attached = self.is_attached_to_root(root);
         for id in self.subtree_pre_order(root) {
-            if self.nodes[id].attachment_generation.is_some() == attached {
+            if self.nodes[id].attachment.is_some() == attached {
                 continue;
             }
-            let generation = attached.then(|| self.next_generation());
+            let attachment = attached.then(|| self.next_attachment());
             let node = &mut self.nodes[id];
-            node.attachment_generation = generation;
+            node.attachment = attachment;
             if node.poll_lifetime == PollLifetime::Attachment {
-                node.initialized = false;
+                node.restart_polling();
             }
         }
     }
@@ -106,26 +123,32 @@ impl Core {
             .sync(self.nodes.iter().map(|(node, entry)| PollOwner {
                 node,
                 incarnation: entry.incarnation,
-                attachment: entry.attachment_generation,
+                attachment: entry.attachment_id(),
             }))
     }
 
     /// Replace all persistent parent constraints for a node.
     pub fn set_layout_override(&mut self, node: NodeId, overrides: LayoutOverride) -> Result<()> {
-        let current = self.nodes.get_mut(node).ok_or(Error::NodeNotFound(node))?;
-        let layout = overrides.apply(current.base_layout)?;
-        if current.layout_override != overrides || current.layout != layout {
-            current.layout_override = overrides;
+        let current = self.nodes.require_mut(node)?;
+        overrides.apply(current.base_layout)?;
+        let previous = mem::replace(&mut current.layout_override, overrides);
+        let layout = current.effective_layout(current.base_layout)?;
+        if previous != overrides || current.layout != layout {
             current.layout = layout;
             self.invalidate(crate::Invalidation::Layout);
         }
         Ok(())
     }
 
-    /// Restore the widget's base layout.
-    #[cfg(test)]
-    pub fn clear_layout_override_of(&mut self, node: NodeId) -> Result<()> {
-        self.set_layout_override(node, LayoutOverride::default())
+    /// Bound the content of `node` from below by the top edge of `floor`
+    /// while `floor` shows, or clear the bound with `None`.
+    pub fn set_layout_floor(&mut self, node: NodeId, floor: Option<NodeId>) -> Result<()> {
+        let current = self.nodes.require_mut(node)?;
+        if current.floor != floor {
+            current.floor = floor;
+            self.invalidate(crate::Invalidation::Layout);
+        }
+        Ok(())
     }
 
     /// Override every field of a node's layout.
@@ -147,33 +170,15 @@ impl Core {
 
     /// Replace one subtree's widget inside an active tree edit.
     fn replace_subtree_inner(&mut self, node_id: NodeId, widget: Box<dyn Widget>) -> Result<()> {
-        if !self.nodes.contains_key(node_id) {
-            return Err(Error::NodeNotFound(node_id));
-        }
-        let name = widget.name();
-        let layout = widget.layout();
-        layout.validate()?;
-        let widget_type = widget.as_ref().type_id();
-        let poll_lifetime = widget.poll_lifetime();
+        self.nodes.require(node_id)?;
+        widget.layout().validate()?;
 
         let lost = self.delete_subtree(node_id, "replace subtree", true)?;
+        let overlays = self.remove_owned_overlays(Some(node_id))?;
+        let lost = lost.or(overlays);
         self.clear_identity(node_id)?;
         let incarnation = self.next_generation();
-        let node = &mut self.nodes[node_id];
-        node.incarnation = incarnation;
-        node.reveal = None;
-        node.reveal_in_ancestors = None;
-        node.scroll_order = 0;
-        node.attachment_generation = None;
-        node.poll_lifetime = poll_lifetime;
-        node.widget = Rc::new(RefCell::new(Some(widget)));
-        node.name = name;
-        node.layout = layout;
-        node.base_layout = layout;
-        node.layout_override = LayoutOverride::default();
-        node.widget_type = widget_type;
-        node.mounted = false;
-        node.initialized = false;
+        self.nodes[node_id].replace(widget, incarnation);
 
         self.refresh_attachment_generations(node_id);
         if self.is_attached_to_root(node_id) {
@@ -184,11 +189,7 @@ impl Core {
 
     /// Run the mount hook for a node if it has not been mounted yet.
     pub(crate) fn mount_node(&mut self, node_id: NodeId) -> Result<()> {
-        let should_mount = self
-            .nodes
-            .get(node_id)
-            .map(|node| !node.mounted)
-            .ok_or(Error::NodeNotFound(node_id))?;
+        let should_mount = !self.nodes.require(node_id)?.is_mounted();
         if !should_mount {
             return Ok(());
         }
@@ -198,7 +199,7 @@ impl Core {
         self.with_widget_ctx(node_id, |widget, ctx| widget.on_mount(ctx))??;
 
         if let Some(node) = self.nodes.get_mut(node_id) {
-            node.mounted = true;
+            node.mark_mounted();
         }
         if let Some(journal) = self.tree_edit.as_mut() {
             journal.mounted.push(MountedWidget {
@@ -217,9 +218,7 @@ impl Core {
         operation: &'static str,
         f: impl FnOnce(&mut Self) -> Result<R>,
     ) -> Result<R> {
-        if self.rolling_back_tree_edit {
-            return Err(Error::TreeEditDuringRollback { operation });
-        }
+        self.cleanup.admits(CleanupOp::TreeEdit(operation))?;
         self.invalidate(crate::Invalidation::Layout);
         if self.tree_edit.is_some() {
             let before = TreeStateSnapshot::capture(self);
@@ -234,12 +233,10 @@ impl Core {
                     let (mounted, unmounted) = {
                         let journal = self.tree_edit.as_mut().expect("tree edit journal missing");
                         let mounted = journal.mounted.split_off(mounted_len);
-                        let unmounted = journal.unmounted.clone();
-                        journal.unmounted = unmounted_before;
+                        let unmounted = mem::replace(&mut journal.unmounted, unmounted_before);
                         (mounted, unmounted)
                     };
-                    self.unwind_mounted_widgets(&mounted, &unmounted);
-                    before.restore(self);
+                    self.unwind_mounted_widgets(before, &mounted, &unmounted);
                     // Keep committed registrations until the outer edit
                     // settles.
                     Err(error)
@@ -247,15 +244,20 @@ impl Core {
             };
         }
 
-        self.tree_edit = Some(TreeEditJournal::new(self));
-        let result = f(self);
-        let journal = self.tree_edit.take().expect("tree edit journal missing");
+        let mut scope = self.enter_tree_edit(TreeEditJournal::new(self));
+        let result = f(&mut scope);
+        let journal = scope.tree_edit.take().expect("tree edit journal missing");
+        drop(scope);
 
         match result {
             Ok(value) => {
                 self.prune_semantic_keys();
                 self.sync_work_stamps()?;
                 self.retire_invalid_modals()?;
+                self.wake_ended_modals()?;
+                // The holds of the nodes that the edit removed go now that
+                // it cannot roll back.
+                self.sync_mode_holders();
                 Ok(value)
             }
             Err(err) => {
@@ -266,19 +268,35 @@ impl Core {
     }
 
     /// Unwind completed mounts in reverse order and restore the captured state.
-    fn rollback_tree_edit(&mut self, journal: TreeEditJournal) -> Result<()> {
-        self.unwind_mounted_widgets(&journal.mounted, &journal.unmounted);
-        journal.before.restore(self);
+    pub(super) fn rollback_tree_edit(&mut self, journal: TreeEditJournal) -> Result<()> {
+        let TreeEditJournal {
+            before,
+            mounted,
+            unmounted,
+        } = journal;
+        self.unwind_mounted_widgets(before, &mounted, &unmounted);
         self.sync_work_stamps()?;
         self.debug_assert_tree_invariants();
         Ok(())
     }
 
-    /// Run rollback cleanup for mounts completed after a journal checkpoint.
-    fn unwind_mounted_widgets(&mut self, mounted: &[MountedWidget], unmounted: &HashSet<usize>) {
-        self.rolling_back_tree_edit = true;
+    /// Run rollback cleanup for mounts completed after a journal checkpoint,
+    /// then restore `before`.
+    ///
+    /// Each unmount hook runs as a callback, sealed against new work and tree
+    /// edits. A hook that unwinds stops the cleanup, and the tree still
+    /// returns to `before`. During a panic's unwind, as when a panicked edit
+    /// rolls back, a hook's own panic is ignored and the cleanup goes on: a
+    /// second panic escaping would abort the process.
+    fn unwind_mounted_widgets(
+        &mut self,
+        before: TreeStateSnapshot,
+        mounted: &[MountedWidget],
+        unmounted: &HashSet<usize>,
+    ) {
+        let mut rollback = self.enter_rollback(before);
         for mounted in mounted.iter().rev() {
-            if unmounted.contains(&mounted.identity()) {
+            if unmounted.contains(&cell_identity(&mounted.widget)) {
                 continue;
             }
             let Ok(mut widget) = mounted.widget.try_borrow_mut() else {
@@ -289,28 +307,29 @@ impl Core {
                 debug_assert!(false, "mounted widget missing during tree rollback");
                 continue;
             };
-            let mut ctx = CoreContext::new(self, mounted.node_id);
-            widget.on_unmount(&mut ctx);
+            let mut callback = rollback.enter_callback();
+            let mut ctx = CoreContext::new(&mut callback, mounted.node_id);
+            if thread::panicking() {
+                let _nested = catch_unwind(AssertUnwindSafe(|| widget.on_unmount(&mut ctx)));
+            } else {
+                widget.on_unmount(&mut ctx);
+            }
         }
-        self.rolling_back_tree_edit = false;
     }
 
     /// Run an unmount hook once for a successfully mounted node.
     fn unmount_node(&mut self, node_id: NodeId) -> Result<()> {
-        let node = self
-            .nodes
-            .get(node_id)
-            .ok_or(Error::NodeNotFound(node_id))?;
-        if !node.mounted {
+        let node = self.nodes.require(node_id)?;
+        if !node.is_mounted() {
             return Ok(());
         }
         let widget = Rc::clone(&node.widget);
         self.sealed(|core| core.with_widget_ctx(node_id, |widget, ctx| widget.on_unmount(ctx)))?;
         if let Some(node) = self.nodes.get_mut(node_id) {
-            node.mounted = false;
+            node.mark_unmounted();
         }
         if let Some(journal) = self.tree_edit.as_mut() {
-            journal.unmounted.insert(Rc::as_ptr(&widget) as usize);
+            journal.unmounted.insert(cell_identity(&widget));
         }
         Ok(())
     }
@@ -480,16 +499,11 @@ impl Core {
         Ok(())
     }
 
-    /// Validate lifecycle flags and attachment generations, which are
-    /// independent of widget behavior.
+    /// Validate attachment generations, which are independent of widget
+    /// behavior. The lifecycle enum admits no polled node that is unmounted.
     fn validate_lifecycle_state(&self, node_id: NodeId, node: &Node) -> Result<()> {
         let attached = self.is_attached_to_root(node_id);
-        if node.initialized && !node.mounted && attached {
-            return Err(invariant_violation(format!(
-                "attached node {node_id:?} is initialized before it is mounted"
-            )));
-        }
-        if node.attachment_generation.is_some() != attached {
+        if node.attachment.is_some() != attached {
             return Err(invariant_violation(format!(
                 "node {node_id:?} attachment generation disagrees with its attachment"
             )));
@@ -499,7 +513,7 @@ impl Core {
 
     /// Validate cached layout and view state for a node.
     fn validate_cached_state(&self, node_id: NodeId, node: &Node) -> Result<()> {
-        if node.layout_override.apply(node.base_layout)? != node.layout {
+        if node.effective_layout(node.base_layout)? != node.layout {
             return Err(invariant_violation(format!(
                 "node {node_id:?} effective layout differs from its base and overrides"
             )));
@@ -576,11 +590,8 @@ impl Core {
 
     /// Create a node in the arena detached from the tree using a boxed widget.
     pub fn create_detached_boxed(&mut self, widget: Box<dyn Widget>) -> Result<NodeId> {
-        if self.rolling_back_tree_edit {
-            return Err(Error::TreeEditDuringRollback {
-                operation: "create detached",
-            });
-        }
+        self.cleanup
+            .admits(CleanupOp::TreeEdit("create detached"))?;
         let generation = self.next_generation();
         let node = Node::new(widget, generation);
         node.layout.validate()?;
@@ -619,9 +630,6 @@ impl Core {
     ) -> Result<NodeId> {
         let parent = parent.into();
         self.with_tree_edit("add keyed child", |core| {
-            if core.child_slot(parent, key).is_some() {
-                return Err(Error::DuplicateSlot(key.to_string()));
-            }
             let child = core.create_detached_boxed(widget)?;
             core.attach_inner(parent, child, Some(key))?;
             Ok(child)
@@ -667,9 +675,7 @@ impl Core {
 
     /// Update validated topology without running mount callbacks yet.
     fn attach_topology(&mut self, parent: NodeId, child: NodeId, key: Option<&str>) -> Result<()> {
-        if !self.nodes.contains_key(parent) {
-            return Err(Error::NodeNotFound(parent));
-        }
+        self.nodes.require(parent)?;
         if self
             .nodes
             .get(child)
@@ -703,9 +709,7 @@ impl Core {
         child: NodeId,
         operation: &'static str,
     ) -> Result<()> {
-        if !self.nodes.contains_key(child) {
-            return Err(Error::NodeNotFound(child));
-        }
+        self.nodes.require(child)?;
         if child == self.root {
             return Err(Error::Invalid("cannot attach root as a child".into()));
         }
@@ -738,7 +742,7 @@ impl Core {
     pub fn detach(&mut self, child: impl Into<NodeId>) -> Result<()> {
         let child = child.into();
         self.with_tree_edit("detach", |core| {
-            let node = core.nodes.get(child).ok_or(Error::NodeNotFound(child))?;
+            let node = core.nodes.require(child)?;
             if node.parent.is_none() {
                 return Ok(());
             }
@@ -785,9 +789,7 @@ impl Core {
 
     /// Replace a parent's children inside an active tree edit.
     fn set_children_inner(&mut self, parent: NodeId, children: Vec<NodeId>) -> Result<()> {
-        if !self.nodes.contains_key(parent) {
-            return Err(Error::NodeNotFound(parent));
-        }
+        self.nodes.require(parent)?;
 
         let mut seen = HashSet::with_capacity(children.len());
         for child in &children {
@@ -851,11 +853,47 @@ impl Core {
         if root_id == self.root {
             return Err(Error::Invalid("cannot remove root".into()));
         }
-        if !self.nodes.contains_key(root_id) {
-            return Err(Error::NodeNotFound(root_id));
-        }
+        self.nodes.require(root_id)?;
         let lost = self.delete_subtree(root_id, "remove subtree", false)?;
-        self.repair_focus_and_capture(lost)
+        let overlays = self.remove_owned_overlays(None)?;
+        self.repair_focus_and_capture(lost.or(overlays))
+    }
+
+    /// Set the owner of the overlay node `overlay`, whose removal, or the
+    /// replacement of its widget, removes the overlay node too.
+    pub(crate) fn set_overlay_owner(&mut self, overlay: NodeId, owner: NodeId) -> Result<()> {
+        self.nodes.require(owner)?;
+        self.nodes.require_mut(overlay)?.overlay_owner = Some(owner);
+        Ok(())
+    }
+
+    /// Remove the overlay nodes whose owner is gone, or is `replaced`, and
+    /// the overlay nodes that those own in turn. Return the focus recovery
+    /// candidates when a removed node held focus.
+    fn remove_owned_overlays(
+        &mut self,
+        replaced: Option<NodeId>,
+    ) -> Result<Option<FocusRecoveryHint>> {
+        let mut lost = None;
+        loop {
+            let orphan = self.nodes[self.root]
+                .children
+                .iter()
+                .copied()
+                .find(|child| {
+                    self.nodes
+                        .get(*child)
+                        .and_then(|node| node.overlay_owner)
+                        .is_some_and(|owner| {
+                            Some(owner) == replaced || !self.nodes.contains_key(owner)
+                        })
+                });
+            let Some(orphan) = orphan else {
+                return Ok(lost);
+            };
+            let hint = self.delete_subtree(orphan, "remove overlay", false)?;
+            lost = lost.or(hint);
+        }
     }
 
     /// Run removal hooks for the subtree at `root`, then delete its nodes.
@@ -914,10 +952,7 @@ impl Core {
             .map(|node_id| {
                 self.ensure_widget_slot_available(node_id, operation)
                     .map_err(name_running_widget)?;
-                let node = self
-                    .nodes
-                    .get(node_id)
-                    .ok_or(Error::NodeNotFound(node_id))?;
+                let node = self.nodes.require(node_id)?;
                 Ok(RemovalEntry {
                     node_id,
                     widget: Rc::clone(&node.widget),
@@ -971,10 +1006,7 @@ impl Core {
             ));
         }
         for entry in &plan.pre_order {
-            let node = self
-                .nodes
-                .get(entry.node_id)
-                .ok_or(Error::NodeNotFound(entry.node_id))?;
+            let node = self.nodes.require(entry.node_id)?;
             if !Rc::ptr_eq(&node.widget, &entry.widget) {
                 return Err(Error::Invalid(
                     "removal widget changed during lifecycle hooks".into(),
@@ -1008,7 +1040,11 @@ impl Core {
         operation: &'static str,
     ) -> Result<()> {
         for node_id in self.subtree_pre_order(root) {
-            if self.nodes.get(node_id).is_some_and(|node| !node.mounted) {
+            if self
+                .nodes
+                .get(node_id)
+                .is_some_and(|node| !node.is_mounted())
+            {
                 self.ensure_widget_slot_available(node_id, operation)?;
             }
         }
@@ -1051,10 +1087,7 @@ impl Core {
         hidden: bool,
     ) -> Result<ChangeOutcome> {
         let node_id = node_id.into();
-        let node = self
-            .nodes
-            .get_mut(node_id)
-            .ok_or(Error::NodeNotFound(node_id))?;
+        let node = self.nodes.require_mut(node_id)?;
         let changed = node.hidden != hidden;
         node.hidden = hidden;
         if changed {

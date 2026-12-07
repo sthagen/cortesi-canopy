@@ -1,12 +1,17 @@
-mod chartgym;
-mod focusgym;
-mod framegym;
+mod chart;
+mod cli;
+mod focus;
+mod frame;
 mod help;
-mod listgym;
+mod list;
+mod markdown;
+mod names;
+mod perf;
 mod shell;
 mod smoke;
-mod stylegym;
-mod termgym;
+mod style;
+mod table;
+mod term;
 
 use canopy::{CanopyBuilder, Widget, error::Result, geom::Size, testing::harness::Harness};
 use canopy_widgets::Root;

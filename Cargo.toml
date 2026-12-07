@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "examples/*", "xtask"]
+# The fuzz targets build with a nightly toolchain: `cargo xtask fuzz`.
+exclude = ["fuzz"]
 
 [workspace.metadata.nanocode]
 schema-version = 1
@@ -14,6 +16,47 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# Mosaic matching runs about 30 times slower unoptimized.
+[profile.dev.package.canopy-mosaic]
+opt-level = 3
+
+# Decoding the images of tests and gyms is too slow without optimization.
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+# Rasterizing SVG drawings is several times slower unoptimized.
+[profile.dev.package.tiny-skia]
+opt-level = 3
+
+[profile.dev.package.resvg]
+opt-level = 3
+
+# The mosaic score filters millions of pixels for each item.
+[profile.dev.package.mosaic-score]
+opt-level = 3
+
+[profile.dev.package.fontdue]
+opt-level = 3
+
+# Encoding gallery and screenshot PNGs is several times slower unoptimized.
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.fdeflate]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.simd-adler32]
+opt-level = 3
+
 [workspace.package]
 authors = ["Aldo Cortesi <aldo@corte.si>"]
 edition = "2024"
@@ -25,6 +68,12 @@ canopy = { path = "crates/canopy" }
 canopy-derive = { path = "crates/canopy-derive" }
 canopy-geom = { path = "crates/canopy-geom" }
 canopy-mcp = { path = "crates/canopy-mcp" }
+canopy-options = { path = "crates/canopy-options" }
+canopy-options-derive = { path = "crates/canopy-options-derive" }
+canopy-markdown = { path = "crates/canopy-markdown", default-features = false }
+canopy-mosaic = { path = "crates/canopy-mosaic" }
+canopy-term = { path = "crates/canopy-term" }
+canopy-xmark = { path = "crates/canopy-xmark" }
 canopy-widgets = { path = "crates/canopy-widgets", default-features = false }
 
 # External crates.
@@ -32,23 +81,32 @@ anyhow = "1.0.104"
 clap = { version = "4.6.7", features = ["derive"] }
 convert_case = "0.12.0"
 criterion = "0.8.2"
+fontdue = "0.9.4"
+foldhash = "0.2.0"
 futures = "0.3.34"
 # The features match those that textwrap enables, so no other crates join the build.
 icu_segmenter = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
+# Each member enables the formats that it decodes.
+image = { version = "0.25.10", default-features = false }
 itty-core = { version = "0.1.0", path = "../itty/crates/itty-core" }
+itty-headless = { version = "0.1.0", path = "../itty/crates/itty-headless" }
+proc-macro2 = "1.0.107"
 proptest = "1.11.0"
+quote = "1.0.47"
 rand = "0.10.3"
 ruau = { version = "0.1.0", path = "../../private/ruau/crates/ruau", default-features = false }
 ruau-script-api = { path = "../../private/ruau/crates/ruau-script-api" }
 schemars = "1.2.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
+syn = { version = "3.0.6", features = ["extra-traits", "full"] }
 tempfile = "3.27.0"
 textwrap = "0.16.4"
 thiserror = "2.0.21"
 tracing-subscriber = "0.3.23"
 tmcp = { version = "0.6.0", path = "../tmcp/crates/tmcp" }
 tokio = "1.53.2"
+trybuild = "1.0.121"
 unicode-segmentation = "1.13.3"
 unicode-width = "0.2.2"
 

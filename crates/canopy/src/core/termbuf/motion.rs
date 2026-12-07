@@ -7,14 +7,15 @@
 
 use std::{
     mem,
+    ops::Range,
     time::{Duration, Instant},
 };
 
-use super::{Cell, TermBuf};
+use super::TermBuf;
 use crate::{
     core::cursor::{CursorMotion, CursorShape},
     geom::{Point, Rect},
-    style::{Attr, AttrSet, Color, Coverage, Mix, MotionClocks, Paint, ResolvedStyle},
+    style::{Attr, AttrSet, Color, Coverage, Mix, MotionClocks, Paint, ResolvedStyle, Rest},
 };
 
 /// How a moving grapheme resolves its style.
@@ -66,16 +67,14 @@ impl MotionStyle {
                 );
                 coverage.map_or(style, |coverage| coverage.apply(style))
             }
-            Self::Cursor { on, off, motion } => {
-                if !clocks.focused {
-                    return mix_styles(*on, *off, UNFOCUSED_CURSOR);
+            Self::Cursor { on, off, motion } => match clocks.rest {
+                Rest::Unfocused => mix_styles(*on, *off, UNFOCUSED_CURSOR),
+                Rest::CursorResting | Rest::Idle => *on,
+                Rest::Moving => {
+                    let elapsed = clocks.now.saturating_duration_since(clocks.cursor);
+                    mix_styles(*on, *off, motion.phase(elapsed))
                 }
-                if clocks.paused {
-                    return *on;
-                }
-                let elapsed = clocks.now.saturating_duration_since(clocks.cursor);
-                mix_styles(*on, *off, motion.phase(elapsed))
-            }
+            },
         }
     }
 
@@ -90,7 +89,7 @@ impl MotionStyle {
             .flatten()
             .min(),
             Self::Cursor { motion, .. } => {
-                if clocks.paused || !clocks.focused {
+                if clocks.rest.cursor_rests() {
                     return None;
                 }
                 motion.next_change(clocks.cursor, clocks.now, sample)
@@ -174,8 +173,8 @@ impl TermBuf {
         let Some(isec) = self.rect().intersect(r) else {
             return;
         };
-        for y in isec.tl.y..isec.tl.y.saturating_add(isec.h) {
-            for x in isec.tl.x..isec.tl.x.saturating_add(isec.w) {
+        for y in isec.tl.y..isec.bottom() {
+            for x in isec.tl.x..isec.right() {
                 let point = Point { x, y };
                 let Some(index) = self.idx(point) else {
                     continue;
@@ -195,6 +194,16 @@ impl TermBuf {
         }
     }
 
+    /// Clear the motion records of the graphemes based in `range`.
+    pub(super) fn clear_motion_range(&mut self, range: Range<usize>) {
+        if !self.motion.is_empty() {
+            let moving: Vec<_> = self.motion.range(range).map(|(&index, _)| index).collect();
+            for index in moving {
+                self.motion.remove(&index);
+            }
+        }
+    }
+
     /// Clear the motion record of the grapheme based at `index`.
     pub(super) fn clear_motion(&mut self, index: usize) {
         if !self.motion.is_empty() {
@@ -205,6 +214,13 @@ impl TermBuf {
     /// Return whether any grapheme moves.
     pub(crate) fn has_motion(&self) -> bool {
         !self.motion.is_empty()
+    }
+
+    /// Return whether a cursor moves.
+    pub(crate) fn has_cursor_motion(&self) -> bool {
+        self.motion
+            .values()
+            .any(|record| matches!(record.style, MotionStyle::Cursor { .. }))
     }
 
     /// Write the current style of every moving grapheme.
@@ -256,7 +272,8 @@ impl TermBuf {
     ) -> Option<CursorPaint> {
         let index = self.idx(location)?;
         if self.cells[index].is_empty() {
-            self.cells[index] = Cell::new(' ', self.cells[index].style);
+            let style = self.cells[index].style;
+            self.cells[index].set(' ', style);
         }
         let range = self.grapheme_span(index)?;
         let off = self.cells[range.start].style;
@@ -334,10 +351,9 @@ mod tests {
         let rect = Rect::new(0, 0, 3, 1);
         buf.set_motion(rect, |_| moving(rect));
         assert_eq!(buf.motion.len(), 3);
-        // A modal over the middle cell, and a restyle of the last one.
+        // A modal over the middle cell.
         buf.put(Point { x: 1, y: 0 }, 'm', ground())?;
-        buf.restyle_grapheme(Point { x: 2, y: 0 }, ground());
-        assert_eq!(buf.motion.keys().copied().collect::<Vec<_>>(), [0]);
+        assert_eq!(buf.motion.keys().copied().collect::<Vec<_>>(), [0, 2]);
         buf.apply_motion(&clocks_after(100));
         assert_eq!(buf.cells[0].style.fg, Color::Blue);
         assert_eq!(buf.cells[1].style, ground());
@@ -431,18 +447,17 @@ mod tests {
         assert_eq!(hidden.cells[0].style, ground());
         let mut unfocused = buf.clone();
         unfocused.apply_motion(&MotionClocks {
-            focused: false,
-            paused: true,
+            rest: Rest::Unfocused,
             ..clocks_after(600)
         });
         assert_eq!(
             unfocused.cells[0].style.bg,
             Color::Red.mix(Color::Black, 0.5, Mix::Oklab)
         );
+        let clocks = clocks_after(0);
         assert_eq!(
-            buf.next_motion_change(&clocks_after(0), Duration::from_millis(33))
-                .map(|at| at.duration_since(clocks_after(0).now) >= Duration::from_millis(599)),
-            Some(true)
+            buf.next_motion_change(&clocks, Duration::from_millis(33)),
+            Some(clocks.now + Duration::from_millis(600))
         );
         Ok(())
     }

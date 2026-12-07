@@ -18,6 +18,11 @@ use crate::{
     widget::EventOutcome,
 };
 
+/// Return the value a binding identifier crosses to a script as.
+pub(super) fn binding_id_arg(id: input::BindingId) -> ArgValue {
+    ArgValue::UInt(id.as_u64())
+}
+
 /// Convert a publication without consulting live widget or node state.
 pub(super) fn snapshot_to_arg(frame: &FrameSnapshot) -> ArgValue {
     let size = frame.size();
@@ -208,7 +213,7 @@ pub(super) fn node_info_to_arg(
     let Some(node) = canopy.core.nodes.get(node_id) else {
         return Err(error::Error::NotFound(format!("node {node_id:?}")));
     };
-    let root_ctx = CoreViewContext::new(&canopy.core, canopy.core.root_id());
+    let root_ctx = CoreViewContext::new(&canopy.core, canopy.core.root);
     let rect = if node.view.outer.w == 0 || node.view.outer.h == 0 {
         ArgValue::Null
     } else {
@@ -303,7 +308,7 @@ pub(super) fn binding_info_to_arg(binding: &inputmap::BindingRecord) -> ArgValue
             "input_type".to_string(),
             ArgValue::String(input_type.to_string()),
         ),
-        ("id".to_string(), ArgValue::UInt(binding.id.as_u64())),
+        ("id".to_string(), binding_id_arg(binding.id)),
         (
             "path".to_string(),
             ArgValue::String(binding.path_filter().to_string()),
@@ -420,7 +425,7 @@ fn insert_command_availability(
         ArgValue::Array(
             missing
                 .iter()
-                .map(|requirement| ArgValue::String(requirement.as_str().to_string()))
+                .map(|requirement| ArgValue::String(requirement.label().to_string()))
                 .collect(),
         ),
     );
@@ -456,7 +461,7 @@ fn command_param_to_arg(param: &commands::CommandParamSpec) -> ArgValue {
     if let Some(requirement) = param.requirement.and_then(|requirement| requirement()) {
         record.insert(
             "requirement".to_string(),
-            ArgValue::String(requirement.as_str().to_string()),
+            ArgValue::String(requirement.label().to_string()),
         );
     }
     if let Some(doc) = param.ty.doc {
@@ -524,8 +529,7 @@ fn cell_to_arg(x: u32, y: u32, cell: &Cell) -> ArgValue {
 
 /// Convert a color to a stable RGB string.
 fn color_to_arg(color: Color) -> ArgValue {
-    let (r, g, b) = color.rgb();
-    ArgValue::String(format!("#{r:02x}{g:02x}{b:02x}"))
+    ArgValue::String(color.to_hex())
 }
 
 /// Convert text attributes to stable lowercase names.
@@ -548,9 +552,9 @@ pub(super) fn screen_text_for_rect(canopy: &mut Canopy, rect: RectI32) -> Result
         return Ok(String::new());
     };
     let mut rows = Vec::with_capacity(rect.h as usize);
-    for y in rect.tl.y..rect.tl.y + rect.h {
+    for y in rect.tl.y..rect.bottom() {
         let mut row = String::new();
-        for x in rect.tl.x..rect.tl.x + rect.w {
+        for x in rect.tl.x..rect.right() {
             let cell = buffer
                 .get(Point { x, y })
                 .expect("buffer coordinates should always be valid");
@@ -564,7 +568,7 @@ pub(super) fn screen_text_for_rect(canopy: &mut Canopy, rect: RectI32) -> Result
 /// Return the rendered screen as styled text.
 pub(super) fn screen_capture(canopy: &mut Canopy) -> Result<ArgValue> {
     let capture = rendered_buffer(canopy)?.capture();
-    Ok(commands::SerdeArg(capture).try_to_arg_value()?)
+    Ok(commands::serde_to_arg_value(capture)?)
 }
 
 /// Return the rendered screen as plain text.
@@ -573,29 +577,42 @@ pub(super) fn screen_text(canopy: &mut Canopy) -> Result<String> {
     Ok(buffer.screen_text())
 }
 
-/// Convert the retained notices to scripting records, oldest first.
+/// Convert the notice log to scripting records, oldest first.
 pub(super) fn notices_to_arg(canopy: &Canopy) -> ArgValue {
+    let log = canopy.notice_log();
+    let now = canopy.core.clock.now();
     ArgValue::Array(
-        canopy
-            .notices()
+        log.entries()
             .iter()
             .map(|notice| {
                 let mut record = BTreeMap::from([
+                    ("id".to_string(), ArgValue::UInt(notice.id.get())),
                     (
                         "message".to_string(),
                         ArgValue::String(notice.message.clone()),
                     ),
                     (
-                        "kind".to_string(),
-                        ArgValue::String(notice.kind.as_str().to_string()),
+                        "level".to_string(),
+                        ArgValue::String(notice.level.label().to_string()),
                     ),
                     (
-                        "source".to_string(),
-                        ArgValue::String(notice.source.label().to_string()),
+                        "repeats".to_string(),
+                        ArgValue::UInt(u64::from(notice.repeats)),
                     ),
+                    ("live".to_string(), ArgValue::Bool(log.is_live(notice, now))),
                 ]);
-                if let Some(node) = notice.node {
-                    record.insert("node".to_string(), ArgValue::Node(node));
+                if let Some(failure) = notice.failure {
+                    record.insert(
+                        "kind".to_string(),
+                        ArgValue::String(failure.kind.label().to_string()),
+                    );
+                    record.insert(
+                        "source".to_string(),
+                        ArgValue::String(failure.source.label().to_string()),
+                    );
+                    if let Some(node) = failure.node {
+                        record.insert("node".to_string(), ArgValue::Node(node));
+                    }
                 }
                 ArgValue::Map(record)
             })
@@ -633,7 +650,7 @@ pub(super) fn route_trace_to_arg(canopy: &Canopy) -> ArgValue {
 /// and the two lists cannot drift apart.
 fn available_binding_to_arg<I: ToString>(binding: input::AvailableBinding<I>) -> ArgValue {
     let mut record = BTreeMap::from([
-        ("id".to_string(), ArgValue::UInt(binding.id.as_u64())),
+        ("id".to_string(), binding_id_arg(binding.id)),
         (
             "input".to_string(),
             ArgValue::String(binding.input.to_string()),
@@ -664,6 +681,9 @@ fn available_binding_to_arg<I: ToString>(binding: input::AvailableBinding<I>) ->
     if let Some(intent) = binding.intent {
         record.insert("intent".to_string(), ArgValue::String(intent.to_string()));
     }
+    if let Some(menu) = binding.menu {
+        record.insert("menu".to_string(), ArgValue::String(menu));
+    }
     if let Some(command) = binding.command {
         let mut detail = BTreeMap::new();
         insert_command_call(&mut detail, &command.call);
@@ -674,6 +694,21 @@ fn available_binding_to_arg<I: ToString>(binding: input::AvailableBinding<I>) ->
         record.insert("source".to_string(), ArgValue::String(source));
     }
     ArgValue::Map(record)
+}
+
+/// Convert the key bindings a menu would offer to scripting records.
+pub(super) fn menu_bindings_to_arg(
+    canopy: &Canopy,
+    requested: Option<NodeId>,
+    menu: &str,
+) -> Result<ArgValue> {
+    Ok(ArgValue::Array(
+        canopy
+            .menu_bindings(requested, menu)?
+            .into_iter()
+            .map(available_binding_to_arg)
+            .collect(),
+    ))
 }
 
 /// Convert a contextual binding snapshot to a scripting record.
@@ -838,7 +873,7 @@ fn key_route_step_to_arg(step: &KeyRouteStep) -> ArgValue {
         record.insert(
             "binding".to_string(),
             ArgValue::Map(BTreeMap::from([
-                ("id".to_string(), ArgValue::UInt(binding.id.as_u64())),
+                ("id".to_string(), binding_id_arg(binding.id)),
                 (
                     "action".to_string(),
                     ArgValue::String(binding.kind.label().to_string()),
@@ -873,10 +908,7 @@ fn key_route_outcome_to_arg(outcome: RouteOutcome) -> ArgValue {
     let mut record = BTreeMap::from([("kind".to_string(), ArgValue::String(kind.to_string()))]);
     if let Some(winner) = winner {
         record.extend([
-            (
-                "binding".to_string(),
-                ArgValue::UInt(winner.binding.as_u64()),
-            ),
+            ("binding".to_string(), binding_id_arg(winner.binding)),
             ("node".to_string(), ArgValue::Node(winner.node)),
             (
                 "path".to_string(),

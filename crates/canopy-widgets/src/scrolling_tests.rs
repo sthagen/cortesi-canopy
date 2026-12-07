@@ -16,10 +16,11 @@ use canopy::{
     },
     style::Color,
     testing::harness::Harness,
+    text::Truncate,
 };
 
 use crate::{
-    Columns, Frame, List, Scroll, Selectable, Tabs,
+    BoxGlyphs, Columns, Container, Frame, List, Scroll, Selectable, Tabs,
     scrollbar::{ScrollTarget, ScrollbarGlyphs, scroll_target},
 };
 
@@ -761,7 +762,6 @@ fn owners_draw_and_expose_their_configured_scrollbar_glyphs() -> Result<()> {
         thumb_vertical: 'T',
         thumb_horizontal: 't',
         track_vertical: '|',
-        track_horizontal: '-',
     };
     // Twenty content columns less one gap leave panes of ten and nine.
     let (harness, _) = scene(21, 6, move |c| {
@@ -923,6 +923,167 @@ fn focus_column_wraps_through_displayed_panes() -> Result<()> {
             columns.focus_column(c, 1)
         })
     })?;
+    Ok(())
+}
+
+#[test]
+fn a_framed_row_boxes_its_panes_and_marks_the_focused_one() -> Result<()> {
+    // Thirteen columns less the frame's two sides and two shared sides
+    // leave three panes of three.
+    let (mut harness, nodes) = scene(13, 4, |c| {
+        let root = c.node_id();
+        let holder: NodeId = c
+            .add_child(root, Container::column().with_focusable(true))?
+            .into();
+        let columns: NodeId = c
+            .add_child(
+                holder,
+                Columns::new().with_frame(BoxGlyphs::SINGLE, BoxGlyphs::SINGLE_THICK),
+            )?
+            .into();
+        let mut nodes = vec![holder, columns];
+        for _ in 0..3 {
+            let pane = boxed(c, columns, Layout::fill())?;
+            let leaf = c.add_child(pane, Tall(Rc::new(Cell::new(1))))?;
+            nodes.extend([pane, leaf.into()]);
+        }
+        Ok(nodes)
+    })?;
+    let (holder, columns) = (nodes[0], nodes[1]);
+    let (first, middle_leaf) = (nodes[2], nodes[5]);
+    let frame = |harness: &mut Harness, focus: NodeId| -> Result<[String; 3]> {
+        harness
+            .canopy
+            .with_root_context(|c| c.set_focus(focus).map(|_| ()))?;
+        harness.render()?;
+        let lines = harness.tbuf().lines();
+        Ok([
+            lines[0].clone(),
+            column_text(harness, 4, 4),
+            lines[3].clone(),
+        ])
+    };
+
+    assert_eq!(
+        frame(&mut harness, middle_leaf)?,
+        [
+            "┌───┏━━━┓───┐".to_string(),
+            "┏┃┃┗".to_string(),
+            "└───┗━━━┛───┘".to_string(),
+        ],
+        "the pane on the focus path draws heavy"
+    );
+
+    assert_eq!(
+        frame(&mut harness, holder)?[0],
+        "┌───┬───┬───┐",
+        "focus above the row marks no pane without a home"
+    );
+    harness.canopy.with_root_context(|c| {
+        c.update(columns, |columns: &mut Columns| {
+            columns.set_home(vec![first])
+        })
+    })?;
+    assert_eq!(
+        frame(&mut harness, holder)?[0],
+        "┏━━━┓───┬───┐",
+        "focus above the row marks the home pane"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_framed_row_labels_a_pane_at_the_right_of_its_rule() -> Result<()> {
+    // Twenty-seven columns less the frame's two sides and one shared side
+    // leave two panes of twelve.
+    let (mut harness, nodes) = scene(27, 4, |c| {
+        let root = c.node_id();
+        let columns: NodeId = c
+            .add_child(
+                root,
+                Columns::new().with_frame(BoxGlyphs::SINGLE, BoxGlyphs::SINGLE_THICK),
+            )?
+            .into();
+        let mut nodes = vec![columns];
+        for _ in 0..2 {
+            nodes.push(boxed(c, columns, Layout::fill())?);
+        }
+        Ok(nodes)
+    })?;
+    let (columns, left, right) = (nodes[0], nodes[1], nodes[2]);
+    let label = |harness: &mut Harness, pane: NodeId, text: &str| -> Result<String> {
+        harness.canopy.with_root_context(|c| {
+            c.update(columns, |columns: &mut Columns| {
+                columns.set_label(pane, "columns/divider", text)
+            })
+        })?;
+        harness.render()?;
+        Ok(harness.tbuf().lines()[0].clone())
+    };
+
+    assert_eq!(
+        label(&mut harness, right, "edited")?,
+        "┌────────────┬─── edited ─┐"
+    );
+    assert_eq!(
+        label(&mut harness, left, "● edited")?,
+        "┌─ ● edited ─┬─── edited ─┐",
+        "each pane keeps its own label"
+    );
+    assert_eq!(
+        label(&mut harness, right, "far too wide")?,
+        "┌─ ● edited ─┬────────────┐",
+        "a label too wide for its rule does not draw"
+    );
+    assert_eq!(
+        label(&mut harness, left, "")?,
+        "┌────────────┬────────────┐"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_framed_row_titles_a_pane_in_the_room_its_label_leaves() -> Result<()> {
+    // Twenty columns less the frame's two sides leave one pane of eighteen.
+    let (mut harness, nodes) = scene(20, 4, |c| {
+        let root = c.node_id();
+        let columns: NodeId = c
+            .add_child(
+                root,
+                Columns::new().with_frame(BoxGlyphs::SINGLE, BoxGlyphs::SINGLE_THICK),
+            )?
+            .into();
+        Ok(vec![columns, boxed(c, columns, Layout::fill())?])
+    })?;
+    let (columns, pane) = (nodes[0], nodes[1]);
+    let rule = |harness: &mut Harness, title: &str, label: &str| -> Result<String> {
+        harness.canopy.with_root_context(|c| {
+            c.update(columns, |columns: &mut Columns| {
+                columns.set_title(pane, "columns/divider", title, Truncate::Start);
+                columns.set_label(pane, "columns/divider", label);
+            })
+        })?;
+        harness.render()?;
+        Ok(harness.tbuf().lines()[0].clone())
+    };
+
+    assert_eq!(rule(&mut harness, "a/b.txt", "")?, "┌─ a/b.txt ────────┐");
+    assert_eq!(
+        rule(&mut harness, "a/long/dir/to/a.txt", "")?,
+        "┌─ … dir/to/a.txt ─┐",
+        "a long title keeps its tail"
+    );
+    assert_eq!(
+        rule(&mut harness, "a/long/dir/to/a.txt", "●")?,
+        "┌─ … to/a.txt ─ ● ─┐",
+        "a title gives way to the label"
+    );
+    assert_eq!(
+        rule(&mut harness, "a/b.txt", "far too wide")?,
+        "┌─── far too wide ─┐",
+        "a title without room does not draw"
+    );
+    assert_eq!(rule(&mut harness, "", "")?, "┌──────────────────┐");
     Ok(())
 }
 

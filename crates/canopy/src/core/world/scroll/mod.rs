@@ -9,10 +9,11 @@ use super::{Core, WidgetOperation, layout_driver::clamp_scroll};
 use crate::{
     ChangeOutcome, NodeId,
     core::node::Node,
-    error::{Error, Result},
+    error::Result,
     geom::{Point, PointI32, Rect},
     input::NavIntent,
-    layout::{RevealAlign, ScrollDirection, ScrollOp},
+    layout::{RevealAlign, ScrollOp},
+    runtime::PollLifetime,
 };
 
 /// Runtime behavior applied to a route node that no widget or binding handled.
@@ -88,23 +89,8 @@ impl Core {
     /// view can move that way.
     pub(crate) fn nav_scroll(&self, node_id: NodeId, nav: NavIntent) -> Option<ScrollOp> {
         let node = self.nodes.get(node_id)?;
-        let before = node.scroll;
-        let op = match nav {
-            NavIntent::Up => ScrollOp::Lines(ScrollDirection::Up, 1),
-            NavIntent::Down => ScrollOp::Lines(ScrollDirection::Down, 1),
-            NavIntent::Left => ScrollOp::Lines(ScrollDirection::Left, 1),
-            NavIntent::Right => ScrollOp::Lines(ScrollDirection::Right, 1),
-            NavIntent::PageUp => ScrollOp::Pages(ScrollDirection::Up, 1),
-            NavIntent::PageDown => ScrollOp::Pages(ScrollDirection::Down, 1),
-            NavIntent::First => ScrollOp::To(Point { x: before.x, y: 0 }),
-            NavIntent::Last => ScrollOp::To(Point {
-                x: before.x,
-                y: u32::MAX,
-            }),
-        };
-        let mut target = op.target(before, node.content_size);
-        clamp_scroll(&mut target, node.content_size, node.canvas);
-        (target != before).then_some(op)
+        let op = nav.scroll_op();
+        (clamped_target(node, op) != node.scroll).then_some(op)
     }
 
     /// Return what applying `op` to `node_id` would change, without mutating
@@ -115,14 +101,9 @@ impl Core {
     /// node is missing.
     pub(crate) fn scroll_outcome(&self, node_id: NodeId, op: ScrollOp) -> Option<ChangeOutcome> {
         let node = self.nodes.get(node_id)?;
-        let before = node.scroll;
-        let mut target = op.target(before, node.content_size);
-        clamp_scroll(&mut target, node.content_size, node.canvas);
-        Some(if target != before || node.reveal.is_some() {
-            ChangeOutcome::Changed
-        } else {
-            ChangeOutcome::Unchanged
-        })
+        Some(outcome(
+            clamped_target(node, op) != node.scroll || node.reveal.is_some(),
+        ))
     }
 
     /// Move a viewport by an explicit scroll, clamped to its canvas.
@@ -142,8 +123,9 @@ impl Core {
         let before = node.scroll;
         let cancelled_reveal = node.reveal.take().is_some();
         node.scroll_order = order;
-        node.scroll = f(before);
-        clamp_scroll(&mut node.scroll, node.content_size, node.canvas);
+        let mut target = f(before);
+        clamp_scroll(&mut target, node.content_size, node.canvas);
+        node.set_scroll(target);
         node.view.scroll = node.scroll;
         if before == node.scroll && !cancelled_reveal {
             return ChangeOutcome::Unchanged;
@@ -187,9 +169,7 @@ impl Core {
         node_id: NodeId,
         align: RevealAlign,
     ) -> Result<ChangeOutcome> {
-        if !self.nodes.contains_key(node_id) {
-            return Err(Error::NodeNotFound(node_id));
-        }
+        self.nodes.require(node_id)?;
         Ok(self.queue_node_reveal(node_id, align, None))
     }
 
@@ -201,9 +181,7 @@ impl Core {
         area: Rect,
         align: RevealAlign,
     ) -> Result<ChangeOutcome> {
-        if !self.nodes.contains_key(node_id) {
-            return Err(Error::NodeNotFound(node_id));
-        }
+        self.nodes.require(node_id)?;
         if area.is_empty() {
             return Ok(ChangeOutcome::Unchanged);
         }
@@ -230,6 +208,22 @@ impl Core {
         outcome(changed)
     }
 
+    /// Wake `observer` whenever the scroll offset of `observed` changes.
+    ///
+    /// The registration lives on the observed node, so it ends with that
+    /// node. It also ends when the observer's widget is removed or replaced,
+    /// because its wake handle then expires. A repeated registration has no
+    /// effect.
+    pub(crate) fn observe_scroll(&mut self, observer: NodeId, observed: NodeId) -> Result<()> {
+        self.nodes.require(observed)?;
+        let wake = self.wake_handle(observer, PollLifetime::Node)?;
+        let observers = &mut self.nodes.require_mut(observed)?.scroll_observers;
+        if !observers.iter().any(|known| known.owner() == wake.owner()) {
+            observers.push(wake);
+        }
+        Ok(())
+    }
+
     /// Apply a default action to a node and report whether the node moved.
     ///
     /// A step that cannot move leaves the node untouched, so pending reveals
@@ -240,8 +234,7 @@ impl Core {
                 let Some(node) = self.nodes.get(node_id) else {
                     return false;
                 };
-                let mut target = node.scroll.scroll(delta.x, delta.y);
-                clamp_scroll(&mut target, node.content_size, node.canvas);
+                let target = clamped_target(node, ScrollOp::By(delta.x, delta.y));
                 if target == node.scroll {
                     return false;
                 }
@@ -302,10 +295,7 @@ impl Core {
                 |widget, _core| widget.reveal_anchor(view),
             )?,
         };
-        let node = self
-            .nodes
-            .get_mut(node_id)
-            .ok_or(Error::NodeNotFound(node_id))?;
+        let node = self.nodes.require_mut(node_id)?;
         node.reveal = None;
         if let Some(area) = area.filter(|area| !area.is_empty()) {
             align_viewport(node, area, request.align, request.order);
@@ -391,6 +381,13 @@ impl Core {
     }
 }
 
+/// Return where `op` moves the viewport of `node`, clamped to its canvas.
+fn clamped_target(node: &Node, op: ScrollOp) -> Point {
+    let mut target = op.target(node.scroll, node.content_size);
+    clamp_scroll(&mut target, node.content_size, node.canvas);
+    target
+}
+
 /// Convert a change flag into an outcome.
 fn outcome(changed: bool) -> ChangeOutcome {
     if changed {
@@ -414,11 +411,12 @@ fn align_viewport(viewport: &mut Node, area: Rect, align: RevealAlign, order: u6
         RevealAlign::Top(_) => (RevealAlign::Nearest, align),
         align => (align, align),
     };
-    viewport.scroll = Point {
+    let mut target = Point {
         x: reveal_offset(viewport.scroll.x, size.w, area.tl.x, area.w, x_align),
         y: reveal_offset(viewport.scroll.y, size.h, area.tl.y, area.h, y_align),
     };
-    clamp_scroll(&mut viewport.scroll, size, viewport.canvas);
+    clamp_scroll(&mut target, size, viewport.canvas);
+    viewport.set_scroll(target);
 }
 
 /// Return the offset along one axis that shows `start..start + length` in a
@@ -426,13 +424,17 @@ fn align_viewport(viewport: &mut Node, area: Rect, align: RevealAlign, order: u6
 ///
 /// `Nearest` makes the smallest move, and keeps a viewport that already lies
 /// inside an oversized area. `Center` centers an area shorter than the
-/// viewport. `Top` puts the start `context` cells past the viewport origin.
+/// viewport. `Top` puts the start `context` cells past the viewport origin,
+/// reducing context so the start and any fitting area remain visible.
 /// Wide arithmetic keeps end coordinates intact.
 fn reveal_offset(offset: u32, view: u32, start: u32, length: u32, align: RevealAlign) -> u32 {
     let (start, length, view) = (u64::from(start), u64::from(length), u64::from(view));
     let offset = match align {
         RevealAlign::Center if length < view => (2 * start + length).saturating_sub(view) / 2,
-        RevealAlign::Top(context) => start.saturating_sub(u64::from(context)),
+        RevealAlign::Top(context) => {
+            let context = u64::from(context).min(view.saturating_sub(length.min(view)));
+            start.saturating_sub(context)
+        }
         _ => {
             let end_aligned = (start + length).saturating_sub(view);
             u64::from(offset).clamp(start.min(end_aligned), start.max(end_aligned))

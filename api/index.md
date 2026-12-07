@@ -22,7 +22,7 @@ Geometry primitives used across canopy.
 - Publish: crates.io
 - Workspace dependencies: none
 - Workspace dependents: canopy
-- Items: 51
+- Items: 52
 - Exposes: none
 
 ## canopy
@@ -32,9 +32,9 @@ Canopy: A terminal UI library.
 - Publish: crates.io
 - Declared features: testing
 - Workspace dependencies: canopy-derive, canopy-geom
-- Workspace dependents: canopy (dev), canopy-derive (dev), canopy-mcp, canopy-widgets, canopyctl, gyms, hello, todo
-- Unnameable: crate::core::commands::sealed::Inject, crate::core::context::sealed::Context, crate::core::context::sealed::ViewContext
-- Items: 663
+- Workspace dependents: canopy (dev), canopy-derive (dev), canopy-markdown, canopy-mcp, canopy-options, canopy-widgets, canopyctl, gyms, hello, mosaic-score, todo
+- Unnameable: crate::core::commands::sealed::Inject, crate::core::context::sealed::Context, crate::core::context::sealed::ViewContext, crate::core::world::scope::CoreOwner
+- Items: 813
 - Exposes: canopy-geom, futures-channel, ruau, ruau-declaration, schemars, serde_core, serde_json
 
 ## canopy-mcp
@@ -43,9 +43,50 @@ MCP and smoke-test helpers for canopy applications.
 
 - Publish: crates.io
 - Workspace dependencies: canopy
-- Workspace dependents: canopyctl, gyms, hello, todo
-- Items: 53
+- Workspace dependents: canopy-term, canopyctl, gyms, hello, todo
+- Items: 58
 - Exposes: canopy, ruau-script-api, schemars, serde_core, serde_json, tmcp
+
+## canopy-mosaic
+
+Draw pictures and large text with block mosaic characters.
+
+- Publish: crates.io
+- Workspace dependencies: none
+- Workspace dependents: canopy-widgets, canopyctl, mosaic-score
+- Items: 60
+- Exposes: none
+
+## canopy-options-derive
+
+Derive macros for `canopy-options`.
+
+- Publish: crates.io
+- Workspace dependencies: none
+- Workspace dependents: canopy-options
+- Items: 2
+- Exposes: none
+
+## canopy-term
+
+Host an interactive Canopy app in a terminal and drive it as a person does.
+
+- Publish: crates.io
+- Workspace dependencies: canopy-mcp
+- Workspace dependents: canopyctl, gyms (dev)
+- Items: 22
+- Exposes: anyhow, canopy-mcp, serde_json, tmcp
+
+## canopy-xmark
+
+A pull parser for [CommonMark](https://commonmark.org), with GitHub's and Obsidian's syntax, forked from pulldown-cmark.
+
+- Publish: crates.io
+- Declared features: default, html
+- Workspace dependencies: none
+- Workspace dependents: canopy-markdown, canopy-widgets
+- Items: 158
+- Exposes: InternalBitFlags, bitflags
 
 ## canopy-widgets
 
@@ -53,11 +94,31 @@ Built-in widgets for canopy applications.
 
 - Publish: crates.io
 - Declared features: default, devtools, graphics, syntax, terminal-widget
-- Workspace dependencies: canopy
-- Workspace dependents: canopyctl, gyms, hello, todo
-- Unnameable: crate::image_view::ZoomDirection
-- Items: 718
-- Exposes: canopy, grep-regex, image, syntect
+- Workspace dependencies: canopy, canopy-mosaic, canopy-xmark (optional)
+- Workspace dependents: canopy-markdown, canopy-options, gyms, hello, todo
+- Items: 1154
+- Exposes: canopy, canopy-mosaic, grep-regex, image, syntect
+
+## canopy-markdown
+
+Interactive Markdown reading and exact source viewing for Canopy.
+
+- Publish: crates.io
+- Declared features: default, syntax, testing
+- Workspace dependencies: canopy, canopy-widgets, canopy-xmark
+- Workspace dependents: gyms
+- Items: 372
+- Exposes: canopy, canopy-widgets, canopy-xmark
+
+## canopy-options
+
+Declared options for Canopy applications.
+
+- Publish: crates.io
+- Workspace dependencies: canopy, canopy-options-derive, canopy-widgets
+- Workspace dependents: todo
+- Items: 143
+- Exposes: canopy, canopy-widgets
 
 ## hello
 
@@ -67,7 +128,7 @@ Minimal Canopy application, and the reference for building one outside the Canop
 - Binaries: hello
 - Workspace dependencies: canopy, canopy-mcp, canopy-widgets
 - Workspace dependents: none
-- Items: 6
+- Items: 7
 - Exposes: canopy, canopy-mcp
 
 ## todo
@@ -76,15 +137,17 @@ Todo application used as Canopy's end-to-end example and smoke-test target.
 
 - Publish: no
 - Binaries: todo
-- Workspace dependencies: canopy, canopy-mcp, canopy-widgets
+- Workspace dependencies: canopy, canopy-mcp, canopy-options, canopy-widgets
 - Workspace dependents: none
-- Items: 8
-- Exposes: anyhow, canopy, canopy-mcp, canopy-widgets, musq
+- Items: 16
+- Exposes: anyhow, canopy, canopy-mcp, canopy-options, canopy-widgets, musq
 
 ## Binary-only packages
 
-- canopyctl: workspace dependencies: canopy, canopy-mcp, canopy-widgets
+- canopyctl: workspace dependencies: canopy, canopy-mcp, canopy-mosaic, canopy-term
 
-- gyms: workspace dependencies: canopy, canopy-mcp, canopy-widgets
+- gyms: workspace dependencies: canopy, canopy-markdown, canopy-mcp, canopy-widgets
+
+- mosaic-score: workspace dependencies: canopy, canopy-mosaic
 
 - xtask: workspace dependencies: none

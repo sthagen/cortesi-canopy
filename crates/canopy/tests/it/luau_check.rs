@@ -34,7 +34,7 @@ mod tests {
             if file_type.is_dir() {
                 if matches!(
                     entry.file_name().to_str(),
-                    Some(".git" | ".cargo" | "target" | "tmp")
+                    Some(".git" | ".cargo" | ".claude" | "target" | "tmp")
                 ) {
                     continue;
                 }
@@ -77,13 +77,17 @@ mod tests {
                 || file.starts_with("examples/todo/smoke/")
                 || file.starts_with("examples/hello/smoke/")
                 || file.starts_with("examples/gyms/smoke/")
+                || file.starts_with("examples/gyms/markdown-smoke/")
+                || file.starts_with("examples/gyms/table-smoke/")
                 // The gyms' tests run each script against its own demo.
                 || file.starts_with("examples/gyms/scripts/")
                 || file.starts_with("examples/gyms/gallery/")
                 // Each app's tests build it without a home, which compiles
                 // its defaults under the startup-script contract.
                 || file == "examples/hello/src/default_config.luau"
-                || file == "examples/todo/src/default_config.luau";
+                || file == "examples/todo/src/default_config.luau"
+                // The reader's tests run its default keys in each harness.
+                || file == "crates/canopy-markdown/src/widget/bindings.luau";
             assert!(owned, "tracked Luau file has no checker owner: {file}");
         }
         Ok(())

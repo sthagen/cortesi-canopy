@@ -1,23 +1,26 @@
 #![deny(unsafe_code)]
 //! Command-line tooling for running and automating canopy apps.
 
-mod cargo_env;
-
 /// CLI configuration and `.canopyctl.toml` resolution.
 mod config;
 /// Screenshot galleries.
 mod gallery;
 /// Replay journal types and their file IO.
 mod replay;
+/// Frames drawn as images.
+mod screenshot;
 /// MCP client sessions and the manager shared by the CLI and the proxy server.
 mod session;
+/// Interactive apps hosted in a terminal that canopyctl owns.
+mod term;
 
 use std::{
+    env,
     fmt::Display,
     fs,
-    io::{self, Write},
+    io::{self, BufRead, Write},
     path::{Path, PathBuf},
-    process::{Stdio, exit, id},
+    process::{self, Stdio, exit, id},
     result,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -25,24 +28,34 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use canopy_mcp::{
-    ApplyFixtureRequest, ApplyFixtureResponse, BootstrapRequest, EvalReport, ScreenSize,
-    ScriptEvalRequest, SuiteConfig, plan_suite,
+    ApplyFixtureRequest, ApplyFixtureResponse, BootstrapRequest, EvalReport, READY_SOCKET_ENV,
+    ScreenSize, ScriptEvalRequest, SuiteConfig, plan_suite,
 };
+use canopy_term::{ReadySignal, TermHost};
 use clap::{Args, Parser, Subcommand};
 use ruau_script_api::{ScriptApiQuery, ScriptApiResponse};
+use tempfile::TempDir;
 use tmcp::{ToolError, ToolResult, mcp_server, schema::CallToolResult, tool_params};
-use tokio::{net::UnixStream, time::sleep};
 
 use crate::{
     config::LoadedConfig,
     replay::{ReplayEnvelope, ReplayStep, load_replay, write_replay},
     session::{Session, SessionKind, SessionManager},
+    term::{Read, TermRequest},
 };
+
+/// How long a hosted app may take to serve automation, builds included: the
+/// wait of the `launch` tool, and the default of `run --ready-timeout`.
+const READY_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Top-level CLI arguments.
 #[derive(Parser)]
 #[command(author, version, about)]
 struct Cli {
+    /// Run as if started in this directory, which selects its
+    /// `.canopyctl.toml`.
+    #[arg(short = 'C', global = true, value_name = "DIR")]
+    dir: Option<PathBuf>,
     /// Selected subcommand.
     #[command(subcommand)]
     command: Commands,
@@ -70,6 +83,13 @@ enum Commands {
     Eval(EvalArgs),
     /// Discover the checked Luau API of a headless app instance.
     Api(ApiArgs),
+    /// Press keys in an app hosted with `run --pty`, through its terminal.
+    Keys(KeysArgs),
+    /// Print the screen of an app hosted with `run --pty`, as its terminal
+    /// shows it.
+    Screen(ScreenArgs),
+    /// Stop an app hosted with `run --pty`.
+    Stop(HostArgs),
 }
 
 /// Arguments for `canopyctl run`.
@@ -78,9 +98,62 @@ struct RunArgs {
     /// Optional fixture to apply after the live UDS server is ready.
     #[arg(long)]
     fixture: Option<String>,
+    /// Host the app in a terminal of this size, WIDTHxHEIGHT, that canopyctl
+    /// owns, instead of the current terminal. `keys`, `screen`, and `stop`
+    /// drive it, and the live socket serves scripts.
+    #[arg(long, value_parser = parse_screen)]
+    pty: Option<ScreenSize>,
+    /// With `--pty`, return once the app serves automation, leaving it
+    /// running in the background, and print its socket.
+    #[arg(long, requires = "pty")]
+    detach: bool,
+    /// Seconds to wait for a hosted app to serve automation, builds included.
+    #[arg(long, default_value_t = READY_TIMEOUT.as_secs())]
+    ready_timeout: u64,
+    /// The socket a detached host serves at; set by `--detach` itself.
+    #[arg(long, hide = true, requires = "pty", conflicts_with = "detach")]
+    host_socket: Option<PathBuf>,
     /// Command override passed after `--`.
     #[arg(last = true)]
     command: Vec<String>,
+}
+
+/// Arguments for commands that drive an app hosted with `run --pty`.
+#[derive(Args)]
+struct HostArgs {
+    /// The hosted app's live socket, as `run --pty` printed it.
+    #[arg(long)]
+    socket: PathBuf,
+}
+
+/// Arguments for `canopyctl screen`.
+#[derive(Args)]
+struct ScreenArgs {
+    /// The hosted app's live socket, as `run --pty` printed it.
+    #[arg(long)]
+    socket: PathBuf,
+    /// Wait until the screen shows this text, for a result that arrives
+    /// later, such as a worker's.
+    #[arg(long)]
+    until: Option<String>,
+}
+
+/// Arguments for `canopyctl keys`.
+#[derive(Args)]
+struct KeysArgs {
+    /// The hosted app's live socket, as `run --pty` printed it.
+    #[arg(long)]
+    socket: PathBuf,
+    /// Print the screen once the app has drawn the keys.
+    #[arg(long)]
+    screen: bool,
+    /// Wait until the screen shows this text, then print it.
+    #[arg(long)]
+    until: Option<String>,
+    /// Input in order: a key, as a character or a name such as `enter`,
+    /// `esc`, `tab`, or `up`, with optional modifiers such as `ctrl+c`; or
+    /// `:` and text to type as it stands, such as `:/links`.
+    keys: Vec<String>,
 }
 
 /// Shared arguments for subcommands that only need an optional command
@@ -120,6 +193,9 @@ struct SmokeArgs {
     /// Optional per-script timeout override in milliseconds.
     #[arg(long)]
     timeout_ms: Option<u64>,
+    /// Run the suite against this live socket instead of a headless app.
+    #[arg(long, conflicts_with = "command")]
+    socket: Option<PathBuf>,
     /// Command override passed after `--`.
     #[arg(last = true)]
     command: Vec<String>,
@@ -192,6 +268,9 @@ struct EvalArgs {
     /// Write a versioned replay envelope containing this evaluation.
     #[arg(long)]
     replay_out: Option<PathBuf>,
+    /// Evaluate against this live socket instead of a headless app.
+    #[arg(long, conflicts_with_all = ["command", "screen"])]
+    socket: Option<PathBuf>,
     /// Command override passed after `--`.
     #[arg(last = true)]
     command: Vec<String>,
@@ -202,6 +281,44 @@ struct EvalArgs {
 struct CanopyctlMcpServer {
     /// Shared session manager for tool calls.
     sessions: Arc<SessionManager>,
+}
+
+/// Tool params for the `launch` tool.
+#[derive(Debug, Clone, PartialEq)]
+#[tool_params]
+struct LaunchRequest {
+    /// Command override for the configured `[app].run` command. The
+    /// automation socket arguments are appended.
+    #[serde(default)]
+    command: Vec<String>,
+    /// Terminal width in cells, 120 by default.
+    width: Option<u32>,
+    /// Terminal height in cells, 40 by default.
+    height: Option<u32>,
+    /// Fixture to apply once the app serves automation.
+    fixture: Option<String>,
+}
+
+/// Tool params for the `keys` tool.
+#[derive(Debug, Clone, PartialEq)]
+#[tool_params]
+struct KeysRequest {
+    /// Input in order. Each entry is a key with optional modifiers, such as
+    /// `i`, `enter`, `esc`, `up`, or `ctrl+c`, or `:` and text to type as it
+    /// stands, such as `:/links`. A lone `:` presses the colon key.
+    keys: Vec<String>,
+    /// Wait until the screen shows this text, for a result that arrives
+    /// after the keys, such as a worker's.
+    until: Option<String>,
+}
+
+/// Tool params for the `screen` tool.
+#[derive(Debug, Clone, PartialEq)]
+#[tool_params]
+struct ScreenRequest {
+    /// Wait until the screen shows this text, for a result that arrives
+    /// later, such as a worker's.
+    until: Option<String>,
 }
 
 /// Tool params for the `connect` tool.
@@ -217,6 +334,7 @@ impl CanopyctlMcpServer {
     #[tool]
     /// Connect to a live canopy UDS socket.
     async fn connect(&self, params: ConnectRequest) -> ToolResult<CallToolResult> {
+        let _busy = self.sessions.busy();
         self.sessions
             .connect_live(Path::new(&params.socket))
             .await
@@ -225,8 +343,54 @@ impl CanopyctlMcpServer {
     }
 
     #[tool]
-    /// Disconnect the current session and shut down any managed child process.
+    /// Launch the app in a terminal that canopyctl owns, as a person runs it,
+    /// and connect to its live automation socket. Script tools then act on the
+    /// interactive app; `keys` and `screen` drive and read its terminal.
+    /// Returns the screen.
+    async fn launch(&self, params: LaunchRequest) -> ToolResult<CallToolResult> {
+        let _busy = self.sessions.busy();
+        let config = self.sessions.config();
+        let socket = temp_socket_path(&config.socket_dir()).map_err(tool_error)?;
+        let command = config
+            .run_command(&params.command, &socket)
+            .map_err(tool_error)?;
+        let default = ScreenSize::default();
+        let size = ScreenSize {
+            width: params.width.unwrap_or(default.width),
+            height: params.height.unwrap_or(default.height),
+        };
+        self.sessions
+            .launch(&command, socket, size, READY_TIMEOUT)
+            .await
+            .map_err(tool_error)?;
+        if let Some(fixture) = params.fixture {
+            let mut session = self.sessions.session().await.map_err(tool_error)?;
+            session.apply_fixture(fixture).await.map_err(tool_error)?;
+        }
+        terminal_tool(&self.sessions, &[], Read::Now).await
+    }
+
+    #[tool]
+    /// Press keys in the launched app's terminal, as a person types them, and
+    /// return the screen once the app has drawn them.
+    async fn keys(&self, params: KeysRequest) -> ToolResult<CallToolResult> {
+        let _busy = self.sessions.busy();
+        terminal_tool(&self.sessions, &params.keys, Read::new(true, params.until)).await
+    }
+
+    #[tool(read_only)]
+    /// Return the launched app's screen as its terminal shows it, once the
+    /// terminal has read the app's latest frame.
+    async fn screen(&self, params: ScreenRequest) -> ToolResult<CallToolResult> {
+        let _busy = self.sessions.busy();
+        terminal_tool(&self.sessions, &[], Read::new(true, params.until)).await
+    }
+
+    #[tool]
+    /// Disconnect the current session and shut down any managed child process,
+    /// including an app started with `launch`.
     async fn disconnect(&self) -> ToolResult<CallToolResult> {
+        let _busy = self.sessions.busy();
         self.sessions.disconnect().await.map_err(tool_error)?;
         Ok(CallToolResult::new().with_text_content("disconnected"))
     }
@@ -234,6 +398,7 @@ impl CanopyctlMcpServer {
     #[tool]
     /// Evaluate a script on the active session.
     async fn script_eval(&self, params: ScriptEvalRequest) -> ToolResult<CallToolResult> {
+        let _busy = self.sessions.busy();
         let session = self.sessions.session().await.map_err(tool_error)?;
         let outcome = session.eval(params).await.map_err(tool_error)?;
         Ok(outcome.to_tool_result())
@@ -242,6 +407,7 @@ impl CanopyctlMcpServer {
     #[tool]
     /// Return bootstrap information for the active session.
     async fn bootstrap(&self, request: BootstrapRequest) -> ToolResult<CallToolResult> {
+        let _busy = self.sessions.busy();
         let session = self.sessions.session().await.map_err(tool_error)?;
         let bootstrap = session.bootstrap(request).await.map_err(tool_error)?;
         to_tool_result(bootstrap)
@@ -250,6 +416,7 @@ impl CanopyctlMcpServer {
     #[tool]
     /// Apply a fixture to the active session.
     async fn apply_fixture(&self, params: ApplyFixtureRequest) -> ToolResult<CallToolResult> {
+        let _busy = self.sessions.busy();
         let mut session = self.sessions.session().await.map_err(tool_error)?;
         session
             .apply_fixture(params.name.clone())
@@ -263,6 +430,7 @@ impl CanopyctlMcpServer {
     #[tool(read_only, output_schema = ScriptApiResponse)]
     /// Return shared API discovery for the active session.
     async fn script_api(&self, params: ScriptApiQuery) -> ToolResult<CallToolResult> {
+        let _busy = self.sessions.busy();
         let session = self.sessions.session().await.map_err(tool_error)?;
         session.api(&params).await.map_err(tool_error)
     }
@@ -271,6 +439,9 @@ impl CanopyctlMcpServer {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(dir) = &cli.dir {
+        env::set_current_dir(dir).with_context(|| format!("enter {}", dir.display()))?;
+    }
     let config = LoadedConfig::load()?;
 
     match cli.command {
@@ -283,15 +454,34 @@ async fn main() -> Result<()> {
         Commands::Fixtures(args) => fixtures_command(config, args).await,
         Commands::Eval(args) => eval_command(config, args).await,
         Commands::Api(args) => api_command(config, args).await,
+        Commands::Keys(args) => keys_command(args).await,
+        Commands::Screen(args) => screen_command(args).await,
+        Commands::Stop(args) => stop_command(args).await,
     }
 }
 
 /// Execute `canopyctl run`.
 async fn run_command(config: LoadedConfig, args: RunArgs) -> Result<()> {
-    let socket_path = temp_socket_path(&config.config_dir)?;
+    if let Some(size) = args.pty {
+        return if args.detach {
+            detach_host(&config, &args, size).await
+        } else {
+            host_command(&config, args, size).await
+        };
+    }
+    let socket_path = temp_socket_path(&config.socket_dir())?;
     let mut command = config
         .run_command(&args.command, &socket_path)?
         .to_command();
+    // Only a fixture waits for the app to serve automation.
+    let ready = match &args.fixture {
+        Some(_) => {
+            let ready = ReadySignal::bind(socket_path.with_extension("ready"))?;
+            command.env(READY_SOCKET_ENV, ready.path());
+            Some(ready)
+        }
+        None => None,
+    };
     command.stdin(Stdio::inherit());
     command.stdout(Stdio::inherit());
     command.stderr(Stdio::inherit());
@@ -299,8 +489,12 @@ async fn run_command(config: LoadedConfig, args: RunArgs) -> Result<()> {
     eprintln!("{}", socket_path.display());
     let mut child = command.spawn().context("spawn interactive app")?;
 
-    if let Some(fixture) = args.fixture {
-        wait_for_socket(&socket_path, Duration::from_secs(5)).await?;
+    if let (Some(fixture), Some(ready)) = (args.fixture, ready) {
+        // The app signals once its socket accepts connections.
+        tokio::select! {
+            ready = ready.wait(Duration::from_secs(args.ready_timeout)) => ready?,
+            status = child.wait() => bail!("the app exited before serving automation ({})", status?),
+        }
         let mut session = Session::connect_live(&socket_path).await?;
         session.apply_fixture(fixture).await?;
     }
@@ -312,10 +506,139 @@ async fn run_command(config: LoadedConfig, args: RunArgs) -> Result<()> {
     Ok(())
 }
 
+/// Host the app in a terminal that canopyctl owns and serve its control
+/// socket until the app exits or a request stops it.
+async fn host_command(config: &LoadedConfig, args: RunArgs, size: ScreenSize) -> Result<()> {
+    let detached = args.host_socket.is_some();
+    let socket = match args.host_socket {
+        Some(socket) => socket,
+        None => temp_socket_path(&config.socket_dir())?,
+    };
+    let command = config.run_command(&args.command, &socket)?;
+    let host = TermHost::launch(
+        command.to_term_command(),
+        socket.clone(),
+        size,
+        Duration::from_secs(args.ready_timeout),
+    )
+    .await?;
+    if let Some(fixture) = args.fixture {
+        Session::share_live(host.client())
+            .apply_fixture(fixture)
+            .await?;
+    }
+    let listener = term::bind_control(&host)?;
+    // The socket is the readiness signal a detached launcher reads.
+    println!("{}", socket.display());
+    io::stdout().flush()?;
+    term::serve_control(host, listener).await?;
+    // A detached host logs only what fails, so a clean exit leaves no log.
+    if detached {
+        drop(fs::remove_file(term::log_path(&socket)));
+    }
+    Ok(())
+}
+
+/// Start a host in the background, wait until it serves its control socket,
+/// and print the app's live socket.
+async fn detach_host(config: &LoadedConfig, args: &RunArgs, size: ScreenSize) -> Result<()> {
+    use std::os::unix::process::CommandExt as _;
+
+    let socket = temp_socket_path(&config.socket_dir())?;
+    let log = term::log_path(&socket);
+    let mut command = process::Command::new(env::current_exe()?);
+    command
+        .arg("run")
+        .arg("--pty")
+        .arg(format!("{}x{}", size.width, size.height))
+        .arg("--ready-timeout")
+        .arg(args.ready_timeout.to_string())
+        .arg("--host-socket")
+        .arg(&socket);
+    if let Some(fixture) = &args.fixture {
+        command.arg("--fixture").arg(fixture);
+    }
+    if !args.command.is_empty() {
+        command.arg("--").args(&args.command);
+    }
+    // The host outlives this process and its terminal, and logs what fails.
+    let output = fs::File::create(&log).with_context(|| format!("create {}", log.display()))?;
+    command
+        .current_dir(&config.config_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(output)
+        .process_group(0);
+    let mut child = command.spawn().context("spawn the terminal host")?;
+    // The host prints its socket once it serves control requests, and a host
+    // that fails exits, which ends the read. Its own ready timeout bounds both.
+    let stdout = child.stdout.take().context("the host's output")?;
+    let mut ready = String::new();
+    io::BufReader::new(stdout).read_line(&mut ready)?;
+    if ready.trim().is_empty() {
+        let status = child.wait()?;
+        let reason = fs::read_to_string(&log).unwrap_or_default();
+        drop(fs::remove_file(&log));
+        bail!(
+            "the terminal host exited ({status}):\n{}",
+            reason.trim_end()
+        );
+    }
+    println!("{}", ready.trim());
+    Ok(())
+}
+
+/// Execute `canopyctl keys`.
+async fn keys_command(args: KeysArgs) -> Result<()> {
+    let response = term::send(
+        &args.socket,
+        &TermRequest::Drive {
+            keys: args.keys,
+            read: Read::new(args.screen, args.until),
+        },
+    )
+    .await?;
+    if let Some(screen) = response.screen {
+        println!("{}", screen.join("\n"));
+    }
+    Ok(())
+}
+
+/// Execute `canopyctl screen`.
+async fn screen_command(args: ScreenArgs) -> Result<()> {
+    let response = term::send(
+        &args.socket,
+        &TermRequest::Drive {
+            keys: Vec::new(),
+            read: Read::new(true, args.until),
+        },
+    )
+    .await?;
+    println!("{}", response.screen.unwrap_or_default().join("\n"));
+    Ok(())
+}
+
+/// Execute `canopyctl stop`.
+async fn stop_command(args: HostArgs) -> Result<()> {
+    term::send(&args.socket, &TermRequest::Stop).await?;
+    Ok(())
+}
+
+/// Connect to a live socket, or start the configured headless app.
+async fn connect_or_spawn(
+    config: &LoadedConfig,
+    socket: Option<&Path>,
+    command: &[String],
+) -> Result<Session> {
+    match socket {
+        Some(socket) => Session::connect_live(socket).await,
+        None => Session::spawn_headless(&config.headless_command(command)?).await,
+    }
+}
+
 /// Execute `canopyctl smoke`.
 async fn smoke_command(config: LoadedConfig, args: SmokeArgs) -> Result<()> {
-    let command = config.headless_command(&args.command)?;
-    let session = Session::spawn_headless(&command).await?;
+    let session = connect_or_spawn(&config, args.socket.as_deref(), &args.command).await?;
     let suite_dir = config.smoke_suite_dir(args.suite.as_deref());
     let mut suite = SuiteConfig::new(&suite_dir);
     suite.scripts = args.scripts;
@@ -335,12 +658,12 @@ async fn smoke_scripts(session: &Session, suite: &SuiteConfig) -> Result<()> {
         let started = Instant::now();
         let outcome = session.eval(script.request).await?;
         let elapsed = started.elapsed().as_millis();
-        if outcome.success {
+        if outcome.success() {
             println!("PASS fixture={fixture} test={test_name} ({elapsed}ms)");
         } else {
             failed += 1;
             println!("FAIL fixture={fixture} test={test_name} ({elapsed}ms)");
-            if let Some(error) = outcome.error {
+            if let Some(error) = outcome.error() {
                 println!("  {}", error.message);
             }
             if suite.fail_fast {
@@ -368,9 +691,37 @@ async fn gallery_command(config: LoadedConfig, args: GalleryArgs) -> Result<()> 
         settings.sizes = args.sizes;
     }
     settings.timeout_ms = args.timeout_ms.or(settings.timeout_ms);
-    let command = config.headless_command(&args.command)?;
+    let fixture = gallery_fixture(&config).await?;
+    let command = config.gallery_command(&args.command, fixture.as_ref().map(TempDir::path))?;
     let session = Session::spawn_headless(&command).await?;
-    gallery::run(&session, &settings, args.scripts).await
+    let result = gallery::run(&session, &settings, args.scripts).await;
+    // The app goes before its fixture does.
+    drop(session);
+    drop(fixture);
+    result
+}
+
+/// Build the fixture of a gallery run with `[gallery].setup`, in a new
+/// temporary directory that goes when the returned value drops. Return none
+/// when the config names no setup.
+async fn gallery_fixture(config: &LoadedConfig) -> Result<Option<TempDir>> {
+    let directory = tempfile::Builder::new()
+        .prefix("canopyctl-gallery-")
+        .tempdir()
+        .context("create the gallery fixture directory")?;
+    let Some(setup) = config.gallery_setup(directory.path()) else {
+        return Ok(None);
+    };
+    let setup = setup?;
+    let status = setup
+        .to_command()
+        .status()
+        .await
+        .with_context(|| format!("run the gallery setup: {setup}"))?;
+    if !status.success() {
+        bail!("the gallery setup failed ({status}): {setup}");
+    }
+    Ok(Some(directory))
 }
 
 /// Validate a screen size and keep its text.
@@ -394,10 +745,7 @@ fn parse_screen(text: &str) -> result::Result<ScreenSize, String> {
 /// Execute `canopyctl replay` after parsing all sources and assumptions.
 async fn replay_command(config: LoadedConfig, args: ReplayArgs) -> Result<()> {
     let envelope = load_replay(&args.journal)?;
-    let mut session = match &args.socket {
-        Some(socket) => Session::connect_live(socket).await?,
-        None => Session::spawn_headless(&config.headless_command(&args.command)?).await?,
-    };
+    let mut session = connect_or_spawn(&config, args.socket.as_deref(), &args.command).await?;
     let result = replay_file(&mut session, envelope, &args).await;
     session.shutdown().await;
     result
@@ -479,7 +827,7 @@ async fn replay_entries(
                 ..ScriptEvalRequest::new(step.source)
             })
             .await?;
-        if outcome.success == step.expect.success {
+        if outcome.success() == step.expect.success {
             println!(
                 "PASS replay#{replay_id} expected_success={}",
                 step.expect.success
@@ -488,9 +836,10 @@ async fn replay_entries(
             failed += 1;
             println!(
                 "FAIL replay#{replay_id} expected_success={} actual_success={}",
-                step.expect.success, outcome.success
+                step.expect.success,
+                outcome.success()
             );
-            if let Some(error) = outcome.error {
+            if let Some(error) = outcome.error() {
                 println!("  {}", error.message);
             }
             if args.fail_fast {
@@ -516,19 +865,12 @@ async fn bootstrap_command(config: LoadedConfig, args: SpawnArgs) -> Result<()> 
 /// Format a smoke script path relative to the suite root and its fixture
 /// directory.
 fn smoke_test_name(suite_dir: &Path, script_path: &Path, fixture: Option<&str>) -> String {
-    let relative = script_path
-        .strip_prefix(suite_dir)
-        .unwrap_or(script_path)
-        .to_path_buf();
-
-    if let Some(fixture) = fixture {
-        let fixture_path = Path::new(&fixture);
-        if let Ok(without_fixture) = relative.strip_prefix(fixture_path) {
-            return without_fixture.display().to_string();
-        }
-    }
-
-    relative.display().to_string()
+    let relative = script_path.strip_prefix(suite_dir).unwrap_or(script_path);
+    fixture
+        .and_then(|fixture| relative.strip_prefix(fixture).ok())
+        .unwrap_or(relative)
+        .display()
+        .to_string()
 }
 
 /// Execute `canopyctl fixtures`.
@@ -545,8 +887,7 @@ async fn fixtures_command(config: LoadedConfig, args: SpawnArgs) -> Result<()> {
 /// Execute `canopyctl eval`.
 async fn eval_command(config: LoadedConfig, args: EvalArgs) -> Result<()> {
     let script = read_eval_script(args.file.as_deref(), args.script.as_deref())?;
-    let command = config.headless_command(&args.command)?;
-    let session = Session::spawn_headless(&command).await?;
+    let session = connect_or_spawn(&config, args.socket.as_deref(), &args.command).await?;
     let outcome = session
         .eval(ScriptEvalRequest {
             fixture: args.fixture.clone(),
@@ -562,7 +903,7 @@ async fn eval_command(config: LoadedConfig, args: EvalArgs) -> Result<()> {
         args.fixture,
         &mut io::stdout().lock(),
     )?;
-    if !outcome.success {
+    if !outcome.success() {
         exit(1);
     }
     Ok(())
@@ -616,45 +957,28 @@ async fn api_command(config: LoadedConfig, args: ApiArgs) -> Result<()> {
 async fn mcp_command(config: LoadedConfig) -> Result<()> {
     let sessions = Arc::new(SessionManager::new(config.clone()));
     let idle_timeout = config.idle_shutdown_after();
-    let watchdog_sessions = sessions.clone();
-    tokio::spawn(async move {
-        loop {
-            sleep(Duration::from_secs(1)).await;
-            if watchdog_sessions.last_activity.lock().await.elapsed() >= idle_timeout {
-                exit(0);
-            }
-        }
-    });
+    // An idle server releases its app but keeps serving its client.
+    tokio::spawn(sessions.clone().watch_idle(idle_timeout));
 
-    tmcp::Server::new(move || CanopyctlMcpServer {
-        sessions: sessions.clone(),
+    let server_sessions = sessions.clone();
+    let served = tmcp::Server::new(move || CanopyctlMcpServer {
+        sessions: server_sessions.clone(),
     })
     .serve_stdio()
-    .await?;
-    Ok(())
+    .await;
+    sessions.disconnect().await?;
+    Ok(served?)
 }
 
-/// Build a unique temporary Unix-domain socket path under `./tmp`.
-fn temp_socket_path(base_dir: &Path) -> Result<PathBuf> {
-    let tmp_dir = base_dir.join("tmp");
-    fs::create_dir_all(&tmp_dir).with_context(|| format!("create {}", tmp_dir.display()))?;
+/// Build a unique temporary Unix-domain socket path in `dir`, and create
+/// `dir`.
+fn temp_socket_path(dir: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system clock before unix epoch")?
         .as_millis();
-    Ok(tmp_dir.join(format!("cctl-{}-{stamp}.sock", id())))
-}
-
-/// Wait until a Unix-domain socket is ready to accept connections.
-async fn wait_for_socket(socket_path: &Path, timeout: Duration) -> Result<()> {
-    let started = Instant::now();
-    while started.elapsed() < timeout {
-        if socket_path.exists() && UnixStream::connect(socket_path).await.is_ok() {
-            return Ok(());
-        }
-        sleep(Duration::from_millis(50)).await;
-    }
-    bail!("timed out waiting for {}", socket_path.display());
+    Ok(dir.join(format!("cctl-{}-{stamp}.sock", id())))
 }
 
 /// Read an eval script from either a file or an inline string.
@@ -671,6 +995,17 @@ fn read_eval_script(file: Option<&Path>, inline: Option<&str>) -> Result<String>
 /// Convert an arbitrary error into a tmcp tool error.
 fn tool_error(error: impl Display) -> ToolError {
     ToolError::internal(error.to_string())
+}
+
+/// Press `keys` in the launched app's terminal, then return what `read`
+/// asks for.
+async fn terminal_tool(
+    sessions: &SessionManager,
+    keys: &[String],
+    read: Read,
+) -> ToolResult<CallToolResult> {
+    let screen = sessions.terminal(keys, &read).await.map_err(tool_error)?;
+    Ok(CallToolResult::new().with_text_content(screen.unwrap_or_default().join("\n")))
 }
 
 /// Encode a typed MCP response.
@@ -695,13 +1030,104 @@ mod tests {
     use canopy_mcp::{AppMetadata, ExecutionMode, ResetPolicy, serve_uds};
     use futures::{StreamExt, executor};
     use tmcp::schema::ToolResultMode;
-    use tokio::runtime::Builder;
+    use tokio::{runtime::Builder, task};
+
+    #[test]
+    fn a_socket_path_is_new_and_in_the_socket_directory() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let dir = project.path().join("scratch/sockets");
+        let socket = temp_socket_path(&dir)?;
+        assert!(dir.is_dir());
+        assert_eq!(socket.parent(), Some(dir.as_path()));
+        assert!(!socket.exists());
+        let name = socket.file_name().expect("a socket file name");
+        assert!(name.to_string_lossy().starts_with("cctl-"), "{name:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_gallery_fixture_lives_for_its_run() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let config = LoadedConfig::from_toml(
+            r#"
+            [gallery]
+            setup = ["sh", "-c", "touch \"$1/made\"", "setup"]
+            "#,
+            project.path(),
+        );
+        let fixture = gallery_fixture(&config)
+            .await?
+            .expect("the setup builds a fixture");
+        let path = fixture.path().to_path_buf();
+        assert!(
+            path.join("made").is_file(),
+            "the setup ran in the directory"
+        );
+        drop(fixture);
+        assert!(!path.exists(), "the directory goes after the run");
+
+        let failing = LoadedConfig::from_toml("[gallery]\nsetup = [\"false\"]\n", project.path());
+        assert!(gallery_fixture(&failing).await.is_err());
+        let none = LoadedConfig::from_toml("", project.path());
+        assert!(gallery_fixture(&none).await?.is_none());
+        Ok(())
+    }
 
     use super::*;
     use crate::{
         replay::ReplayExpectation,
         session::tests::{factory_session, manager_with_session, peer_session, request},
     };
+
+    #[test]
+    fn regression_a_host_socket_needs_a_terminal() {
+        assert!(Cli::try_parse_from(["canopyctl", "run", "--host-socket", "app.sock"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "canopyctl",
+                "run",
+                "--pty",
+                "80x24",
+                "--host-socket",
+                "app.sock"
+            ])
+            .is_ok()
+        );
+        // A detached launch picks its own host socket.
+        assert!(
+            Cli::try_parse_from([
+                "canopyctl",
+                "run",
+                "--pty",
+                "80x24",
+                "--detach",
+                "--host-socket",
+                "app.sock"
+            ])
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_proxy_tool_call_holds_the_busy_guard() -> Result<()> {
+        let (session, calls, peer) = peer_session().await?;
+        let sessions = manager_with_session(session).await?;
+        let proxy = CanopyctlMcpServer {
+            sessions: sessions.clone(),
+        };
+        assert!(!sessions.is_busy());
+        let call = tokio::spawn(async move { proxy.script_eval(request("block")).await });
+        // The peer holds the call, so it stays in flight.
+        while !calls.lock().await.iter().any(|source| source == "block") {
+            task::yield_now().await;
+        }
+        assert!(sessions.is_busy());
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        assert!(!sessions.is_busy());
+        peer.abort();
+        Ok(())
+    }
 
     #[test]
     fn live_replay_applies_fixture_once_and_preserves_state_between_steps() -> Result<()> {
@@ -785,10 +1211,10 @@ mod tests {
         });
         let response = proxy.script_eval(request).await?;
         let outcome = response.extract_as::<EvalReport>(ToolResultMode::Structured)?;
-        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(outcome.success(), "{:?}", outcome.error());
         assert_eq!(
-            outcome.value,
-            Some(contracts::expected().to_external_json_value()?)
+            outcome.value(),
+            Some(&contracts::expected().to_external_json_value()?)
         );
         let envelope = ReplayEnvelope::record(contracts::SCRIPT.to_owned(), None, &outcome)?;
         let encoded = serde_json::to_string(&envelope)?;
@@ -993,7 +1419,7 @@ mod tests {
             &mut output,
         )?;
         let decoded: EvalReport = serde_json::from_slice(&output)?;
-        assert!(!decoded.success);
+        assert!(!decoded.success());
         assert_eq!(decoded, outcome);
         let envelope = load_replay(&journal)?;
         assert_eq!(envelope.steps.len(), 1);

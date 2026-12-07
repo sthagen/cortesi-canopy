@@ -23,25 +23,13 @@ impl LineSegment {
     /// Return the intersection between this line segment and other. The line
     /// segment returned will always have a non-zero length.
     pub(crate) fn intersection(&self, other: Self) -> Option<Self> {
-        if self.len == 0 || other.len == 0 {
-            None
-        } else if self.contains(other) {
-            Some(other)
-        } else if other.contains(*self) {
-            Some(*self)
-        } else if self.off <= other.off && u64::from(other.off) < self.end() {
-            Some(Self {
-                off: other.off,
-                len: u32::try_from(self.end() - u64::from(other.off)).ok()?,
-            })
-        } else if other.off <= self.off && u64::from(self.off) < other.end() {
-            Some(Self {
-                off: self.off,
-                len: u32::try_from(other.end() - u64::from(self.off)).ok()?,
-            })
-        } else {
-            None
-        }
+        let off = self.off.max(other.off);
+        let end = self.end().min(other.end());
+        let len = end.checked_sub(u64::from(off)).filter(|len| *len > 0)?;
+        Some(Self {
+            off,
+            len: u32::try_from(len).expect("an intersection is no longer than either segment"),
+        })
     }
 
     /// Split this extent into (pre, active, post) extents, based on the
@@ -166,6 +154,43 @@ mod tests {
     }
 
     #[test]
+    fn intersect_widens() {
+        let far = LineSegment {
+            off: u32::MAX - 1,
+            len: u32::MAX,
+        };
+        let whole = LineSegment {
+            off: 0,
+            len: u32::MAX,
+        };
+        assert_eq!(far.intersection(far), Some(far));
+        assert_eq!(
+            far.intersection(whole),
+            Some(LineSegment {
+                off: u32::MAX - 1,
+                len: 1,
+            })
+        );
+        assert_eq!(
+            far.intersection(LineSegment {
+                off: u32::MAX,
+                len: 10,
+            }),
+            Some(LineSegment {
+                off: u32::MAX,
+                len: 10,
+            })
+        );
+        assert_eq!(
+            whole.intersection(LineSegment {
+                off: u32::MAX,
+                len: 1,
+            }),
+            None
+        );
+    }
+
+    #[test]
     fn contains() -> Result<()> {
         let v = LineSegment { off: 1, len: 3 };
         assert!(v.contains(LineSegment { off: 1, len: 3 }));
@@ -221,6 +246,31 @@ mod tests {
                 LineSegment { off: 10, len: 0 },
                 LineSegment { off: 10, len: 10 },
                 LineSegment { off: 20, len: 0 },
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn split_active_keeps_a_thumb_that_rounds_to_zero_at_one_cell() -> Result<()> {
+        let track = LineSegment { off: 0, len: 10 };
+        let view = LineSegment { off: 0, len: 1000 };
+        // A window of 1 in 1000 is 0.01 cells of a 10 cell track.
+        let at = |off| track.split_active(LineSegment { off, len: 1 }, view);
+        assert_eq!(
+            at(0)?,
+            (
+                LineSegment { off: 0, len: 0 },
+                LineSegment { off: 0, len: 1 },
+                LineSegment { off: 1, len: 9 },
+            )
+        );
+        assert_eq!(
+            at(999)?,
+            (
+                LineSegment { off: 0, len: 9 },
+                LineSegment { off: 9, len: 1 },
+                LineSegment { off: 10, len: 0 },
             )
         );
         Ok(())

@@ -7,7 +7,7 @@
 use std::{collections::HashSet, hash::Hash};
 
 use canopy::{
-    Context, ContextExt, EventOutcome, NodeId, NodeName, Setup, TypedId, ViewContext, Widget,
+    Context, ContextExt, EventOutcome, NodeName, Register, Setup, TypedId, ViewContext, Widget,
     commands::{ArgValue, CommandCall, CommandStatus, ToArgValue},
     derive_commands,
     error::{Error, Result},
@@ -17,8 +17,7 @@ use canopy::{
         NavIntent, key::Key, mouse,
     },
     layout::{
-        CanvasContext, Constraint, Edges, Layout, MeasureConstraints, MeasureOverflow, Measurement,
-        RevealAlign,
+        CanvasContext, Edges, Layout, MeasureConstraints, MeasureOverflow, Measurement, RevealAlign,
     },
     render::Render,
     runtime::WidgetSemantics,
@@ -135,14 +134,8 @@ impl<W: Selectable, K: Eq + Hash + Clone + ToArgValue + 'static> List<W, K> {
         for (key, description, intent) in keys {
             setup.bind(
                 Key::parse_spec(key)?,
-                BindingOptions {
-                    show_in_help: true,
-                    path: Some("**/list/**/".parse()?),
-                    tier: BindingTier::Framework(Self::BINDINGS),
-                    description: description.to_string(),
-                    source: None,
-                    phase: None,
-                },
+                BindingOptions::new(BindingTier::Framework(Self::BINDINGS), description)
+                    .with_path("**/list/**/".parse()?),
                 BindingAction::Intent(IntentName::new(intent.name())?),
             )?;
         }
@@ -232,10 +225,7 @@ impl<W: Selectable, K: Eq + Hash + Clone + ToArgValue + 'static> List<W, K> {
         if !changed {
             return Ok(());
         }
-        ctx.with_widget_mut(id, |widget: &mut W, _| {
-            widget.set_checked(checked);
-            Ok(())
-        })?;
+        ctx.update(id, |widget: &mut W| widget.set_checked(checked))?;
         debug_assert!(self.checks_invariant_holds());
         Ok(())
     }
@@ -281,7 +271,7 @@ impl<W: Selectable, K: Eq + Hash + Clone + ToArgValue + 'static> List<W, K> {
     /// names a position, not a row: a list that changes its rows before the
     /// command runs can put another row at that index.
     #[must_use]
-    pub fn with_command(mut self, command: CommandCall) -> Self {
+    pub fn with_on_activate(mut self, command: CommandCall) -> Self {
         self.on_activate = Some(command);
         self
     }
@@ -374,12 +364,11 @@ impl<W: Selectable, K: Eq + Hash + Clone + ToArgValue + 'static> List<W, K> {
         let desired_checks = checks.map(|_| desired.iter().cloned().collect::<HashSet<K>>());
         let ordered = self.items.reconcile(ctx, desired, create, |key, id, ctx| {
             update(key, id, ctx)?;
-            ctx.with_widget_mut(id, |widget: &mut W, _| {
+            ctx.update(id, |widget: &mut W| {
                 widget.set_selected(selected.as_ref() == Some(key));
                 if let Some(checks) = checks {
                     widget.set_checked(checks.contains(key));
                 }
-                Ok(())
             })
         })?;
         self.selected = selected;
@@ -469,33 +458,27 @@ impl<W: Selectable, K: Eq + Hash + Clone + ToArgValue + 'static> List<W, K> {
     /// Check every row.
     #[command]
     pub fn check_all(&mut self, ctx: &mut dyn Context) -> Result<()> {
-        if self.checks.is_none() {
-            return Ok(());
-        }
-        self.checks = Some(self.items.keys().iter().cloned().collect());
-        let ids = self.items.iter_ids().collect::<Vec<_>>();
-        for id in ids {
-            ctx.with_widget_mut(id, |widget: &mut W, _| {
-                widget.set_checked(true);
-                Ok(())
-            })?;
-        }
-        Ok(())
+        self.set_all_checks(ctx, true)
     }
 
     /// Uncheck every row.
     #[command]
     pub fn clear_checks(&mut self, ctx: &mut dyn Context) -> Result<()> {
+        self.set_all_checks(ctx, false)
+    }
+
+    /// Check or uncheck every row, when the list has checks.
+    fn set_all_checks(&mut self, ctx: &mut dyn Context, checked: bool) -> Result<()> {
         if self.checks.is_none() {
             return Ok(());
         }
-        self.checks = Some(HashSet::new());
-        let ids = self.items.iter_ids().collect::<Vec<_>>();
-        for id in ids {
-            ctx.with_widget_mut(id, |widget: &mut W, _| {
-                widget.set_checked(false);
-                Ok(())
-            })?;
+        self.checks = Some(if checked {
+            self.items.keys().iter().cloned().collect()
+        } else {
+            HashSet::new()
+        });
+        for id in self.items.iter_ids() {
+            ctx.update(id, |widget: &mut W| widget.set_checked(checked))?;
         }
         Ok(())
     }
@@ -505,64 +488,26 @@ impl<W: Selectable, K: Eq + Hash + Clone + ToArgValue + 'static> List<W, K> {
         if self.items.is_empty() {
             return Ok(());
         }
-        self.update_selection(ctx, Some(index.min(self.items.len() - 1)))
+        self.update_selection(ctx, index.min(self.items.len() - 1))
     }
 
-    /// Update selection to a new index, managing item selection states.
-    fn update_selection(
-        &mut self,
-        ctx: &mut dyn Context,
-        new_selected: Option<usize>,
-    ) -> Result<()> {
-        if let Some(index) = new_selected
-            && index >= self.items.len()
-        {
-            return Err(Error::Invalid(
-                "list selection index is out of bounds".into(),
-            ));
+    /// Select the item at `index`, which is in bounds, managing item
+    /// selection states.
+    fn update_selection(&mut self, ctx: &mut dyn Context, index: usize) -> Result<()> {
+        let old_id = self.selected_item();
+        let new_id = self
+            .item(index)
+            .ok_or_else(|| Error::Internal("new list selection points at a missing item".into()))?;
+        if old_id != Some(new_id) {
+            if let Some(old_id) = old_id {
+                ctx.update(old_id, |w: &mut W| w.set_selected(false))?;
+            }
+            ctx.update(new_id, |w: &mut W| w.set_selected(true))?;
         }
 
-        let old_id = self.selection_id(
-            self.selected_index(),
-            "list selection points at a missing item",
-        )?;
-        let new_id =
-            self.selection_id(new_selected, "new list selection points at a missing item")?;
-        let same_selection = old_id.as_ref().map(|id| NodeId::from(*id))
-            == new_id.as_ref().map(|id| NodeId::from(*id));
-        if same_selection {
-            self.selected = new_selected.map(|index| self.items.keys()[index].clone());
-            return Ok(());
-        }
-
-        if let Some(old_id) = old_id {
-            ctx.with_widget_mut(old_id, |w: &mut W, _| {
-                w.set_selected(false);
-                Ok(())
-            })?;
-        }
-
-        if let Some(new_id) = new_id {
-            ctx.with_widget_mut(new_id, |w: &mut W, _| {
-                w.set_selected(true);
-                Ok(())
-            })?;
-        }
-
-        self.selected = new_selected.map(|index| self.items.keys()[index].clone());
+        self.selected = Some(self.items.keys()[index].clone());
         debug_assert!(self.selection_invariant_holds());
         Ok(())
-    }
-
-    /// Return a selected item ID or an error when the list invariants are
-    /// broken.
-    fn selection_id(&self, index: Option<usize>, message: &str) -> Result<Option<TypedId<W>>> {
-        let Some(index) = index else {
-            return Ok(None);
-        };
-        self.item(index)
-            .map(Some)
-            .ok_or_else(|| Error::Internal(message.into()))
     }
 
     /// Return whether the stored selection points at a live list item.
@@ -583,10 +528,7 @@ impl<W: Selectable, K: Eq + Hash + Clone + ToArgValue + 'static> List<W, K> {
     ///
     /// The index is clamped to the last item. An empty list is a no-op.
     fn select_and_reveal(&mut self, c: &mut dyn Context, index: usize) -> Result<()> {
-        if self.items.is_empty() {
-            return Ok(());
-        }
-        self.update_selection(c, Some(index.min(self.items.len() - 1)))?;
+        self.select(c, index)?;
         self.focus_selected(c)?;
         if let Some(item) = self.selected_item() {
             c.reveal_node(item.into(), RevealAlign::Nearest)?;
@@ -815,6 +757,12 @@ impl<W: Selectable> List<W, AutoKey> {
     }
 }
 
+impl<W: Selectable + 'static, K: Eq + Hash + Clone + ToArgValue + 'static> Register for List<W, K> {
+    fn register(setup: &mut Setup) -> Result<()> {
+        setup.add_commands::<Self>()
+    }
+}
+
 impl<W: Selectable + 'static, K: Eq + Hash + Clone + ToArgValue + 'static> Widget for List<W, K> {
     fn accepts_intent(&self, intent: &str, _ctx: &dyn ViewContext) -> bool {
         !self.items.is_empty() && CursorMove::of(intent).is_some()
@@ -886,9 +834,7 @@ impl<W: Selectable + 'static, K: Eq + Hash + Clone + ToArgValue + 'static> Widge
             if let Some((start, height)) = metrics.get(selected_idx).copied() {
                 let view_rect = view.view_rect();
                 let visible_start = start.max(view_rect.tl.y);
-                let visible_end = start
-                    .saturating_add(height)
-                    .min(view_rect.tl.y.saturating_add(view_rect.h));
+                let visible_end = start.saturating_add(height).min(view_rect.bottom());
 
                 if visible_start < visible_end {
                     let outer =
@@ -920,10 +866,7 @@ impl<W: Selectable + 'static, K: Eq + Hash + Clone + ToArgValue + 'static> Widge
     fn measure(&self, c: MeasureConstraints) -> Measurement {
         // For now, defer to intrinsic content sizing
         // The actual layout will be handled by the column layout
-        let available_width = match c.width {
-            Constraint::Exact(n) | Constraint::AtMost(n) => n.max(1),
-            Constraint::Unbounded => 100,
-        };
+        let available_width = c.width.limit().map_or(100, |n| n.max(1));
 
         // Estimate based on item count (items will self-measure)
         let height = self.items.len() as u32;
@@ -1003,7 +946,7 @@ mod tests {
         fn on_mount(&mut self, ctx: &mut dyn Context) -> Result<()> {
             let list = ctx.add_child(
                 ctx.node_id(),
-                List::<Text>::new().with_command(Self::spec_activate().call()),
+                List::<Text>::new().with_on_activate(Self::spec_activate().call()),
             )?;
             ctx.with_widget_mut::<List<Text>, _>(list, |list, ctx| {
                 list.append(ctx, Text::new("First row"))?;
@@ -1092,26 +1035,6 @@ mod tests {
 
         fn name(&self) -> NodeName {
             NodeName::convert("row")
-        }
-    }
-
-    impl Register for List<Text> {
-        fn register(setup: &mut Setup) -> Result<()> {
-            setup.add_commands::<Self>()?;
-            Ok(())
-        }
-    }
-
-    impl Register for List<Row> {
-        fn register(setup: &mut Setup) -> Result<()> {
-            setup.add_commands::<Self>()?;
-            Ok(())
-        }
-    }
-
-    impl Register for List<Row, i64> {
-        fn register(setup: &mut Setup) -> Result<()> {
-            setup.add_commands::<Self>()
         }
     }
 
@@ -1410,7 +1333,7 @@ mod tests {
         fn on_mount(&mut self, ctx: &mut dyn Context) -> Result<()> {
             let list = ctx.add_child(
                 ctx.node_id(),
-                List::<Text, i64>::new().with_command(
+                List::<Text, i64>::new().with_on_activate(
                     Self::spec_activate()
                         .call()
                         .with_target(CommandTarget::Exact(ctx.node_id())),
@@ -1463,7 +1386,7 @@ mod tests {
         fn on_mount(&mut self, ctx: &mut dyn Context) -> Result<()> {
             let list = ctx.add_child(
                 ctx.node_id(),
-                List::<Text, i64>::new().with_command(
+                List::<Text, i64>::new().with_on_activate(
                     Self::spec_activate()
                         .call()
                         .with_target(CommandTarget::Exact(ctx.node_id())),

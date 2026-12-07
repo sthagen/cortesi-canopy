@@ -1,5 +1,5 @@
-//! Dispatch boundaries, posted calls, deferred removals and modal closes, and
-//! wake handles.
+//! Dispatch boundaries, posted calls, deferred widget calls, deferred removals
+//! and modal closes, and wake handles.
 //!
 //! Work that a callback cannot do while widget cells are out waits in one FIFO
 //! batch, and the batch drains when the outermost dispatch boundary succeeds.
@@ -9,18 +9,23 @@
 //!
 //! - The drain pops the next request only after the current one, and every edit
 //!   nested in it, has finished.
-//! - A nested `finish_dispatch` neither drains nor clears the shared queue.
+//! - A nested dispatch scope's finish neither drains nor clears the shared
+//!   queue.
 //! - No drain starts while a tree edit is open, because a tree edit runs inside
 //!   a callback or a dispatch boundary.
 //! - The drain restores `draining` on every exit.
 
-use std::{collections::VecDeque, mem};
+use std::{collections::VecDeque, result::Result as StdResult};
 
-use super::Core;
+use super::{Core, CoreOwner, scope};
 use crate::{
-    NodeId,
+    NodeId, WidgetStamp,
     commands::{self, CommandCall, CommandTarget},
-    core::{notice::NoticeSource, wake::PollOwner},
+    core::{
+        context::{Delivery, WidgetCall},
+        notice::{NoticePost, NoticeSource},
+        wake::PollOwner,
+    },
     error::{Error, Result},
     input::{Event, ModalToken},
     runtime::{NodeWakeHandle, PollLifetime},
@@ -34,24 +39,22 @@ const MAX_COMPLETION_REQUESTS: usize = 1024;
 /// again would otherwise never let the drain end.
 pub const MAX_POSTED_CALLS: usize = 1024;
 
-/// One queued removal tied to the widget that received the request.
-pub(super) struct RemovalRequest {
-    /// Arena node to remove.
-    node: NodeId,
-    /// Widget incarnation when queued.
-    incarnation: u64,
+/// The work of a posted call.
+pub(super) enum PostedWork {
+    /// A command call, bound to exactly the target.
+    Command(CommandCall),
+    /// A call on the target widget, which was busy when it was posted.
+    Widget(WidgetCall),
 }
 
 /// One posted call, resolved when it was posted.
 pub(super) struct PostRequest {
     /// Node that posted the call, which a failure's notice names.
     origin: NodeId,
-    /// Node the call resolved to.
-    target: NodeId,
-    /// Target widget incarnation when posted.
-    incarnation: u64,
-    /// The call, bound to exactly the target.
-    call: CommandCall,
+    /// Widget the call resolved to, stamped when posted.
+    target: WidgetStamp,
+    /// The work to run on the target.
+    work: PostedWork,
     /// Event in scope when posted, which the call's injections read.
     event: Option<Event>,
     /// Kind of handler that was running when posted, which a failure's
@@ -68,14 +71,32 @@ pub struct PostFailure {
     pub(crate) source: Option<NoticeSource>,
 }
 
+/// The failure that stopped a drain.
+#[derive(Debug)]
+pub struct DrainError {
+    /// The failure itself.
+    pub(crate) source: Error,
+    /// Where the posted call that failed came from, when a posted call
+    /// stopped the drain.
+    pub(crate) post: Option<PostFailure>,
+}
+
+impl From<Error> for DrainError {
+    fn from(source: Error) -> Self {
+        Self { source, post: None }
+    }
+}
+
 /// Mutation deferred until the outer callback boundary completes.
 pub(super) enum CompletionRequest {
     /// Run a posted call.
     Post(PostRequest),
     /// Remove a widget incarnation.
-    Remove(RemovalRequest),
+    Remove(WidgetStamp),
     /// Close a modal and all its descendants.
     CloseModal(ModalToken),
+    /// Post a notice to the log.
+    Notify(NoticePost),
 }
 
 impl PostRequest {
@@ -95,6 +116,7 @@ impl CompletionRequest {
             Self::Post(_) => "posted call",
             Self::Remove(_) => "removal",
             Self::CloseModal(_) => "modal close",
+            Self::Notify(_) => "notice",
         }
     }
 }
@@ -105,16 +127,12 @@ pub(super) struct CompletionBatch {
     /// FIFO requests from active dispatches.
     pub(super) requests: VecDeque<CompletionRequest>,
     /// Active explicit dispatch boundaries.
-    depth: usize,
+    pub(super) depth: usize,
     /// Whether a drain loop runs, so a boundary that finishes inside it does
     /// not start another.
-    draining: bool,
-    /// Lifecycle hooks running. No work can be queued while any runs.
-    sealed: usize,
-    /// The posted call whose failure stopped the last drain.
-    failed: Option<PostFailure>,
+    pub(super) draining: bool,
     /// Kinds of the running handlers, innermost last.
-    notice_sources: Vec<NoticeSource>,
+    pub(super) notice_sources: Vec<NoticeSource>,
 }
 
 impl Core {
@@ -125,7 +143,7 @@ impl Core {
             node.incarnation == stamp.incarnation
                 && stamp
                     .attachment
-                    .is_none_or(|generation| node.attachment_generation == Some(generation))
+                    .is_none_or(|generation| node.attachment_id() == Some(generation))
         })
     }
 
@@ -138,8 +156,8 @@ impl Core {
         node: NodeId,
         lifetime: PollLifetime,
     ) -> Result<Option<PollOwner>> {
-        let entry = self.nodes.get(node).ok_or(Error::NodeNotFound(node))?;
-        let attachment = match (lifetime, entry.attachment_generation) {
+        let entry = self.nodes.require(node)?;
+        let attachment = match (lifetime, entry.attachment_id()) {
             (PollLifetime::Node, _) => None,
             (PollLifetime::Attachment, Some(generation)) => Some(generation),
             (PollLifetime::Attachment, None) => return Ok(None),
@@ -149,6 +167,12 @@ impl Core {
             incarnation: entry.incarnation,
             attachment,
         }))
+    }
+
+    /// Stamp a node with its current widget incarnation.
+    pub(crate) fn widget_stamp(&self, node: NodeId) -> Result<WidgetStamp> {
+        let entry = self.nodes.require(node)?;
+        Ok(WidgetStamp::new(node, entry.incarnation))
     }
 
     /// Capture a wake handle for the requested lifetime of a live node.
@@ -163,46 +187,26 @@ impl Core {
         self.wake_registry.handle(stamp)
     }
 
-    /// Start a dispatch boundary and return its queue checkpoint.
-    pub(crate) fn begin_dispatch(&mut self) -> usize {
-        self.completion.depth += 1;
-        self.completion.requests.len()
-    }
-
-    /// Restore a failed dispatch checkpoint or drain the successful outer
-    /// boundary.
-    pub(crate) fn finish_dispatch(&mut self, checkpoint: usize, success: bool) -> Result<()> {
-        if !success {
-            self.completion.requests.truncate(checkpoint);
-        }
-        self.completion.depth = self
-            .completion
-            .depth
-            .checked_sub(1)
-            .expect("dispatch completion requires an active boundary");
-        if success && self.completion.depth == 0 && self.callback_depth == 0 {
-            self.drain_completion()?;
-        }
-        Ok(())
-    }
-
     /// Queue removal of this widget incarnation after callbacks return.
     ///
     /// A node that no longer exists needs no removal.
     pub(crate) fn remove_after_dispatch(&mut self, node: NodeId) -> Result<()> {
-        let Some(entry) = self.nodes.get(node) else {
+        let Ok(stamp) = self.widget_stamp(node) else {
             return Ok(());
         };
-        self.enqueue_completion(CompletionRequest::Remove(RemovalRequest {
-            node,
-            incarnation: entry.incarnation,
-        }))
+        self.enqueue_completion(CompletionRequest::Remove(stamp))
     }
 
     /// Close a modal and its nested scopes after callbacks return, with
     /// the same failure checkpoint as node removal.
     pub(crate) fn close_modal_after_dispatch(&mut self, token: ModalToken) -> Result<()> {
         self.enqueue_completion(CompletionRequest::CloseModal(token))
+    }
+
+    /// Post a notice when the outermost dispatch completes, with the same
+    /// failure checkpoint as node removal.
+    pub(crate) fn notify_after_dispatch(&mut self, post: NoticePost) -> Result<()> {
+        self.enqueue_completion(CompletionRequest::Notify(post))
     }
 
     /// Post `call` from `origin`, to run when the outermost dispatch
@@ -212,23 +216,56 @@ impl Core {
     /// fails here. The call keeps the event in scope for its injections.
     pub(crate) fn post(&mut self, origin: NodeId, call: &CommandCall) -> Result<()> {
         let target = commands::resolve_posted(self, origin, call)?;
-        let incarnation = self.nodes[target].incarnation;
         self.enqueue_completion(CompletionRequest::Post(PostRequest {
             origin,
-            target,
-            incarnation,
-            call: call.clone().with_target(CommandTarget::Exact(target)),
+            target: self.widget_stamp(target)?,
+            work: PostedWork::Command(call.clone().with_target(CommandTarget::Exact(target))),
             event: self.current_event().cloned(),
             source: self.completion.notice_sources.last().copied(),
         }))
     }
 
+    /// Run `call` on the widget of `stamp` from `origin`: now if the widget
+    /// is free, or as the outermost dispatch completes if it is busy.
+    ///
+    /// A stamp that has expired runs nothing. A deferred call follows the
+    /// rules of a posted call, and keeps the event in scope.
+    pub(crate) fn call_widget(
+        &mut self,
+        origin: NodeId,
+        stamp: WidgetStamp,
+        call: WidgetCall,
+    ) -> Result<Delivery> {
+        let node = stamp.node();
+        if !self.is_incarnation(stamp) {
+            return Ok(Delivery::Expired);
+        }
+        if !self.widget_busy(node) {
+            self.with_widget_ctx(node, |widget, ctx| call(widget, ctx))??;
+            return Ok(Delivery::Ran);
+        }
+        self.enqueue_completion(CompletionRequest::Post(PostRequest {
+            origin,
+            target: stamp,
+            work: PostedWork::Widget(call),
+            event: self.current_event().cloned(),
+            source: self.completion.notice_sources.last().copied(),
+        }))?;
+        Ok(Delivery::Posted)
+    }
+
+    /// Return whether the widget of `node` is out of its cell, because a
+    /// callback on the stack holds it.
+    fn widget_busy(&self, node: NodeId) -> bool {
+        self.nodes[node]
+            .widget
+            .try_borrow()
+            .map_or(true, |slot| slot.is_none())
+    }
+
     /// Run `hook`, a lifecycle hook, with the batch sealed against new work.
     pub(crate) fn sealed<R>(&mut self, hook: impl FnOnce(&mut Self) -> R) -> R {
-        self.completion.sealed += 1;
-        let result = hook(self);
-        self.completion.sealed -= 1;
-        result
+        hook(&mut self.enter_hooks())
     }
 
     /// Return how many requests wait in the batch.
@@ -237,88 +274,66 @@ impl Core {
         self.completion.requests.len()
     }
 
-    /// Take the posted call whose failure stopped the last drain, if a posted
-    /// call stopped it.
-    pub(crate) fn take_failed_post(&mut self) -> Option<PostFailure> {
-        self.completion.failed.take()
-    }
-
-    /// Note that a handler of kind `source` runs, and return the depth to
-    /// restore when it returns. A call it posts keeps the kind, so the call's
-    /// failure reads as the handler's own.
-    pub(crate) fn push_notice_source(&mut self, source: NoticeSource) -> usize {
-        let depth = self.completion.notice_sources.len();
-        self.completion.notice_sources.push(source);
-        depth
-    }
-
-    /// Restore the running handler kinds to `depth`.
-    pub(crate) fn pop_notice_source(&mut self, depth: usize) {
-        self.completion.notice_sources.truncate(depth);
-    }
-
     /// Admit a completion request unless lifecycle cleanup forbids new work or
     /// the batch is full, then drain the outer boundary when no dispatch
     /// remains open.
     fn enqueue_completion(&mut self, request: CompletionRequest) -> Result<()> {
-        if self.completion.sealed > 0 || self.rolling_back_tree_edit {
-            return Err(Error::Invalid(format!(
-                "cannot queue {} during lifecycle cleanup",
-                request.label()
-            )));
-        }
+        self.cleanup
+            .admits(scope::CleanupOp::Queue(request.label()))?;
         if self.completion.requests.len() >= MAX_COMPLETION_REQUESTS {
             return Err(Error::Invalid(format!(
                 "dispatch completion batch exceeds {MAX_COMPLETION_REQUESTS} requests"
             )));
         }
         self.completion.requests.push_back(request);
-        if self.completion.depth == 0 && self.callback_depth == 0 {
-            self.drain_completion()?;
+        if self.completion_ready() {
+            self.drain_completion().map_err(|error| error.source)?;
         }
         Ok(())
     }
 
     /// Apply the current FIFO batch, stopping and discarding the tail on
     /// failure.
-    fn drain_completion(&mut self) -> Result<()> {
+    pub(super) fn drain_completion(&mut self) -> StdResult<(), DrainError> {
         if self.completion.draining {
             return Ok(());
         }
-        self.completion.draining = true;
-        self.completion.failed = None;
-        let result = self.drain_completion_inner();
-        self.completion.requests.clear();
-        self.completion.draining = false;
-        result
+        self.enter_drain().drain_completion_inner()
     }
 
     /// Apply requests in FIFO order. A posted call or a removal applies only
     /// while its node's widget incarnation still matches the request.
-    fn drain_completion_inner(&mut self) -> Result<()> {
+    fn drain_completion_inner(&mut self) -> StdResult<(), DrainError> {
         let mut posted = 0;
         while let Some(request) = self.completion.requests.pop_front() {
             match request {
                 CompletionRequest::Post(request) => {
                     if posted == MAX_POSTED_CALLS {
-                        self.completion.failed = Some(request.failure());
-                        return Err(Error::Invalid(format!(
-                            "one dispatch posted more than {MAX_POSTED_CALLS} calls; \
-                             a posted command may be posting itself"
-                        )));
+                        return Err(DrainError {
+                            source: Error::Invalid(format!(
+                                "one dispatch posted more than {MAX_POSTED_CALLS} calls; \
+                                 a posted command may be posting itself"
+                            )),
+                            post: Some(request.failure()),
+                        });
                     }
                     posted += 1;
-                    if self.is_incarnation(request.target, request.incarnation) {
+                    if self.is_incarnation(request.target) {
                         let failure = request.failure();
-                        self.deliver(request).inspect_err(|_| {
-                            self.completion.failed = Some(failure);
+                        self.deliver(request).map_err(|source| DrainError {
+                            source,
+                            post: Some(failure),
                         })?;
                     }
                 }
                 CompletionRequest::CloseModal(token) => self.close_modal_now(token)?,
-                CompletionRequest::Remove(request) => {
-                    if self.is_incarnation(request.node, request.incarnation) {
-                        self.remove_subtree(request.node)?;
+                CompletionRequest::Notify(post) => {
+                    let now = self.clock.now();
+                    self.notices.post(post, None, now);
+                }
+                CompletionRequest::Remove(stamp) => {
+                    if self.is_incarnation(stamp) {
+                        self.remove_subtree(stamp.node())?;
                     }
                 }
             }
@@ -326,11 +341,12 @@ impl Core {
         Ok(())
     }
 
-    /// Return whether `node` still holds the widget incarnation `incarnation`.
-    fn is_incarnation(&self, node: NodeId, incarnation: u64) -> bool {
+    /// Return whether the node of `stamp` still holds the stamped widget
+    /// incarnation.
+    pub(super) fn is_incarnation(&self, stamp: WidgetStamp) -> bool {
         self.nodes
-            .get(node)
-            .is_some_and(|entry| entry.incarnation == incarnation)
+            .get(stamp.node())
+            .is_some_and(|entry| entry.incarnation == stamp.incarnation())
     }
 
     /// Run a posted call in exactly the event it was posted in.
@@ -338,10 +354,21 @@ impl Core {
     /// The call's dispatch is its own boundary: a failure discards what the
     /// call queued, and a success leaves its work for this drain to pick up.
     fn deliver(&mut self, request: PostRequest) -> Result<()> {
-        let outer = mem::replace(&mut self.event_scope, request.event.into_iter().collect());
-        let result = commands::dispatch(self, request.target, &request.call);
-        self.event_scope = outer;
-        result.map(|_| ()).map_err(Error::from)
+        let target = request.target.node();
+        let mut scope = self.enter_events(request.event.into_iter().collect());
+        match request.work {
+            PostedWork::Command(call) => commands::dispatch(&mut scope, target, &call)
+                .map(|_| ())
+                .map_err(Error::from),
+            PostedWork::Widget(call) => {
+                let mut dispatch = scope.enter_dispatch();
+                let result = dispatch
+                    .with_widget_ctx(target, |widget, ctx| call(widget, ctx))
+                    .and_then(|result| result);
+                let completion = dispatch.finish(result.is_ok());
+                result.and(completion)
+            }
+        }
     }
 }
 
@@ -372,8 +399,8 @@ mod tests {
         let mut core = Core::new();
         let trigger = core.create_detached(Leaf { veto: false })?;
         let target = core.create_detached(Leaf { veto: false })?;
-        let checkpoint = core.begin_dispatch();
-        let result = core.with_widget_ctx(trigger, |_widget, ctx| {
+        let mut scope = core.enter_dispatch();
+        let result = scope.with_widget_ctx(trigger, |_widget, ctx| {
             for _ in 0..=MAX_COMPLETION_REQUESTS {
                 ctx.remove_after_dispatch(target)?;
             }
@@ -381,13 +408,12 @@ mod tests {
         })?;
         assert!(matches!(&result, Err(Error::Invalid(message))
             if message == "dispatch completion batch exceeds 1024 requests"));
-        assert_eq!(core.completion.requests.len(), MAX_COMPLETION_REQUESTS);
-        assert!(core.nodes.contains_key(trigger));
-        assert!(core.nodes.contains_key(target));
-        core.finish_dispatch(checkpoint, result.is_ok())?;
+        assert_eq!(scope.completion.requests.len(), MAX_COMPLETION_REQUESTS);
+        assert!(scope.nodes.contains_key(trigger));
+        assert!(scope.nodes.contains_key(target));
+        scope.finish(result.is_ok())?;
         assert!(core.completion.requests.is_empty());
-        let checkpoint = core.begin_dispatch();
-        core.finish_dispatch(checkpoint, true)?;
+        core.enter_dispatch().finish(true)?;
         assert!(core.nodes.contains_key(trigger));
         assert!(core.nodes.contains_key(target));
         Ok(())
@@ -398,13 +424,13 @@ mod tests {
         let mut core = Core::new();
         let first = core.create_detached(Leaf { veto: false })?;
         let second = core.create_detached(Leaf { veto: false })?;
-        let outer = core.begin_dispatch();
-        core.remove_after_dispatch(first)?;
-        let nested = core.begin_dispatch();
-        core.remove_after_dispatch(second)?;
-        core.finish_dispatch(nested, false)?;
-        assert!(core.nodes.contains_key(first));
-        core.finish_dispatch(outer, true)?;
+        let mut outer = core.enter_dispatch();
+        outer.remove_after_dispatch(first)?;
+        let mut nested = outer.enter_dispatch();
+        nested.remove_after_dispatch(second)?;
+        nested.finish(false)?;
+        assert!(outer.nodes.contains_key(first));
+        outer.finish(true)?;
         assert!(!core.nodes.contains_key(first));
         assert!(core.nodes.contains_key(second));
         Ok(())
@@ -417,12 +443,12 @@ mod tests {
         let child = core.create_detached(Leaf { veto: false })?;
         let replacement = core.create_detached(Leaf { veto: false })?;
         core.attach(parent, child)?;
-        let checkpoint = core.begin_dispatch();
+        let mut scope = core.enter_dispatch();
         for node in [parent, child, parent, replacement] {
-            core.remove_after_dispatch(node)?;
+            scope.remove_after_dispatch(node)?;
         }
-        core.replace_subtree(replacement, Leaf { veto: false })?;
-        core.finish_dispatch(checkpoint, true)?;
+        scope.replace_subtree(replacement, Leaf { veto: false })?;
+        scope.finish(true)?;
         assert!(!core.nodes.contains_key(parent));
         assert!(!core.nodes.contains_key(child));
         assert!(core.nodes.contains_key(replacement));
@@ -435,16 +461,15 @@ mod tests {
         let first = core.create_detached(Leaf { veto: false })?;
         let veto = core.create_detached(Leaf { veto: true })?;
         let last = core.create_detached(Leaf { veto: false })?;
-        let checkpoint = core.begin_dispatch();
+        let mut scope = core.enter_dispatch();
         for node in [first, veto, last] {
-            core.remove_after_dispatch(node)?;
+            scope.remove_after_dispatch(node)?;
         }
-        assert!(core.finish_dispatch(checkpoint, true).is_err());
+        assert!(scope.finish(true).is_err());
         assert!(!core.nodes.contains_key(first));
         assert!(core.nodes.contains_key(veto));
         assert!(core.nodes.contains_key(last));
-        let checkpoint = core.begin_dispatch();
-        core.finish_dispatch(checkpoint, true)?;
+        core.enter_dispatch().finish(true)?;
         assert!(core.nodes.contains_key(last));
         Ok(())
     }
@@ -467,20 +492,20 @@ mod tests {
         let mut core = Core::new();
         let node = core.create_detached(AttachmentLeaf)?;
         core.attach(core.root, node)?;
-        core.nodes[node].initialized = true;
+        core.nodes[node].mark_polled();
         let failure: Result<()> = core.with_tree_edit("failed detach", |core| {
             core.detach(node)?;
             Err(Error::Invalid("abort edit".into()))
         });
         assert!(failure.is_err());
-        assert!(core.nodes[node].initialized);
+        assert!(core.nodes[node].is_polled());
         core.detach(node)?;
-        assert!(!core.nodes[node].initialized);
+        assert!(!core.nodes[node].is_polled());
         core.attach(core.root, node)?;
-        assert!(!core.nodes[node].initialized);
-        let checkpoint = core.begin_dispatch();
-        core.remove_after_dispatch(node)?;
-        core.finish_dispatch(checkpoint, true)?;
+        assert!(!core.nodes[node].is_polled());
+        let mut scope = core.enter_dispatch();
+        scope.remove_after_dispatch(node)?;
+        scope.finish(true)?;
         assert!(!core.nodes.contains_key(node));
         Ok(())
     }
@@ -497,7 +522,7 @@ mod tests {
                 incarnation: core.nodes[node].incarnation,
                 attachment: match lifetime {
                     PollLifetime::Node => None,
-                    PollLifetime::Attachment => core.nodes[node].attachment_generation,
+                    PollLifetime::Attachment => core.nodes[node].attachment_id(),
                 },
             };
             assert_eq!(original.wake()?, WakeOutcome::Queued);
@@ -531,7 +556,7 @@ mod tests {
         let node_handle = core.wake_handle(node, PollLifetime::Node)?;
         let attached_handle = core.wake_handle(node, PollLifetime::Attachment)?;
         let incarnation = core.nodes[node].incarnation;
-        let attachment = core.nodes[node].attachment_generation;
+        let attachment = core.nodes[node].attachment;
         core.set_hidden(node, true)?;
         assert_eq!(attached_handle.wake()?, WakeOutcome::Queued);
         core.wake_registry.drain()?;
@@ -542,7 +567,7 @@ mod tests {
         });
         assert!(failure.is_err());
         assert_eq!(core.nodes[node].incarnation, incarnation);
-        assert_eq!(core.nodes[node].attachment_generation, attachment);
+        assert_eq!(core.nodes[node].attachment, attachment);
         assert_eq!(attached_handle.wake()?, WakeOutcome::Queued);
         core.wake_registry.drain()?;
         core.detach(node)?;
@@ -550,7 +575,7 @@ mod tests {
         assert_eq!(node_handle.wake()?, WakeOutcome::Queued);
         core.wake_registry.drain()?;
         core.attach(core.root, node)?;
-        assert_ne!(core.nodes[node].attachment_generation, attachment);
+        assert_ne!(core.nodes[node].attachment, attachment);
         let reattached = core.wake_handle(node, PollLifetime::Attachment)?;
         core.replace_subtree(node, Leaf { veto: false })?;
         assert_eq!(node_handle.wake()?, WakeOutcome::Expired);

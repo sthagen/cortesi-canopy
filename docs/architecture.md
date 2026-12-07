@@ -15,7 +15,7 @@ their module; it selects `canopy_widgets` types directly. Each item has one
 canonical location, and there is no prelude.
 
 The root holds the application, the widget, the contexts, and node handles:
-`Canopy`, `CanopyBuilder`, `Setup`, `Register`, `Widget`, `Context`,
+`Canopy`, `CanopyBuilder`, `Setup`, `Register`, `Widget`, `Mount`, `Context`,
 `ContextExt`, `ViewContext`, `ViewContextExt`, `NodeId`, `TypedId`, `NodeName`,
 `EventOutcome`, `ChangeOutcome`, the command derive macros, `slot!`, and
 `rgb!`. Everything else lives in the module that owns its concept:
@@ -26,19 +26,24 @@ The root holds the application, the widget, the contexts, and node handles:
 | `canopy::tree` | `ChildSlot`, `NodeIdentity`, `FocusDirection`, `FocusScope` |
 | `canopy::layout` | Layout, `View`, scrolling (`ScrollOp`, `ScrollDirection`, `ScrollAxis`, `ScrollMark`), and `RevealAlign` |
 | `canopy::render` | `Render` (including `Render::runs`), `RenderBackend`, `NopBackend`, `TermBuf`, `Cell`, `RenderLimits`, and `cursor` |
-| `canopy::runtime` | `TurnInput`, `TurnOutcome`, published frames (`FrameId`, `FrameSnapshot`, `NodeSnapshot`, `WidgetSemantics`), polls and wakes (`PollLifetime`, `NodeWakeHandle`, `wake_channel`), and notices |
+| `canopy::runtime` | `TurnInput`, `TurnOutcome`, `TurnError`, published frames (`FrameId`, `FrameSnapshot`, `NodeSnapshot`, `WidgetSemantics`), polls and wakes (`PollLifetime`, `NodeWakeHandle`), background work (`Watch`, `wake_channel`, `request_slot`), and notices |
 | `canopy::script` | Evaluation (`EvalRequest`, `EvalTicket`, `EvalOutcome`), automation, the script journal, trust, and fixtures |
 | `canopy::commands` | Command metadata, calls (`CommandCall::with_arg`), and arguments |
 | `canopy::style` | Style maps, `PartialStyle`, colors, effects, shared part `roles`, and `themes` with its `Palette` |
-| `canopy::text` | `width`, `cell_width`, truncation (`Truncate`), and grapheme slicing |
+| `canopy::text` | `width`, `cell_width`, truncation (`Truncate`), word wrapping (`wrap`, `wrap_with`, `WrapOptions`), grapheme slicing, and grapheme iteration (`graphemes`, `grapheme_indices`), which skips Unicode segmentation between ASCII characters |
 | `canopy::geom`, `canopy::path`, `canopy::error` | Geometry, node paths, and errors |
 | `canopy::terminal` | The Crossterm run loop |
 
 `canopy_widgets` follows the same rule: every widget is exported at its crate
 root once, and a module is public only when it carries a family of supporting
-types: `editor`, `highlight`, `font`, `terminal`, `scrollbar`, `diff`, `list`,
-and `paged`. Glyph sets are associated constants (`BoxGlyphs::ROUND`,
-`ScrollbarGlyphs::THIN`), and a widget that runs inside modals ships its
+types: `chart`, `diff`, `editor`, `font`, `fuzzy`, `highlight`, `list`, `menu`,
+`mosaic`, `paged`, `regex_search`, `scrollbar`, `table`, `terminal`, and
+`view_search`. `canopy_widgets::format` holds formats of values for
+display: ages (`AgeFormat`, `AgeUnits`), counts (`count`, `grouped`), sizes
+(`bytes`), durations (`duration`), and paths below a home directory (`Home`).
+With `graphics`, `canopy_widgets::image` re-exports the `image` crate, so a
+caller of the image views needs no dependency of its own. Glyph sets are
+associated constants (`BoxGlyphs::ROUND`, `ScrollbarGlyphs::THIN`), and a widget that runs inside modals ships its
 framework group as an associated constant (`Confirm::BINDINGS`).
 
 The `testing` feature adds `canopy::testing`. A public signature names its
@@ -67,8 +72,10 @@ Path-oriented APIs use `Path`, `PathFilter`, and `NodeName`. Literal path
 components must be valid node names. Raw script path strings are validated at the
 Luau boundary before matching.
 
-Two rules keep the surface small. `Canopy` holds only operations that cannot
-live on a context or on `Setup`. A new context query or mutation replaces or
+Two rules keep the surface small. `Canopy` holds the operations that cannot
+live on a context or on `Setup`, and the facade that tests and tools drive an
+application through, such as `turn`, `eval_script`, and `apply_fixture`. A
+new context query or mutation replaces or
 generalizes an existing one, in the node-addressed form: it takes the node it
 acts on rather than acting on the calling node alone. The generated captures
 in `api/` record the surface, and every public API change is reviewed as a
@@ -85,9 +92,11 @@ changing the contract.
 `default-features = false`; Input, List, Root, Help, and Editor remain
 available. Input and Editor share a crate-private text buffer; `editor`
 re-exports only `TextPosition` and `TextRange`, which `Editor::set_matches`
-takes. Every widget is exported at the crate root once, and a module is public
-only when it carries a family of supporting types: `editor`, `highlight`,
-`font`, `terminal`, `scrollbar`, `diff`, `list`, and `paged`. Every widget measures
+and `Editor::set_marks` take. Every widget is exported at the crate root
+once, and a module is public only when it carries a family of supporting
+types: `chart`, `diff`, `editor`, `font`, `fuzzy`, `highlight`, `list`, `menu`,
+`mosaic`, `paged`, `regex_search`, `scrollbar`, `table`, `terminal`, and
+`view_search`. Every widget measures
 text with `canopy::text::width`, and tab-aware cells with
 `canopy::text::cell_width`, so measurement and painting agree.
 
@@ -209,10 +218,55 @@ commit. Rollback removes provisional registrations and preserves valid earlier
 wakes. Successful edits also retire modals whose owner or modal widget is
 detached or replaced.
 
+## Background Work and Wakes
+
+A widget hands slow work to a thread and hears of its results through a wake,
+never a timer. The thread holds a `NodeWakeHandle` or a type that holds one.
+Each wake queues one poll of the widget, which reads the results in
+`Widget::poll`. Choose the type by what the widget needs from the results:
+
+- `Watch<T>` holds one value and its revision, for state where only the latest
+  value matters, such as a loaded page or a status. `update` changes the value,
+  advances the revision, and wakes each watcher after it releases the lock.
+  `drain` changes the value with no new revision and no wake, so a reader can
+  take part of it. A widget calls `watch(handle)` in `on_mount` and keeps the
+  revision it returns. The value, the revision, and the watchers share one
+  lock, so no update falls between that revision and the registration. In
+  `poll`, `changed(&mut seen)` says whether the value moved. Clones share the
+  value. A second `watch` from the same widget replaces its first handle, and
+  expired handles go on the next `update` or `watch`.
+- `wake_channel(handle, capacity)` is a bounded queue, for a stream of results
+  that each matter, such as the batches of a search. Each send wakes the owner,
+  and the owner drains the receiver.
+
+The requests to a worker take one of two forms:
+
+- `request_slot()` is a box that holds at most one request, for a worker where
+  only the newest request matters, such as a page load that a new selection
+  replaces. The widget keeps the `SlotSender`, and the worker thread loops on
+  `SlotReceiver::recv`, which returns a `Job` with the request, its generation,
+  and a `CancelToken`. `send` replaces a waiting request and cancels the
+  running job. `cancel` drops the waiting request and cancels the running job
+  with no new request. Each `send` and `cancel` advances the generation, so a
+  result is current only while its job's generation equals
+  `SlotSender::generation`. A worker that ignores its token still cannot
+  publish a stale result. Dropping the last sender cancels the running job and
+  makes `recv` return `None`, so the thread ends. Dropping the receiver makes
+  each later `send` fail with `SlotClosed`. `CancelToken::flag` hands the flag
+  to an API that takes an `Arc<AtomicBool>`.
+- A queue of its own, such as a `std::sync::mpsc` channel, for a worker that
+  must run each request, or that weighs several kinds of request against each
+  other.
+
+A worker often pairs the two sides: a request slot for its requests, and a
+`Watch` or a `wake_channel` for its results.
+
 ## Invariants
 
-`Core::validate_invariants()` checks invariants that do not mutate widgets. Every
-layout pass ends with it, so any tree mutation that reaches layout is checked.
+`Core::validate_invariants()` checks invariants that do not mutate widgets. In
+debug builds every layout pass ends with it, so any tree mutation that reaches
+layout is checked in tests. Release builds skip it, because it walks the
+ancestors of every node.
 `Core` is crate-private, so only canopy's own tests call it directly.
 
 It checks the root, widget cells, reciprocal links, duplicate children, cycles,
@@ -240,8 +294,10 @@ instead of aliasing the widget.
 
 `ViewContextExt::with_widget` is the typed read path. It borrows in place and
 does not invalidate. `ContextExt::with_widget_mut` takes the widget cell for a
-mutation callback and invalidates layout. Both check the node's widget type at
-runtime and fail with `NodeTypeMismatch` for another type.
+mutation callback and invalidates layout. `ContextExt::update` is the same call
+for a setter, whose closure takes only the widget and cannot fail. All three
+check the node's widget type at runtime and fail with `NodeTypeMismatch` for
+another type.
 
 All widget access failures include the operation, node ID, node path, and source
 error. Cell take and restore are safe code through `WidgetCellGuard`. The only
@@ -250,8 +306,8 @@ error. Cell take and restore are safe code through `WidgetCellGuard`. The only
 ## Callback Mutation
 
 Callback mutation is immediate. A widget callback can create, attach, detach,
-hide, focus, capture, scroll, restyle, and dispatch during the callback. Later
-code in the same callback observes the new state.
+hide, focus, capture, scroll, and dispatch during the callback. Later code in
+the same callback observes the new state.
 
 A callback cannot remove or replace the active callback subtree. Removing or
 replacing the current node fails. Removing or replacing an ancestor that contains
@@ -351,8 +407,19 @@ max, flex weights must be non-zero, and padding arithmetic must not overflow.
 The engine still uses saturating arithmetic internally so invalid or extreme
 geometry does not panic.
 
-Fixed outer sizes use `fixed_width()` and `fixed_height()`, which encode fixed
-size as equal min and max constraints. There is no separate fixed-size enum.
+Fixed outer sizes use `fixed_width()` and `fixed_height()`. Each sets equal min
+and max bounds on its axis, and sets the axis to `Sizing::Measure`. A fixed axis
+is never a flex axis, so a flex parent gives the child exactly its size. There is
+no separate fixed-size enum.
+
+A row or a column first sizes its measured children. Its flex children then
+share the space that remains by weight, within the min and max bounds of each
+child on the main axis. A `max_width_fraction` bound counts as a max. A share
+that a bound clamps stays at the bound, and the other flex children share the
+rest by weight again, until no share changes. A child with a max below its share
+thus frees the rest for its siblings, as in CSS flexbox. When the minimums alone
+exceed the space, each child takes its minimum, and the children overflow. A
+measurement of the row and its final layout use the same allocation.
 
 `Layout::max_width_fraction()` bounds an outer width by a `Fraction` of the
 parent's width budget: the parent's content width, less the gaps between its
@@ -363,6 +430,14 @@ never shrinks the bound again. The bound rounds down, joins `max_width` by
 taking the smaller, and yields to `min_width`. A measurement without a width
 bound reports the child's natural width, and the fraction applies once the
 parent has a finite allocation.
+
+`Layout::center_natural()` centers the children of a column or a stack, and
+keeps their full extent to the right. The parent measures each child under an
+unbounded width, which gives the child's natural width. The child starts where
+that width would sit centered, and extends to the end of the content area.
+Content at its left edge then reads centered, and its scrollbar stays at the
+parent's right edge. A child that measures zero has no natural width and fills.
+A row rejects the setting.
 
 Measurement is an infallible widget hook. A widget returns a fixed content size
 or asks layout to wrap visible children. Layout may measure a widget several
@@ -454,7 +529,9 @@ cells. Each divider displays the vertical target in the pane on its left: the
 pane itself when it overflows, or the node that target resolution finds within
 the pane. The adjacency and projection rules above apply to the divider, so a
 pane's header and footer rows keep plain divider lines. `Columns` draws no
-horizontal tracks; horizontal overflow scrolls through wheel input.
+horizontal tracks; horizontal overflow scrolls through wheel input. A framed
+row also takes a row above and below the panes and a column left of the first,
+and the trailing column becomes the last box's right side.
 
 Layout-only grouping uses `Container`, which supplies a row, column, stack, or
 any other layout and has no other behavior. A parent sets each child's sizing
@@ -512,6 +589,70 @@ with full render output.
 If a pre-render hook marks layout dirty, Canopy runs layout again before
 rendering. Rendering must not rely on stale views.
 
+### Block mosaics
+
+The `canopy-mosaic` crate draws pictures and large text with block mosaic
+characters, and depends on nothing in Canopy. Each cell is an 8×8 matrix of
+pixels. The matcher finds the symbol and the two pens that reproduce the matrix
+at the least cost. It rounds the means of the two parts of each candidate mask
+to the pens that it would emit, and scores the squared error of those pens
+exactly in integers, over subset-sum tables of each run of four pixels, so
+exact search over every symbol of a tier is cheap. A mask and its inverse are
+one symbol with the pens swapped, and ties go to the family that more
+terminals draw well.
+
+Squared error alone weighs a spur of ink that hangs off a stroke no more than
+an edge that moves a little, but the eye sees the spur at once. So the cost
+adds stray: the squared distance of each pixel outside the range of each
+channel that the matrix holds near it, across cell edges. Near is a pixel
+across and half a pixel down, the values midway between a pixel and those
+above and below it, since a terminal draws a matrix pixel half as wide as it
+is tall, and so a spur one pixel long strays. Stray counts three times over:
+on the `mosaic-score` suite, stray falls steeply as its weight rises to that,
+and beyond it each step costs more in difference than it saves. Crisp text,
+whose pens are only full ink or bare ground, counts ink as explained wherever
+any ink is near. Stray is never negative, so only the few candidates whose
+squared error is below the least cost so far need their stray scored, and the
+search stays exact.
+
+The shapes of the characters come from their Unicode names, and a fixture of
+those names, extracted from `UnicodeData.txt`, checks them. The same shapes
+give the masks that the matcher searches, the glyphs that screenshots draw,
+and the displays that the quality harness scores, so the three cannot
+disagree. The harness keeps baselines for a corpus of images and text in every
+tier, of fidelity and of stray, and fails when either drops.
+
+`mosaic-score` measures the drawing as a person sees it, to guide work on the
+matcher. Its suite holds photographs, generated images, and text in four fonts
+at seven sizes, antialiased and crisp, on tall cells and on the square cells
+that font banners use by default. A banner item sets one word at several
+offsets within a cell, since where a stroke ends in a cell decides which
+symbol draws it. A display model draws each cell from its Unicode geometry at
+16 by 32 device pixels, and mixes the two colors of a pixel in linear light.
+The reference is the item itself at those pixels. S-CIELAB blurs both as the
+eye does, at 3 and at 6 cell columns to a degree of visual angle. Two metrics
+compare them. Difference is the mean CIEDE2000 difference that remains. Stray
+clamps the display into the range of each channel that the reference holds
+within two device pixels each way, and takes the CIEDE2000 difference of the
+display from that explained display, pooled as a Minkowski mean of exponent
+4, so a few strong marks outweigh a wide faint shade. The filters follow the
+reference implementation of Zhang and Wandell, and the CIEDE2000 follows the
+test data of Sharma, Wu, and Dalal. Groups of images, antialiased text, and
+crisp text score the geometric mean of their items, and the suite the
+geometric mean of its groups. `cargo xtask score` compares a run with the
+committed baseline, and `--check` fails when a group or the suite regresses
+in any tier or metric.
+
+Which symbols a terminal draws well depends on the terminal and its font, so
+the application sets `Glyphs`: `Full`, the default, or `Blocks`. Layout reads
+it from `MeasureConstraints`, which keys the measure cache on it, and rendering
+reads it from `Render::glyphs`, so a widget measures as it draws. A change lays
+the frame out again. `ImageView` matches in RGB and caches its cells by view,
+zoom, tier, and the ground of each cell, and applies the effect stack after the
+cache. `FontBanner` matches coverage, so its colors stay in the style system,
+and gradients and motion still resolve at emission. `BigText` draws its bitmap
+faces on an octant grid where the full glyphs allow it, by direct lookup.
+
 ### Soft cursors
 
 Canopy draws its own cursors. The terminal cursor stays hidden for the whole
@@ -549,22 +690,28 @@ canonical.
 Motion is emitted only when an adapter sets it live. The terminal adapter does;
 headless evaluation and the test harness keep every cell at rest unless a test
 calls `Canopy::set_motion_live`. `MotionSettings` can turn motion off, limit
-continuous samples per second, and set the idle pause: after a time without
-input, repeating motion holds at rest and sets no deadline. Repeating motion
-also rests while the terminal lacks focus. A paint with `Pause::Never` ignores
-both pauses.
+continuous samples per second, and set two pauses. After the idle pause without
+input, five minutes by default, repeating motion holds at rest and sets no
+deadline. After the blink pause, ten seconds by default, the primary cursor
+shows steady. Repeating motion also rests while the terminal lacks focus. A
+paint with `Pause::Never` ignores the idle pause and focus.
 
 ## Runtime Turns
 
 `Canopy::turn(TurnInput)` drives input, background wakes, evaluation start or cancellation,
 and explicit preparation. `TurnOutcome` reports the published `FrameId`, whether
 moving cells changed without a new frame, evaluation admission, unticketed
-completion, and exit status. Ticket-backed evaluations complete
-through their `EvalTicket`. Crossterm, headless evaluation, and the test harness use
+completion, and exit status. A failed turn returns a `TurnError`, which holds
+the error and any exit status the turn requested before it failed: a turn takes
+the exit request on every path, so none survives into the next turn.
+Ticket-backed evaluations complete through their `EvalTicket`. Crossterm, headless evaluation, and the test harness use
 this driver.
 
 `TurnInput::Events` carries the input events that arrived together. The turn dispatches
-them in order and prepares one frame, so a burst of input costs one render. Layout
+them in order and prepares one frame, so a burst of input costs one render.
+Before each event after the first, the turn polls the nodes that earlier events
+woke, so work an input leaves for a poll, such as closing an inspector, lands
+before the next input, as it would had the inputs arrived apart. Layout
 settles before each mouse event that follows another event, so hit testing sees
 current geometry. The terminal adapter drains waiting input into a bounded batch
 and collapses consecutive pointer moves, and drags with the same button, to the
@@ -669,18 +816,30 @@ the global tier and the listed intents after its framework groups, and only whil
 the modal accepts them.
 
 A widget that runs inside modals ships a framework group from its `Register`
-impl: `Confirm::BINDINGS`, `Picker::BINDINGS`, and `List::BINDINGS` (installed
-with `List::register_bindings`). A host admits its own group plus the groups
-of the widgets inside the modal, so it never re-declares their keys. An inline
+impl: `Confirm::BINDINGS`, `Answers::BINDINGS`, `Picker::BINDINGS`, and
+`List::BINDINGS` (installed with `List::register_bindings`). A host admits its
+own group plus the groups of the widgets inside the modal, so it never
+re-declares their keys. An inline
 widget, such as Button or Root, keeps a default-binding script at the
-application tier instead. `Confirm::open` asks a question in a modal that
-admits `Confirm::BINDINGS`, and `Picker::set_commands` names what the picker's
-Enter and Esc run.
+application tier instead. `Confirm::open` asks a question in a modal of a named
+owner that admits `Confirm::BINDINGS` and `Answers::BINDINGS`, and
+`Picker::set_on_accept` and `set_on_cancel` name what the picker's Enter and
+Esc run. The keys of the answers of an `Answers` row depend on their labels, so
+the row takes them in `on_event` rather than as bindings, and help does not list
+them.
 
 Core registers the navigation intents (`input::NavIntent`) in every catalog.
 A node accepts one when its widget does, or when its view can move that way:
 the runtime then applies the scroll itself, as it does for the wheel, so
-widgets need no scroll or page commands of their own.
+widgets need no scroll or page commands of their own. `NavIntent::scroll_op`
+gives that scroll: a line, a page, or the top or the bottom of the canvas,
+which keep the horizontal offset.
+
+A widget that declines a navigation intent can name another node to scroll
+with `Widget::scroll_target`. A pane that holds the keyboard then scrolls the
+view inside it. The intent is a parameter, so a pane can forward the vertical
+intents alone. When the target cannot move, the route offers the intent to the
+next node.
 
 Every widget predicts its keys. `Widget::key_outcome` returns the
 `EventOutcome` that `on_event` would return for the same key and pre-event
@@ -773,7 +932,7 @@ anywhere on a button resolves to it. The records are
 ordinary application bindings that a configuration can replace or unbind.
 `root.default_bindings()` installs them. A modal that admits only framework
 groups admits none of them, so a widget used there ships activation in its own
-group, as Confirm does.
+group, as `Answers` does.
 
 A modal normally opens inside its owner. A modal in the overlay layer, a
 child of the root that `ContextExt::add_modal` adds hidden, may instead open
@@ -791,14 +950,27 @@ closes. Root then calls `close_modal` with the returned
 Removing or replacing a subtree retires modals whose owner or modal widget
 no longer belongs to the tree.
 
+A close takes effect when the dispatch that queued it ends, but the modal reads
+closed at once: `modal_is_open` is false while a close of it, or of an older
+modal, waits in the queue. Closing is read from the queue, so a failure that
+discards the close gives back an open modal. Opening a modal on the subtree or
+region of a closing one fails with `Error::ModalClosing`. `modal_retired` is
+true once the scope is gone. A widget whose modal can end without its own
+close, such as one stacked on another modal, registers a wake handle with
+`Context::wake_on_modal_close`: the core wakes it once when the scope's removal
+commits, for a close, a retirement with an older modal, or the removal of its
+owner, and the widget reads `modal_retired` in its poll.
+
 Key routing gives a transient mode the next key before any widget sees it. It
 pops the mode, then runs the binding that the key resolved to, if there is one.
 `Setup::register_mode_hook` registers a function that runs against the root
 context before a frame whenever the mode stack has changed. Root uses one to
-list the keys of a transient mode in a panel that overlays the main pane. The
-help modal covers that panel, and hides it while help is open.
-`Setup::register_notice_hook` does the same for the shown notice. Root uses
-one to show the newest notice as one row at the bottom of the main pane.
+list the keys of a transient mode in a panel that overlays the main pane,
+leaving out a key whose command is disabled. The help modal covers that
+panel, and hides it while help is open. A framework-group modal suspends
+transient modes; a scoped or application modal keeps a menu opened inside it.
+`Setup::register_notice_hook` does the same for the notice log. Root uses one
+to stack the live notices as toasts at the bottom right.
 
 ## Focus and Mouse Capture
 
@@ -818,6 +990,13 @@ attached to the root. Detaching or removing it clears capture.
 
 Widgets define focusability. Directional focus depends on computed view
 rectangles, so it depends on layout.
+
+Hit testing finds the deepest visible node under the pointer. A widget whose
+`accept_pointer` returns false is skipped, but its children are still tested,
+so a pointer event over its empty area reaches the nodes beneath it. A
+full-size overlay that only places its children, such as Root's toast layer,
+uses this so it takes no click from what it covers. Focus, keys, and mouse
+capture do not change.
 
 ## Scripting Ownership
 
@@ -867,18 +1046,54 @@ delay its last successful poll requested. A fatal failure still returns from
 so it raises every failure as a script error; a key that a script sends is
 input, so a failure it causes is a notice.
 
-`Canopy::notices` and Luau `canopy.notices()` return the newest 32 notices,
-oldest first. A `Notice` holds the message, the failure's `ScriptErrorKind`, a
-`NoticeSource` (`Binding`, `Widget`, or `Poll`), and the node when known. The
-newest notice is shown from its record until the next key, paste, or mouse
-action other than a bare move. `ViewContext::notice` returns it while it is
-shown, and a notice hook runs whenever that changes, before the frame after a
-record, and before the dismissing input routes. Root's hook shows the notice as
-one row at the bottom of the main pane, styled `root/notice`, and hides the row
-otherwise, so the row takes no clicks while it is empty.
+The runtime records such a failure in the notice log as an error notice. The
+log is one ring buffer of the newest 100 notices of every level: info, warning,
+and error. `Canopy::notices` and Luau `canopy.notices()` return it, oldest
+first, and `ViewContext::notice_log` reads it. A `Notice` holds a `NoticeId`,
+the message, the level, the driver clock time of its latest post, its toast
+duration, its repeat count, and, for a caught failure, a `Failure` with the
+`ScriptErrorKind`, the `NoticeSource` (`Binding`, `Widget`, or `Poll`), and the
+node when known. A post that matches the newest entry by level, message, and
+failure joins it: the count rises and the time restarts.
+
+A widget posts its own notices with `Context::notify(NoticePost)`. A post joins
+the completion queue, so a dispatch that fails drops the notices it queued. The
+queue drains in order and does not roll back, so a notice it applied stays when
+a later posted call fails, and a command queues an outcome after the work it
+reports. The queue refuses work while the tree removes a node, so `pre_remove`
+and `on_unmount` cannot post. `Canopy::notify` posts at once, as a script does.
+
+Every notice is a toast: it shows from its post until its duration ends,
+whatever the input. Its level sets the default duration, longer for worse
+news: two seconds for info, four for a warning, and six for an error. A post
+can name another. At most four toasts show, and a newer toast ends the oldest
+early. `Context::end_toast` ends one early too. The log keeps every notice that has stopped showing. The
+driver clock alone decides whether a toast shows, so a headless run and a
+`ManualClock` test see what a terminal shows.
+
+A notice hook runs whenever the log or what shows changes, before the frame
+after a post. Changes before one synchronization run each hook once. Root's
+hook stacks the live toasts at the bottom right, one row above the bottom row,
+newest lowest, with a blank row between them. Each toast is a card with an
+edge in the color of its level. Its message wraps at 48 columns on at most
+three lines, and the last line ends with a marker when the message does not
+fit. When the cards do not all fit, the newest show. An application that
+keeps a band at the bottom of the window, such as a text editor, names it with
+`Root::set_toast_floor`, and the stack rests just above the band while the
+band shows. The floor is a layout bound:
+`Context::set_layout_floor` raises the bottom padding of a node to clear the
+rows from the top of another node down. After each layout pass, a node with a
+floor reads the floor's published view, and a changed inset takes one more
+pass, so the stack follows the band as it grows in the same frame. The
+toast layer lets the pointer through, so only a toast's own box takes a click,
+which ends that toast. The layer owns the poll that ends each toast on time.
+While a modal is open, pointer routing admits only the modal, so a click on a
+toast does nothing. Root's `toggle_notices` opens the notice log panel, which
+lists the whole log, newest first, with each notice's age.
 
 A failed command changes no structure. Its completion boundary drops the
-removals and modal closes it queued, while changes to widget state stand. A
+removals, modal closes, and notices it queued, while changes to widget state
+stand. A
 command that closes a dialog and then does fallible work therefore does the
 work first, so a failure leaves the dialog open and consistent.
 

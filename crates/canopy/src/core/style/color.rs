@@ -133,6 +133,26 @@ impl Color {
         }
     }
 
+    /// Parse a `#rrggbb` color.
+    pub(crate) fn from_hex(text: &str) -> Option<Self> {
+        let digits = text.strip_prefix('#')?;
+        if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let byte = |at: usize| u8::from_str_radix(&digits[at..at + 2], 16).ok();
+        Some(Self::Rgb {
+            r: byte(0)?,
+            g: byte(2)?,
+            b: byte(4)?,
+        })
+    }
+
+    /// Format this color's RGB channels as `#rrggbb`.
+    pub(crate) fn to_hex(self) -> String {
+        let (r, g, b) = self.rgb();
+        format!("#{r:02x}{g:02x}{b:02x}")
+    }
+
     /// Scale brightness by a factor. 0.0 = black, 1.0 = unchanged, 2.0 = double
     /// brightness.
     #[must_use]
@@ -387,7 +407,10 @@ struct Oklch {
 
 impl Oklab {
     /// Convert an sRGB color.
-    #[allow(clippy::many_single_char_names)]
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "the names are the channels of the published color formula"
+    )]
     fn from_color(color: Color) -> Self {
         let (r, g, b) = color.rgb();
         let (r, g, b) = (srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b));
@@ -403,7 +426,6 @@ impl Oklab {
     }
 
     /// Return the linear sRGB channels, which can fall outside 0 to 1.
-    #[allow(clippy::many_single_char_names)]
     fn linear(self) -> [f32; 3] {
         let l = self.l + 0.396_337_78 * self.a + 0.215_803_76 * self.b;
         let m = self.l - 0.105_561_346 * self.a - 0.063_854_17 * self.b;
@@ -496,7 +518,10 @@ fn ansi_to_rgb(n: u8) -> (u8, u8, u8) {
 }
 
 /// Convert RGB to HSL.
-#[allow(clippy::many_single_char_names)]
+#[expect(
+    clippy::many_single_char_names,
+    reason = "the names are the channels of the published color formula"
+)]
 fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
     let r = r as f32 / 255.0;
     let g = g as f32 / 255.0;
@@ -533,7 +558,10 @@ fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
 }
 
 /// Convert HSL to RGB.
-#[allow(clippy::many_single_char_names)]
+#[expect(
+    clippy::many_single_char_names,
+    reason = "the names are the channels of the published color formula"
+)]
 fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
     if s.abs() < f32::EPSILON {
         let v = (l * 255.0).round() as u8;
@@ -594,6 +622,24 @@ mod tests {
                 b: 239
             }
         );
+    }
+
+    #[test]
+    fn hex_parses_only_six_unsigned_digits_and_round_trips() {
+        let color = Color::from_hex("#0aFf10").expect("hex");
+        assert_eq!(
+            color,
+            Color::Rgb {
+                r: 10,
+                g: 255,
+                b: 16
+            }
+        );
+        assert_eq!(color.to_hex(), "#0aff10");
+        assert_eq!(Color::Red.to_hex(), "#ff0000");
+        for bad in ["0aff10", "#0aff1", "#0aff100", "#+f+f+f", "#0aff1g"] {
+            assert_eq!(Color::from_hex(bad), None, "{bad}");
+        }
     }
 
     #[test]

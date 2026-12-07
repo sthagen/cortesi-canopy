@@ -12,7 +12,11 @@ use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 
 use crate::{
     Context, NodeId, ViewContext,
-    core::{Core, context::CoreViewContext, world::WidgetOperation},
+    core::{
+        Core,
+        context::CoreViewContext,
+        world::{CoreOwner, WidgetOperation},
+    },
     error::{Result as CoreResult, ScriptErrorKind},
     input::{Event, mouse::MouseEvent},
 };
@@ -146,13 +150,7 @@ macro_rules! impl_uint_to_arg_value {
     };
 }
 
-impl_uint_to_arg_value!(u8, u16, u32);
-
-impl ToArgValue for u64 {
-    fn to_arg_value(self) -> ArgValue {
-        ArgValue::UInt(self)
-    }
-}
+impl_uint_to_arg_value!(u8, u16, u32, u64);
 
 impl ToArgValue for usize {
     fn to_arg_value(self) -> ArgValue {
@@ -184,32 +182,6 @@ where
 {
     fn to_arg_value(self) -> ArgValue {
         ArgValue::Array(self.into_iter().map(ToArgValue::to_arg_value).collect())
-    }
-}
-
-impl<T> ToArgValue for BTreeMap<String, T>
-where
-    T: ToArgValue,
-{
-    fn to_arg_value(self) -> ArgValue {
-        ArgValue::Map(
-            self.into_iter()
-                .map(|(k, v)| (k, v.to_arg_value()))
-                .collect(),
-        )
-    }
-}
-
-impl<T> ToArgValue for HashMap<String, T>
-where
-    T: ToArgValue,
-{
-    fn to_arg_value(self) -> ArgValue {
-        ArgValue::Map(
-            self.into_iter()
-                .map(|(k, v)| (k, v.to_arg_value()))
-                .collect(),
-        )
     }
 }
 
@@ -324,36 +296,6 @@ where
     }
 }
 
-impl<T> FromArgValue for BTreeMap<String, T>
-where
-    T: FromArgValue,
-{
-    fn from_arg_value(v: &ArgValue) -> Result<Self, CommandError> {
-        match v {
-            ArgValue::Map(values) => values
-                .iter()
-                .map(|(k, v)| Ok((k.clone(), T::from_arg_value(v)?)))
-                .collect::<Result<Self, _>>(),
-            other => Err(CommandError::type_mismatch("BTreeMap", other)),
-        }
-    }
-}
-
-impl<T> FromArgValue for HashMap<String, T>
-where
-    T: FromArgValue,
-{
-    fn from_arg_value(v: &ArgValue) -> Result<Self, CommandError> {
-        match v {
-            ArgValue::Map(values) => values
-                .iter()
-                .map(|(k, v)| Ok((k.clone(), T::from_arg_value(v)?)))
-                .collect::<Result<Self, _>>(),
-            other => Err(CommandError::type_mismatch("HashMap", other)),
-        }
-    }
-}
-
 impl FromArgValue for ArgValue {
     fn from_arg_value(v: &ArgValue) -> Result<Self, CommandError> {
         Ok(v.clone())
@@ -441,25 +383,46 @@ impl<T: CommandType> CommandType for Vec<T> {
     }
 }
 
-impl<T: CommandType> CommandType for BTreeMap<String, T> {
-    fn luau_ty() -> declaration::Type {
-        declaration::Type::map(declaration::Type::String, T::luau_ty())
-    }
+/// Convert, parse, and declare a map keyed by strings as an argument map.
+macro_rules! impl_string_map_args {
+    ($($map:ident),+ $(,)?) => {
+        $(
+            impl<T: ToArgValue> ToArgValue for $map<String, T> {
+                fn to_arg_value(self) -> ArgValue {
+                    ArgValue::Map(
+                        self.into_iter()
+                            .map(|(k, v)| (k, v.to_arg_value()))
+                            .collect(),
+                    )
+                }
+            }
 
-    fn luau_decls(registry: &mut DeclRegistry<'_>) {
-        T::luau_decls(registry);
-    }
+            impl<T: FromArgValue> FromArgValue for $map<String, T> {
+                fn from_arg_value(v: &ArgValue) -> Result<Self, CommandError> {
+                    match v {
+                        ArgValue::Map(values) => values
+                            .iter()
+                            .map(|(k, v)| Ok((k.clone(), T::from_arg_value(v)?)))
+                            .collect::<Result<Self, _>>(),
+                        other => Err(CommandError::type_mismatch(stringify!($map), other)),
+                    }
+                }
+            }
+
+            impl<T: CommandType> CommandType for $map<String, T> {
+                fn luau_ty() -> declaration::Type {
+                    declaration::Type::map(declaration::Type::String, T::luau_ty())
+                }
+
+                fn luau_decls(registry: &mut DeclRegistry<'_>) {
+                    T::luau_decls(registry);
+                }
+            }
+        )+
+    };
 }
 
-impl<T: CommandType> CommandType for HashMap<String, T> {
-    fn luau_ty() -> declaration::Type {
-        declaration::Type::map(declaration::Type::String, T::luau_ty())
-    }
-
-    fn luau_decls(registry: &mut DeclRegistry<'_>) {
-        T::luau_decls(registry);
-    }
-}
+impl_string_map_args!(BTreeMap, HashMap);
 
 /// Registry for declaration items required by command argument and return
 /// types.
@@ -521,9 +484,6 @@ impl<'a> DeclRegistry<'a> {
         self.builder.extern_ty(name.into().into_owned());
     }
 }
-
-/// Wrapper for fallible serde argument conversion.
-pub struct SerdeArg<T>(pub T);
 
 /// Convert ArgValue into a JSON value for serde interop.
 fn arg_value_to_json(value: &ArgValue, node_json: NodeJson) -> Result<JsonValue, CommandError> {
@@ -623,16 +583,11 @@ fn json_to_arg_value(value: JsonValue) -> Result<ArgValue, CommandError> {
     }
 }
 
-impl<T> SerdeArg<T>
-where
-    T: Serialize,
-{
-    /// Encode a serde argument into ArgValue, returning conversion errors.
-    pub fn try_to_arg_value(self) -> Result<ArgValue, CommandError> {
-        let value = serde_json::to_value(self.0)
-            .map_err(|err| CommandError::conversion(err.to_string()))?;
-        json_to_arg_value(value)
-    }
+/// Encode a serde value into ArgValue, returning conversion errors.
+pub(crate) fn serde_to_arg_value(value: impl Serialize) -> Result<ArgValue, CommandError> {
+    let value =
+        serde_json::to_value(value).map_err(|err| CommandError::conversion(err.to_string()))?;
+    json_to_arg_value(value)
 }
 
 impl<T> FromArgValue for T
@@ -755,7 +710,7 @@ pub enum CommandRequirement {
 
 impl CommandRequirement {
     /// Return the stable scripting label.
-    pub fn as_str(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Event => "event",
             Self::Mouse => "mouse",
@@ -783,7 +738,11 @@ impl CommandStatus {
 }
 
 /// Read-only, erased command eligibility hook.
-pub type StatusFn = fn(&dyn Any, &dyn ViewContext) -> CoreResult<CommandStatus>;
+///
+/// The hook gets the arguments of the call it judges. A hook that reads them
+/// decodes them as the command does; the arguments of a listing that names no
+/// call are empty.
+pub type StatusFn = fn(&dyn Any, &dyn ViewContext, &CommandArgs) -> CoreResult<CommandStatus>;
 
 /// Policy for resolving a command owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1016,23 +975,27 @@ impl<'a> CommandResolver<'a> {
         None
     }
 
-    /// Return availability for every registered command.
+    /// Return availability for every registered command, judged with no
+    /// arguments.
     pub(crate) fn availability(&self) -> CoreResult<Vec<CommandAvailability>> {
+        let args = CommandArgs::Positional(Vec::new());
         self.core
             .commands
             .iter()
-            .map(|(_, spec)| self.availability_for(spec))
+            .map(|(_, spec)| self.availability_for(spec, &args))
             .collect()
     }
 
-    /// Inspect one command using the same resolution and eligibility rules.
+    /// Inspect one command, judged with `args`, using the same resolution and
+    /// eligibility rules.
     pub(crate) fn availability_for(
         &self,
         spec: &'static CommandSpec,
+        args: &CommandArgs,
     ) -> CoreResult<CommandAvailability> {
         let resolution = self.resolve(spec);
         let status = match resolution {
-            Some(resolution) => Some(status_at(self.core, spec, resolution)?),
+            Some(resolution) => Some(status_at(self.core, spec, resolution, args)?),
             None => None,
         };
         Ok(CommandAvailability {
@@ -1125,6 +1088,12 @@ impl CommandSet {
     /// Get a command by id.
     pub fn get(&self, id: &str) -> Option<&'static CommandSpec> {
         self.commands.get(id).copied()
+    }
+
+    /// Get a command by id, or fail with [`CommandError::UnknownCommand`].
+    pub(crate) fn require(&self, id: &str) -> Result<&'static CommandSpec, CommandError> {
+        self.get(id)
+            .ok_or_else(|| CommandError::UnknownCommand { id: id.to_string() })
     }
 
     /// Iterate over all command specs.
@@ -1451,16 +1420,12 @@ pub(crate) fn dispatch(
     origin: NodeId,
     call: &CommandCall,
 ) -> Result<ArgValue, CommandError> {
-    let checkpoint = core.begin_dispatch();
-    let result = dispatch_inner(core, call.target_or(origin), call);
-    let completion = core.finish_dispatch(checkpoint, result.is_ok());
-    match result {
-        Ok(value) => {
-            completion.map_err(CommandError::execution)?;
-            Ok(value)
-        }
-        Err(error) => Err(error),
-    }
+    let mut scope = core.enter_dispatch();
+    let result = dispatch_inner(&mut scope, call.target_or(origin), call);
+    let completion = scope.finish(result.is_ok());
+    let value = result?;
+    completion.map_err(CommandError::execution)?;
+    Ok(value)
 }
 
 /// Resolve and check a call that runs later, as [`dispatch`] would now.
@@ -1474,12 +1439,7 @@ pub(crate) fn resolve_posted(
     origin: NodeId,
     call: &CommandCall,
 ) -> Result<NodeId, CommandError> {
-    let spec = core
-        .commands
-        .get(call.id.0)
-        .ok_or_else(|| CommandError::UnknownCommand {
-            id: call.id.0.to_string(),
-        })?;
+    let spec = core.commands.require(call.id.0)?;
     (spec.check)(&call.args)?;
     validate_node_args(core, &call.args)?;
     let resolver = CommandResolver::for_target(core, call.target_or(origin));
@@ -1492,12 +1452,7 @@ fn dispatch_inner(
     target: CommandTarget,
     call: &CommandCall,
 ) -> Result<ArgValue, CommandError> {
-    let spec = core
-        .commands
-        .get(call.id.0)
-        .ok_or_else(|| CommandError::UnknownCommand {
-            id: call.id.0.to_string(),
-        })?;
+    let spec = core.commands.require(call.id.0)?;
     validate_node_args(core, &call.args)?;
     let resolution = checked_resolution(&CommandResolver::for_target(core, target), spec)?;
     dispatch_on_node(core, resolution.target(), spec, &call.args)
@@ -1531,27 +1486,25 @@ pub(crate) fn command_status(
     origin: NodeId,
     call: &CommandCall,
 ) -> CoreResult<CommandStatus> {
-    let Some(spec) = core.commands.get(call.id.0) else {
-        return Ok(CommandStatus::Disabled(
-            CommandError::UnknownCommand {
-                id: call.id.0.to_string(),
-            }
-            .to_string(),
-        ));
+    let spec = match core.commands.require(call.id.0) {
+        Ok(spec) => spec,
+        Err(error) => return Ok(CommandStatus::Disabled(error.to_string())),
     };
     let target = call.target_or(origin);
     let resolution = match checked_resolution(&CommandResolver::for_target(core, target), spec) {
         Ok(resolution) => resolution,
         Err(error) => return Ok(CommandStatus::Disabled(error.to_string())),
     };
-    status_at(core, spec, resolution)
+    status_at(core, spec, resolution, &call.args)
 }
 
-/// Run the optional read-only hook on a resolved owner.
+/// Run the optional read-only hook on a resolved owner, for a call with
+/// `args`.
 fn status_at(
     core: &Core,
     spec: &CommandSpec,
     resolution: CommandResolution,
+    args: &CommandArgs,
 ) -> CoreResult<CommandStatus> {
     let Some(status) = spec.status else {
         return Ok(CommandStatus::Enabled);
@@ -1560,7 +1513,7 @@ fn status_at(
     core.with_widget(
         node,
         WidgetOperation::access("command status"),
-        |widget, core| status(widget as &dyn Any, &CoreViewContext::new(core, node)),
+        |widget, core| status(widget as &dyn Any, &CoreViewContext::new(core, node), args),
     )?
 }
 
@@ -1595,7 +1548,7 @@ fn dispatch_on_node(
     core.with_widget_ctx(node_id, |widget, ctx| {
         if let Some(status) = spec.status
             && let CommandStatus::Disabled(reason) =
-                status(widget as &dyn Any, ctx).map_err(CommandError::execution)?
+                status(widget as &dyn Any, ctx, args).map_err(CommandError::execution)?
         {
             return Err(CommandError::Disabled {
                 id: spec.id.0.to_string(),
@@ -1648,7 +1601,7 @@ fn validate_node_arg(core: &Core, value: &ArgValue) -> Result<(), CommandError> 
 
 #[cfg(test)]
 mod tests {
-    use serde::{Serialize, ser};
+    use serde::{Deserialize, Serialize, ser};
 
     use super::*;
     use crate::{NodeName, Widget, core::id::testing_node_id, error::Error};
@@ -1662,7 +1615,11 @@ mod tests {
     }
 
     /// Fail inside eligibility to distinguish callback errors from resolution.
-    fn failed_status(_widget: &dyn Any, _view: &dyn ViewContext) -> CoreResult<CommandStatus> {
+    fn failed_status(
+        _widget: &dyn Any,
+        _view: &dyn ViewContext,
+        _args: &CommandArgs,
+    ) -> CoreResult<CommandStatus> {
         Err(Error::Invalid("eligibility hook failed".into()))
     }
 
@@ -1840,7 +1797,7 @@ mod tests {
             }
         }
 
-        let err = SerdeArg(BadSerde).try_to_arg_value().unwrap_err();
+        let err = serde_to_arg_value(BadSerde).unwrap_err();
         assert!(matches!(err, CommandError::Conversion { .. }));
     }
 
@@ -1863,10 +1820,46 @@ mod tests {
         assert!(json["token"].is_string());
     }
 
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::CommandArg)]
+    struct Inner {
+        count: i32,
+        label: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::CommandArg)]
+    struct Outer {
+        name: String,
+        inner: Inner,
+        optional: Option<bool>,
+        tags: Vec<String>,
+        map: BTreeMap<String, usize>,
+    }
+
+    #[test]
+    fn command_arg_round_trip_nested() {
+        let mut map = BTreeMap::new();
+        map.insert("a".to_string(), 1);
+        map.insert("b".to_string(), 2);
+        let value = Outer {
+            name: "outer".to_string(),
+            inner: Inner {
+                count: 42,
+                label: "inner".to_string(),
+            },
+            optional: Some(true),
+            tags: vec!["x".to_string(), "y".to_string()],
+            map,
+        };
+
+        let encoded = serde_to_arg_value(value.clone()).unwrap();
+        let decoded = Outer::from_arg_value(&encoded).unwrap();
+        assert_eq!(decoded, value);
+    }
+
     #[test]
     fn serde_arg_encodes_large_unsigned_values() {
         let value = (i64::MAX as u64) + 1;
-        let encoded = SerdeArg(value).try_to_arg_value().unwrap();
+        let encoded = serde_to_arg_value(value).unwrap();
         assert_eq!(encoded, ArgValue::UInt(value));
     }
 }

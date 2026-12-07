@@ -9,7 +9,7 @@ use crate::{
     commands::{CommandParamKind, CommandReturnSpec, CommandSet, CommandSpec, DeclRegistry},
     core::inputmap::IntentCatalog,
     input::RouteTraceKind,
-    runtime::NoticeSource,
+    runtime::{NoticeLevel, NoticeSource},
     script::FixtureInfo,
 };
 
@@ -90,8 +90,7 @@ fn command_params_sig(spec: &CommandSpec) -> declaration::FunctionSignature {
 
 /// Register framework-owned record and alias declarations.
 ///
-/// Returns the binding action union, which narrows to `IntentName`
-/// whenever the application registered at least one intent.
+/// Returns the binding action union.
 pub(super) fn register_framework_declarations(
     builder: &mut module::Builder,
     actions: &IntentCatalog,
@@ -295,6 +294,8 @@ pub(super) fn register_framework_declarations(
                 .doc("Most samples a second of continuous motion."),
             declaration::Field::new("idle_ms", declaration::Type::Number.optional())
                 .doc("Milliseconds without input after which repeating motion rests."),
+            declaration::Field::new("blink_ms", declaration::Type::Number.optional())
+                .doc("Milliseconds without input after which the cursor stops blinking."),
         ]),
     ));
     builder.alias(declaration::Alias::new(
@@ -316,23 +317,12 @@ pub(super) fn register_framework_declarations(
     action_type
 }
 
-/// Register `IntentName` when the catalog holds actions, and return the
-/// binding action union.
-///
-/// An empty catalog leaves the union at commands and callbacks, because no
-/// string action can be registered in that application.
+/// Register `IntentName` for the catalog's actions, and return the binding
+/// action union.
 fn register_action_type(
     builder: &mut module::Builder,
     actions: &IntentCatalog,
 ) -> declaration::Type {
-    let mut union = vec![
-        declaration::Type::named("CommandCall"),
-        declaration::Type::named("MenuAction"),
-        declaration::Type::func(declaration::FunctionSignature::new()),
-    ];
-    if actions.is_empty() {
-        return declaration::Type::union(union);
-    }
     let mut doc = String::from(
         "Registered intent name. The route offers the action to the focused \
          widget; a widget that accepts it consumes the key.",
@@ -347,8 +337,12 @@ fn register_action_type(
     builder.alias(
         declaration::Alias::new("IntentName", declaration::Type::literals(literals)).doc(doc),
     );
-    union.push(declaration::Type::named("IntentName"));
-    declaration::Type::union(union)
+    declaration::Type::union([
+        declaration::Type::named("CommandCall"),
+        declaration::Type::named("MenuAction"),
+        declaration::Type::func(declaration::FunctionSignature::new()),
+        declaration::Type::named("IntentName"),
+    ])
 }
 
 /// The binding tier field shared by binding records.
@@ -369,13 +363,13 @@ fn phase_field() -> declaration::Field {
     .doc("Phase relative to widget input handling. An intent is before_widget.")
 }
 
+/// The labels of `BindingActionKind`, as binding records carry them.
+const ACTION_KINDS: [&str; 4] = ["script", "command", "intent", "menu"];
+
 /// The binding action-kind field shared by binding records.
 fn action_field() -> declaration::Field {
-    declaration::Field::new(
-        "action",
-        declaration::Type::literals(["script", "command", "intent", "menu"]),
-    )
-    .doc("Kind of action the binding runs. A menu opens a transient mode.")
+    declaration::Field::new("action", declaration::Type::literals(ACTION_KINDS))
+        .doc("Kind of action the binding runs. A menu opens a transient mode.")
 }
 
 /// Register the active-binding discovery record.
@@ -531,19 +525,41 @@ fn register_observation_info(builder: &mut module::Builder) {
         ]),
     ));
     builder.alias(declaration::Alias::new(
+        "NoticeLevel",
+        declaration::Type::literals(NoticeLevel::ALL.map(NoticeLevel::label)),
+    ));
+    builder.alias(declaration::Alias::new(
         "Notice",
         declaration::Type::table([
+            declaration::Field::new("id", declaration::Type::Number)
+                .doc("Identity of this log entry."),
             declaration::Field::new("message", declaration::Type::String)
-                .doc("Human-readable failure message."),
-            declaration::Field::new("kind", declaration::Type::String)
-                .doc("Stable failure category, as script error payloads report it."),
+                .doc("Human-readable message."),
+            declaration::Field::new("level", declaration::Type::named("NoticeLevel"))
+                .doc("How the notice reads; a worse level shows longer as a toast."),
+            declaration::Field::new("repeats", declaration::Type::Number)
+                .doc("How many posts this entry holds: 1 for a notice posted once."),
+            declaration::Field::new("live", declaration::Type::Boolean)
+                .doc("Whether the notice shows now, as a toast in its time."),
+            declaration::Field::new("kind", declaration::Type::String.optional()).doc(
+                "Stable failure category of a caught failure, as script error payloads report it.",
+            ),
             declaration::Field::new(
                 "source",
-                declaration::Type::literals(NoticeSource::ALL.map(NoticeSource::label)),
+                declaration::Type::literals(NoticeSource::ALL.map(NoticeSource::label)).optional(),
             )
-            .doc("Where the failure arose: a binding, a widget handler, or a poll."),
+            .doc("Where a caught failure arose: a binding, a widget handler, or a poll."),
             declaration::Field::new("node", declaration::Type::named("NodeId").optional())
-                .doc("Node the binding, handler, or poll ran on, when known."),
+                .doc("Node the binding, handler, or poll of a caught failure ran on, when known."),
+        ]),
+    ));
+    builder.alias(declaration::Alias::new(
+        "NotifyOptions",
+        declaration::Type::table([
+            declaration::Field::new("level", declaration::Type::named("NoticeLevel").optional())
+                .doc("How the notice reads and shows. Defaults to info."),
+            declaration::Field::new("duration", declaration::Type::Number.optional())
+                .doc("Seconds a toast shows. Defaults to two."),
         ]),
     ));
     builder.alias(declaration::Alias::new(
@@ -583,6 +599,8 @@ fn register_observation_info(builder: &mut module::Builder) {
             action_field(),
             declaration::Field::new("intent", declaration::Type::String.optional())
                 .doc("Intent name, present when the action is an intent."),
+            declaration::Field::new("menu", declaration::Type::String.optional())
+                .doc("Menu name, present when the action opens a menu."),
             phase_field(),
             declaration::Field::new("source", declaration::Type::String.optional())
                 .doc("Diagnostic source when available."),
@@ -678,9 +696,9 @@ fn register_observation_info(builder: &mut module::Builder) {
                 .doc("Route path of node."),
             declaration::Field::new(
                 "action",
-                declaration::Type::literals(["script", "command", "intent"]).optional(),
+                declaration::Type::literals(ACTION_KINDS).optional(),
             )
-            .doc("Kind of action the winning binding runs."),
+            .doc("Kind of action the winning binding runs. A menu opens a transient mode."),
             declaration::Field::new(
                 "phase",
                 declaration::Type::literals(["before_widget", "after_widget"]).optional(),
@@ -890,4 +908,22 @@ fn command_availability_fields() -> Vec<declaration::Field> {
             declaration::Type::literals(["event", "mouse"]).array(),
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ACTION_KINDS;
+    use crate::input::BindingActionKind;
+
+    #[test]
+    fn the_declared_action_kinds_are_the_binding_labels() {
+        let labels = [
+            BindingActionKind::Script,
+            BindingActionKind::Command,
+            BindingActionKind::Intent,
+            BindingActionKind::Menu,
+        ]
+        .map(BindingActionKind::label);
+        assert_eq!(labels, ACTION_KINDS);
+    }
 }

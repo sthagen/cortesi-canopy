@@ -8,13 +8,10 @@ use std::{
 use proptest::prelude::*;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
-use super::{
-    LayoutPass, align_offset, allocate_flex_shares, clamp_outer, clamp_scroll, constraint_for_axis,
-};
+use super::{LayoutPass, clamp_outer, clamp_scroll, constraint_for_axis, weighted_shares};
 use crate::{
-    Context, NodeId,
+    NodeId,
     core::{
-        context::CoreContext,
         id::testing_node_id,
         view::View,
         world::{
@@ -28,9 +25,10 @@ use crate::{
     error::{Error, NodeOperationKind, Result},
     geom::{Point, Rect, Size},
     layout::{
-        Align, Constraint, Direction, Direction as LayoutDirection, Edges, Layout, LayoutOverride,
-        MeasureConstraints, MeasureOverflow, Measurement, RevealAlign, ScrollOp, Sizing,
+        Align, Constraint, Direction, Edges, Layout, LayoutOverride, MeasureConstraints,
+        MeasureOverflow, Measurement, Sizing,
     },
+    render::Glyphs,
 };
 
 #[test]
@@ -170,10 +168,7 @@ fn a_flex_axis_measures_at_its_clamped_size() -> Result<()> {
 fn a_measured_width_sees_a_fixed_height() -> Result<()> {
     let mut core = Core::new();
     let (widget, calls) = TestWidget::new(|c| {
-        let height = match c.height {
-            Constraint::Exact(n) | Constraint::AtMost(n) => n,
-            Constraint::Unbounded => 0,
-        };
+        let height = c.height.limit().unwrap_or(0);
         // Twice as wide as it is tall, as a line of text that scales.
         Measurement::Fixed(Size::new(height * 2, height))
     });
@@ -261,19 +256,11 @@ fn wrap_flex_child_behaves_as_flex_when_parent_exact() -> Result<()> {
     let mut core = Core::new();
     let parent = wrap_node(&mut core)?;
     let (child1_widget, calls1) = TestWidget::new(|c| {
-        let width = match c.width {
-            Constraint::Exact(n) => n,
-            Constraint::AtMost(n) => n,
-            Constraint::Unbounded => 0,
-        };
+        let width = c.width.limit().unwrap_or(0);
         Measurement::Fixed(Size::new(width, width))
     });
     let (child2_widget, calls2) = TestWidget::new(|c| {
-        let width = match c.width {
-            Constraint::Exact(n) => n,
-            Constraint::AtMost(n) => n,
-            Constraint::Unbounded => 0,
-        };
+        let width = c.width.limit().unwrap_or(0);
         Measurement::Fixed(Size::new(width, width))
     });
     let child1 = core.create_detached(child1_widget)?;
@@ -312,20 +299,20 @@ fn wrap_gap_counts_only_visible_children() -> Result<()> {
 
 #[test]
 fn flex_shares_sum_equals_remaining() {
-    let shares = allocate_flex_shares(17, &[1, 2, 3, 4]);
+    let shares = weighted_shares(17, &[1, 2, 3, 4]);
     let sum: u32 = shares.iter().sum();
     assert_eq!(sum, 17);
 }
 
 #[test]
 fn flex_shares_proportional_sanity() {
-    let shares = allocate_flex_shares(5, &[3, 7]);
+    let shares = weighted_shares(5, &[3, 7]);
     assert_eq!(shares, vec![2, 3]);
 }
 
 #[test]
 fn flex_shares_stable_tie_break() {
-    let shares = allocate_flex_shares(2, &[1, 1, 1]);
+    let shares = weighted_shares(2, &[1, 1, 1]);
     assert_eq!(shares, vec![1, 1, 0]);
 }
 
@@ -343,7 +330,7 @@ fn boundary_layout_u32() -> impl Strategy<Value = u32> {
 proptest! {
     #[test]
     fn flex_shares_preserve_remaining_space(remaining in 0u32..1000, weights in prop::collection::vec(1u32..20, 0..12)) {
-        let shares = allocate_flex_shares(remaining, &weights);
+        let shares = weighted_shares(remaining, &weights);
         prop_assert_eq!(shares.len(), weights.len());
         let expected = if weights.is_empty() { 0 } else { remaining };
         prop_assert_eq!(shares.iter().sum::<u32>(), expected);
@@ -484,7 +471,7 @@ proptest! {
         });
         let gap_total = gap.saturating_mul(u32::try_from(visible.len().saturating_sub(1)).unwrap_or(u32::MAX));
         let group_main = children_main.saturating_add(gap_total);
-        let mut expected_main = align_offset(group_main, available_main, align(main_align));
+        let mut expected_main = align(main_align).offset(group_main, available_main);
 
         for node in visible {
             let rect = core.nodes[node].rect;
@@ -493,7 +480,7 @@ proptest! {
             prop_assert_eq!(actual_main, expected_main);
             prop_assert_eq!(
                 actual_cross,
-                align_offset(direction.cross_size(rect.size()), available_cross, align(cross_align))
+                align(cross_align).offset(direction.cross_size(rect.size()), available_cross)
             );
             expected_main = expected_main
                 .saturating_add(direction.main_size(rect.size()))
@@ -595,7 +582,7 @@ fn no_overlaps_with_min_expansion() -> Result<()> {
     core.update_layout(Size::new(5, 5))?;
     let first = &core.nodes[child1];
     let second = &core.nodes[child2];
-    assert_eq!(second.rect.tl.x, first.rect.tl.x + first.rect.w);
+    assert_eq!(second.rect.tl.x, first.rect.right());
     Ok(())
 }
 
@@ -624,6 +611,32 @@ fn canvas_clamped_at_least_view() -> Result<()> {
     core.update_layout(Size::new(5, 5))?;
     let node = &core.nodes[child];
     assert_eq!(node.canvas, Size::new(5, 5));
+    Ok(())
+}
+
+#[test]
+fn canvas_reads_the_terminal_glyphs() -> Result<()> {
+    let mut core = Core::new();
+    core.glyphs = Glyphs::Blocks;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let canvassed = Arc::clone(&seen);
+    let (widget, _) = TestWidget::with_canvas(
+        |_c| Measurement::Wrap,
+        move |view, ctx| {
+            canvassed.lock().unwrap().push(ctx.glyphs());
+            view
+        },
+    );
+    let child = core.create_detached(widget)?;
+    attach_root_child(&mut core, child)?;
+    core.set_layout_of(child, Layout::fill())?;
+    core.update_layout(Size::new(5, 5))?;
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter().all(|glyphs| *glyphs == Glyphs::Blocks),
+        "{seen:?}"
+    );
     Ok(())
 }
 
@@ -689,108 +702,6 @@ fn zero_view_clamps_scroll() -> Result<()> {
     }
     core.update_layout(Size::new(0, 0))?;
     assert_eq!(core.nodes[child].scroll, Point { x: 0, y: 0 });
-    Ok(())
-}
-
-#[test]
-fn reveal_uses_new_canvas_and_view_dimensions_once() -> Result<()> {
-    let mut core = Core::new();
-    let canvas = Arc::new(Mutex::new(Size::new(1, 1)));
-    let source = Arc::clone(&canvas);
-    let (widget, _) = TestWidget::with_canvas(
-        |_c| Measurement::Wrap,
-        move |_view, _ctx| *source.lock().unwrap(),
-    );
-    let child = core.create_detached(widget)?;
-    attach_root_child(&mut core, child)?;
-    core.set_layout_of(child, Layout::fill())?;
-    core.update_layout(Size::new(5, 3))?;
-    *canvas.lock().unwrap() = Size::new(100, 100);
-    let mut ctx = CoreContext::new(&mut core, child);
-    assert!(
-        ctx.reveal_area(Rect::new(10, 20, 2, 2), RevealAlign::Nearest)
-            .changed()
-    );
-    core.update_layout(Size::new(7, 4))?;
-    assert_eq!(core.nodes[child].view.scroll, Point { x: 5, y: 18 });
-    // Once consumed, a request must not keep forcing its target into view.
-    core.update_layout(Size::new(3, 2))?;
-    assert_eq!(core.nodes[child].view.scroll, Point { x: 5, y: 18 });
-    Ok(())
-}
-
-/// Add a fill-sized surface with a large scrollable canvas.
-fn add_reveal_surface(core: &mut Core) -> Result<NodeId> {
-    let (widget, _) =
-        TestWidget::with_canvas(|_c| Measurement::Wrap, |_view, _ctx| Size::new(100, 100));
-    let child = core.create_detached(widget)?;
-    attach_root_child(core, child)?;
-    core.set_layout_of(child, Layout::fill())?;
-    Ok(child)
-}
-
-#[test]
-fn reveal_obeys_request_and_explicit_scroll_order() -> Result<()> {
-    let mut core = Core::new();
-    let child = add_reveal_surface(&mut core)?;
-    core.update_layout(Size::new(10, 4))?;
-    let mut ctx = CoreContext::new(&mut core, child);
-    assert!(
-        ctx.reveal_area(Rect::new(20, 20, 1, 1), RevealAlign::Nearest)
-            .changed()
-    );
-    assert!(
-        !ctx.reveal_area(Rect::new(20, 20, 1, 1), RevealAlign::Nearest)
-            .changed()
-    );
-    assert!(
-        ctx.reveal_area(Rect::new(40, 40, 1, 1), RevealAlign::Nearest)
-            .changed()
-    );
-    assert!(!ctx.reveal_area(Rect::ZERO, RevealAlign::Nearest).changed());
-    core.update_layout(Size::new(10, 4))?;
-    assert_eq!(core.nodes[child].view.scroll, Point { x: 31, y: 37 });
-
-    let mut ctx = CoreContext::new(&mut core, child);
-    ctx.reveal_area(Rect::new(80, 80, 1, 1), RevealAlign::Nearest);
-    ctx.scroll(ScrollOp::To(Point { x: 2, y: 3 }));
-    core.update_layout(Size::new(10, 4))?;
-    assert_eq!(core.nodes[child].view.scroll, Point { x: 2, y: 3 });
-    let mut ctx = CoreContext::new(&mut core, child);
-    ctx.reveal_area(Rect::new(80, 80, 1, 1), RevealAlign::Nearest);
-    assert!(
-        ctx.scroll(ScrollOp::By(0, 0)).changed(),
-        "cancelling a request changes state"
-    );
-    core.update_layout(Size::new(10, 4))?;
-    assert_eq!(core.nodes[child].view.scroll, Point { x: 2, y: 3 });
-    Ok(())
-}
-
-#[test]
-fn reveal_waits_for_visibility_and_does_not_reach_replacement_widgets() -> Result<()> {
-    let mut core = Core::new();
-    let child = add_reveal_surface(&mut core)?;
-    CoreContext::new(&mut core, child).reveal_area(Rect::new(40, 40, 1, 1), RevealAlign::Nearest);
-    core.set_hidden(child, true)?;
-    core.update_layout(Size::new(10, 4))?;
-    core.set_hidden(child, false)?;
-    core.update_layout(Size::ZERO)?;
-    core.detach(child)?;
-    core.update_layout(Size::new(10, 4))?;
-    attach_root_child(&mut core, child)?;
-    core.update_layout(Size::new(10, 4))?;
-    assert_eq!(core.nodes[child].view.scroll, Point { x: 31, y: 37 });
-
-    let mut ctx = CoreContext::new(&mut core, child);
-    ctx.scroll(ScrollOp::To(Point { x: 0, y: 0 }));
-    ctx.reveal_area(Rect::new(80, 80, 1, 1), RevealAlign::Nearest);
-    let (replacement, _) =
-        TestWidget::with_canvas(|_c| Measurement::Wrap, |_view, _ctx| Size::new(100, 100));
-    core.replace_subtree(child, replacement)?;
-    core.set_layout_of(child, Layout::fill())?;
-    core.update_layout(Size::new(10, 4))?;
-    assert_eq!(core.nodes[child].view.scroll, Point::ZERO);
     Ok(())
 }
 
@@ -867,7 +778,7 @@ fn random_tree_no_panics() -> Result<()> {
     for node in core.nodes.values() {
         // For Stack direction, children can overlap, so skip position ordering
         // check
-        if node.layout.direction == LayoutDirection::Stack {
+        if node.layout.direction == Direction::Stack {
             continue;
         }
         let mut last = 0u32;
@@ -877,9 +788,9 @@ fn random_tree_no_panics() -> Result<()> {
                 continue;
             }
             let pos = match node.layout.direction {
-                LayoutDirection::Row => child.rect.tl.x,
-                LayoutDirection::Column => child.rect.tl.y,
-                LayoutDirection::Stack => continue,
+                Direction::Row => child.rect.tl.x,
+                Direction::Column => child.rect.tl.y,
+                Direction::Stack => continue,
             };
             assert!(pos >= last);
             last = pos;
@@ -1095,10 +1006,7 @@ fn measure_errors_include_operation_node_and_path() -> Result<()> {
     let child = fixed_leaf(&mut core, 1, 1)?;
     attach_root_child(&mut core, child)?;
     let path = core.path_of(core.root, child).to_string();
-    let constraints = MeasureConstraints {
-        width: Constraint::AtMost(1),
-        height: Constraint::AtMost(1),
-    };
+    let constraints = MeasureConstraints::new(Constraint::AtMost(1), Constraint::AtMost(1));
 
     let error = core
         .with_widget_dyn_mut(child, |_widget, core| {
@@ -1146,7 +1054,7 @@ fn canvas_errors_include_operation_node_and_path() -> Result<()> {
 #[test]
 fn flex_shares_keep_large_remainders() {
     assert_eq!(
-        allocate_flex_shares(2, &[3_000_000_000, 4_000_000_000, 4_000_000_000]),
+        weighted_shares(2, &[3_000_000_000, 4_000_000_000, 4_000_000_000]),
         [0, 1, 1]
     );
 }
@@ -1188,8 +1096,6 @@ fn excluded_subtrees_clear_previously_computed_layout() -> Result<()> {
 
 #[test]
 fn sparse_overrides_survive_refresh_and_clear() -> Result<()> {
-    use crate::layout::LayoutOverride;
-
     let mut core = Core::new();
     let base = Layout::column().padding(Edges::all(1));
     let node = core.create_detached(LayoutWidget(base))?;
@@ -1204,7 +1110,7 @@ fn sparse_overrides_survive_refresh_and_clear() -> Result<()> {
     core.detach(node)?;
     attach_root_child(&mut core, node)?;
     assert_eq!(core.nodes[node].layout.min_height, Some(4));
-    core.clear_layout_override_of(node)?;
+    core.set_layout_override(node, LayoutOverride::default())?;
     assert_eq!(core.nodes[node].layout, base);
     core.set_layout_override(node, LayoutOverride::new().fixed_height(4))?;
     core.replace_subtree(node, LayoutWidget(Layout::row()))?;
@@ -1215,8 +1121,6 @@ fn sparse_overrides_survive_refresh_and_clear() -> Result<()> {
 
 #[test]
 fn invalid_override_merge_and_refresh_preserve_previous_layout() -> Result<()> {
-    use crate::layout::LayoutOverride;
-
     let mut core = Core::new();
     let node = core.create_detached(LayoutWidget(Layout::column().max_height(4)))?;
     let before = core.nodes[node].layout;
@@ -1266,8 +1170,6 @@ fn invalid_override_merge_and_refresh_preserve_previous_layout() -> Result<()> {
 
 #[test]
 fn bounded_descendant_stops_inherited_measurement_overflow() -> Result<()> {
-    use crate::layout::MeasureOverflow;
-
     let mut core = Core::new();
     let parent = core.create_detached(LayoutWidget(
         Layout::column()
@@ -1299,8 +1201,6 @@ fn bounded_descendant_stops_inherited_measurement_overflow() -> Result<()> {
 
 #[test]
 fn structural_failure_restores_layout_base_and_override() -> Result<()> {
-    use crate::layout::LayoutOverride;
-
     let mut core = Core::new();
     let node = core.create_detached(LayoutWidget(Layout::column().padding(Edges::all(1))))?;
     core.set_layout_override(node, LayoutOverride::new().fixed_height(3))?;
@@ -1321,8 +1221,6 @@ fn structural_failure_restores_layout_base_and_override() -> Result<()> {
 
 #[test]
 fn refreshed_base_must_remain_valid_after_parent_constraints() -> Result<()> {
-    use crate::layout::LayoutOverride;
-
     let mut core = Core::new();
     let node = core.create_detached(LayoutWidget(Layout::column().max_height(10)))?;
     core.set_layout_override(
@@ -1343,5 +1241,56 @@ fn refreshed_base_must_remain_valid_after_parent_constraints() -> Result<()> {
     assert_eq!(core.nodes[node].base_layout, base);
     assert_eq!(core.nodes[node].layout, layout);
     assert!(core.nodes[node].layout_dirty);
+    Ok(())
+}
+
+/// Create a detached leaf that fills what it is offered, and measures
+/// `natural` cells wide under an unbounded width.
+fn natural_leaf(core: &mut Core, natural: u32) -> Result<NodeId> {
+    let (widget, _) = TestWidget::new(move |c| {
+        let width = c.width.limit().unwrap_or(natural);
+        c.clamp(Size::new(width, 1))
+    });
+    let node = core.create_detached(widget)?;
+    core.set_layout_override(node, Layout::fill().into())?;
+    Ok(node)
+}
+
+/// Lay out a leaf of `natural` width in a 40-cell parent of `direction` that
+/// centers natural widths, and return the leaf's horizontal span.
+fn centered_span(direction: Direction, natural: u32) -> Result<(u32, u32)> {
+    let mut core = Core::new();
+    let parent = wrap_node(&mut core)?;
+    let child = natural_leaf(&mut core, natural)?;
+    core.set_children(parent, vec![child])?;
+    attach_root_child(&mut core, parent)?;
+    core.set_layout_of(
+        parent,
+        Layout::fill().direction(direction).center_natural(true),
+    )?;
+    core.update_layout(Size::new(40, 5))?;
+    let rect = core.nodes[child].rect;
+    Ok((rect.tl.x, rect.w))
+}
+
+#[test]
+fn center_natural_starts_a_child_where_its_natural_width_centers() -> Result<()> {
+    for direction in [Direction::Column, Direction::Stack] {
+        assert_eq!(
+            centered_span(direction, 10)?,
+            (15, 25),
+            "{direction:?}: the child starts centered and reaches the end"
+        );
+        assert_eq!(
+            centered_span(direction, 0)?,
+            (0, 40),
+            "{direction:?}: a child without a natural width fills"
+        );
+        assert_eq!(
+            centered_span(direction, 50)?,
+            (0, 40),
+            "{direction:?}: a child wider than the parent fills"
+        );
+    }
     Ok(())
 }

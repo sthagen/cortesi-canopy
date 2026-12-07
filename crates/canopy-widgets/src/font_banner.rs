@@ -4,12 +4,15 @@ use canopy::{
     ViewContext, Widget,
     error::Result,
     geom::{Point, Rect, Size},
-    layout::{Constraint, Layout, MeasureConstraints, Measurement},
+    layout::{Layout, MeasureConstraints, Measurement},
     render::Render,
     style::Coverage,
 };
 
-use crate::font::{FontEffects, FontLayout, FontRenderer, LayoutOptions, align_offset};
+use crate::{
+    font::{FontEffects, FontLayout, FontRenderer, LayoutOptions},
+    mosaic::{Tier, tier_for},
+};
 
 /// Render large ASCII-font text into a bounded region.
 ///
@@ -28,6 +31,8 @@ pub struct FontBanner {
     options: LayoutOptions,
     /// Rendering effects for the banner.
     effects: FontEffects,
+    /// The banner's own mosaic tier, or none to follow the terminal's glyphs.
+    tier: Option<Tier>,
     /// Cached layout keyed by size and text.
     cache: Option<LayoutCache>,
 }
@@ -42,6 +47,8 @@ struct LayoutCache {
     options: LayoutOptions,
     /// Rendering effects for the banner.
     effects: FontEffects,
+    /// The mosaic tier of the layout.
+    tier: Tier,
     /// Rasterized layout.
     layout: FontLayout,
 }
@@ -55,6 +62,7 @@ impl FontBanner {
             style: String::from("text"),
             options: LayoutOptions::default(),
             effects: FontEffects::default(),
+            tier: None,
             cache: None,
         }
     }
@@ -96,28 +104,51 @@ impl FontBanner {
         self.effects = effects;
     }
 
-    /// Rebuild the cached layout when the text, size, options, or effects
-    /// changed.
-    fn refresh_layout(&mut self, size: Size) {
+    /// Draw with the symbols of `tier`, whatever glyphs the terminal has.
+    #[must_use]
+    pub fn with_tier(mut self, tier: Tier) -> Self {
+        self.tier = Some(tier);
+        self
+    }
+
+    /// Draw with the symbols of `tier`, or with none, the symbols that the
+    /// terminal's glyphs allow.
+    pub fn set_tier(&mut self, tier: Option<Tier>) {
+        self.tier = tier;
+    }
+
+    /// The banner's own mosaic tier, if it has one.
+    pub fn tier(&self) -> Option<Tier> {
+        self.tier
+    }
+
+    /// Rebuild the cached layout when the text, size, options, effects, or
+    /// tier changed.
+    fn refresh_layout(&mut self, size: Size, tier: Tier) {
         let rebuild = match &self.cache {
             Some(cache) => {
                 cache.text != self.text
                     || cache.size != size
                     || cache.options != self.options
                     || cache.effects != self.effects
+                    || cache.tier != tier
             }
             None => true,
         };
         if rebuild {
-            let layout =
-                self.renderer
-                    .borrow_mut()
-                    .layout(&self.text, size, self.options, self.effects);
+            let layout = self.renderer.borrow_mut().layout(
+                &self.text,
+                size,
+                self.options,
+                self.effects,
+                tier,
+            );
             self.cache = Some(LayoutCache {
                 text: self.text.clone(),
                 size,
                 options: self.options,
                 effects: self.effects,
+                tier,
                 layout,
             });
         }
@@ -133,13 +164,10 @@ impl Widget for FontBanner {
     /// when it is wider. Without a bound on the height the text has no
     /// scale, so the banner wraps.
     fn measure(&self, c: MeasureConstraints) -> Measurement {
-        let (Constraint::Exact(height) | Constraint::AtMost(height)) = c.height else {
+        let Some(height) = c.height.limit() else {
             return c.wrap();
         };
-        let width = match c.width {
-            Constraint::Exact(width) | Constraint::AtMost(width) => width,
-            Constraint::Unbounded => u32::MAX,
-        };
+        let width = c.width.limit().unwrap_or(u32::MAX);
         let content = self.renderer.borrow_mut().content_size(
             &self.text,
             Size::new(width, height),
@@ -156,7 +184,8 @@ impl Widget for FontBanner {
             return Ok(());
         }
         let size = view_rect.size();
-        self.refresh_layout(size);
+        let tier = self.tier.unwrap_or_else(|| tier_for(rndr.glyphs()));
+        self.refresh_layout(size, tier);
         let options = self.options;
         let style = &self.style;
         let layout = &self.cache.as_ref().expect("layout cached").layout;
@@ -164,7 +193,7 @@ impl Widget for FontBanner {
         let bounds = content_rect(view_rect, layout, options);
         for (row_idx, row) in layout.cells.iter().enumerate() {
             let y = view_rect.tl.y.saturating_add(row_idx as u32);
-            if y >= view_rect.tl.y.saturating_add(view_rect.h) {
+            if y >= view_rect.bottom() {
                 break;
             }
             for (col_idx, cell) in row.iter().enumerate() {
@@ -172,8 +201,8 @@ impl Widget for FontBanner {
                     continue;
                 }
                 let x = view_rect.tl.x.saturating_add(col_idx as u32);
-                if x >= view_rect.tl.x.saturating_add(view_rect.w) {
-                    continue;
+                if x >= view_rect.right() {
+                    break;
                 }
                 let point = Point { x, y };
                 let coverage = Coverage {
@@ -193,8 +222,8 @@ fn content_rect(view_rect: Rect, layout: &FontLayout, options: LayoutOptions) ->
         return view_rect;
     }
 
-    let offset_x = align_offset(layout.content_size.w, layout.size.w, options.h_align);
-    let offset_y = align_offset(layout.content_size.h, layout.size.h, options.v_align);
+    let offset_x = options.h_align.offset(layout.content_size.w, layout.size.w);
+    let offset_y = options.v_align.offset(layout.content_size.h, layout.size.h);
 
     Rect::new(
         view_rect.tl.x.saturating_add(offset_x),
@@ -206,6 +235,8 @@ fn content_rect(view_rect: Rect, layout: &FontLayout, options: LayoutOptions) ->
 
 #[cfg(test)]
 mod tests {
+    use canopy::layout::Constraint;
+
     use super::*;
     use crate::font::Font;
 
@@ -214,10 +245,7 @@ mod tests {
     /// Measure `text` at `height` rows, with room for any width.
     fn measured(text: &str, height: Constraint) -> Result<Measurement> {
         let banner = FontBanner::new(text, FontRenderer::new(Font::from_bytes(TEST_FONT)?));
-        Ok(banner.measure(MeasureConstraints {
-            width: Constraint::AtMost(500),
-            height,
-        }))
+        Ok(banner.measure(MeasureConstraints::new(Constraint::AtMost(500), height)))
     }
 
     #[test]
@@ -242,10 +270,7 @@ mod tests {
     fn a_banner_narrower_than_its_text_shrinks_the_text() -> Result<()> {
         let banner = |width| -> Result<Measurement> {
             let banner = FontBanner::new("abab", FontRenderer::new(Font::from_bytes(TEST_FONT)?));
-            Ok(banner.measure(MeasureConstraints {
-                width,
-                height: Constraint::Exact(6),
-            }))
+            Ok(banner.measure(MeasureConstraints::new(width, Constraint::Exact(6))))
         };
         let Measurement::Fixed(natural) = banner(Constraint::Unbounded)? else {
             panic!("a bounded height measures");

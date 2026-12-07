@@ -14,7 +14,7 @@ mod tests {
         input::{Event, key, mouse},
         layout::Layout,
         render::Render,
-        runtime::TurnInput,
+        runtime::{TurnError, TurnInput},
         script::EvalRequest,
         testing::ManualClock,
     };
@@ -36,6 +36,9 @@ mod tests {
             if matches!(event, Event::Key(key) if *key == 'f') {
                 self.text = "failed".into();
                 Err(Error::Invalid("input failed".into()))
+            } else if matches!(event, Event::FocusGained) {
+                self.text = "gained".into();
+                Ok(EventOutcome::Handle)
             } else {
                 Ok(EventOutcome::Ignore)
             }
@@ -69,6 +72,30 @@ mod tests {
             );
             assert!(canopy.turn(TurnInput::Prepare)?.frame.is_none());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn focus_gained_reaches_a_widget_through_a_turn() -> Result<()> {
+        let mut canopy = CanopyBuilder::new().build()?;
+        canopy.replace_root(TextWidget {
+            text: "waiting".into(),
+        })?;
+        canopy.set_screen_size(Size::new(8, 3))?;
+        canopy.turn(TurnInput::Prepare)?;
+        let outcome = canopy.turn(TurnInput::Events(vec![Event::FocusGained]))?;
+        assert!(outcome.frame.is_some());
+        let snapshot = canopy.snapshot().expect("published cells");
+        assert_eq!(
+            snapshot
+                .buffer
+                .screen_text()
+                .lines()
+                .next()
+                .unwrap()
+                .trim_end(),
+            "gained"
+        );
         Ok(())
     }
 
@@ -121,9 +148,8 @@ mod tests {
         assert!(parked.completed.is_empty());
         assert!(parked.frame.is_none());
         canopy.with_root_context(|ctx| {
-            ctx.with_widget_mut(widget, |widget: &mut TextWidget, _| {
-                widget.text = "ready".into();
-                Ok(())
+            ctx.update(widget, |widget: &mut TextWidget| {
+                widget.text = "ready".into()
             })
         })?;
         let published = canopy.turn(TurnInput::Prepare)?;
@@ -149,7 +175,13 @@ mod tests {
             source: "return 7".into(),
             timeout: None,
         }));
-        assert!(matches!(second, Err(Error::ScriptBusy(_))));
+        assert!(matches!(
+            second,
+            Err(TurnError {
+                error: Error::ScriptBusy(_),
+                exit_code: None
+            })
+        ));
         assert!(matches!(
             canopy.invalidate_script_modules(None),
             Err(Error::ScriptBusy(_))
@@ -294,9 +326,8 @@ mod tests {
         ];
         let batch = canopy.turn(TurnInput::Events(keys))?;
         assert_eq!(batch.frame.map(|frame| frame.0), Some(prepared.0 + 1));
-        let counted = canopy.with_root_context(|ctx| {
-            ctx.with_widget_mut(split, |split: &mut Split, _| Ok(split.keys))
-        })?;
+        let counted =
+            canopy.with_root_context(|ctx| ctx.update(split, |split: &mut Split| split.keys))?;
         assert_eq!(counted, 3);
         Ok(())
     }
@@ -317,8 +348,8 @@ mod tests {
             ctx.with_widget_mut(split, |split: &mut Split, ctx| {
                 let top = split.top.expect("mounted");
                 let bottom = split.bottom.expect("mounted");
-                let top = ctx.with_widget_mut(top, |pane: &mut Clicks, _| Ok(pane.clicks))?;
-                let bottom = ctx.with_widget_mut(bottom, |pane: &mut Clicks, _| Ok(pane.clicks))?;
+                let top = ctx.update(top, |pane: &mut Clicks| pane.clicks)?;
+                let bottom = ctx.update(bottom, |pane: &mut Clicks| pane.clicks)?;
                 Ok((top, bottom))
             })
         })?;

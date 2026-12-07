@@ -1,13 +1,12 @@
 //! Responsive rows and scrolling behavior for contextual binding help.
 
-use std::mem;
+use std::{mem, rc::Rc};
 
 use canopy::{
-    NodeName, Register, Setup, ViewContext, Widget,
+    NodeName, ViewContext, Widget,
     commands::CommandStatus,
-    derive_commands,
     error::Result,
-    geom::{Line, Size},
+    geom::{Line, Point, Size},
     input::{
         AvailableBinding, BindingActionKind, BindingSnapshot,
         key::{Empty, Key, KeyCode},
@@ -16,8 +15,11 @@ use canopy::{
         CanvasContext, Constraint, Edges, Layout, MeasureConstraints, MeasureOverflow, Measurement,
     },
     render::Render,
-    text,
+    text::{self, WrapOptions},
 };
+
+use super::index::{self, HelpEntry, HelpTree};
+use crate::fuzzy::{self, Case, Haystack, Pattern, Scorer};
 
 /// Widest row of keys for one action before further keys continue below.
 const KEY_ROW_WIDTH: usize = 20;
@@ -30,6 +32,32 @@ pub(super) struct DisplayLine {
     pub(super) text: String,
     /// Style path for the visible row text.
     pub(super) style: &'static str,
+    /// The match a search result row highlights in its text.
+    pub(super) matched: Option<Matched>,
+}
+
+/// How one line of a search result paints its text.
+pub(super) struct Matched {
+    /// Cells before the text, when the line has no key.
+    indent: u32,
+    /// Position in the haystack of the first grapheme of the line's text.
+    first: u32,
+    /// Graphemes of the haystack that the trail covers.
+    trail: u32,
+    /// Sorted haystack positions the query matched.
+    positions: Rc<[u32]>,
+}
+
+/// One search result, ready to lay out.
+struct ResultRow {
+    /// The key chain, with a space between the keys.
+    chain: String,
+    /// The row text: the haystack, then the menu marker for a menu.
+    text: String,
+    /// Graphemes of the text that the trail covers.
+    trail: u32,
+    /// Sorted haystack positions the query matched.
+    positions: Rc<[u32]>,
 }
 
 /// Scrollable list of effective key bindings.
@@ -38,40 +66,136 @@ pub(super) struct DisplayLine {
 /// enclosing frame draws its scroll position.
 pub struct BindingList {
     /// Captured application context, absent while help is closed.
-    snapshot: Option<BindingSnapshot>,
+    tree: Option<HelpTree>,
+    /// Every entry of the tree, in tree order.
+    entries: Vec<HelpEntry>,
+    /// The ranked results of the query, absent without one.
+    results: Option<Vec<ResultRow>>,
+    /// Whether a search is open, even with a blank query.
+    searching: bool,
 }
 
-#[derive_commands]
 impl BindingList {
     /// Construct an empty list.
     pub(crate) const fn new() -> Self {
-        Self { snapshot: None }
+        Self {
+            tree: None,
+            entries: Vec::new(),
+            results: None,
+            searching: false,
+        }
     }
 
-    /// Replace the captured snapshot and return the prior value.
-    pub(crate) fn replace_snapshot(
-        &mut self,
-        snapshot: Option<BindingSnapshot>,
-    ) -> Option<BindingSnapshot> {
-        mem::replace(&mut self.snapshot, snapshot)
+    /// Replace the captured tree and return the prior value. The query
+    /// clears with it.
+    pub(crate) fn replace_tree(&mut self, tree: Option<HelpTree>) -> Option<HelpTree> {
+        self.entries = tree.as_ref().map_or_else(Vec::new, index::entries);
+        self.results = None;
+        self.searching = false;
+        mem::replace(&mut self.tree, tree)
     }
 
     /// Return the installed snapshot.
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Option<&BindingSnapshot> {
-        self.snapshot.as_ref()
+        self.tree.as_ref().map(|tree| &tree.snapshot)
+    }
+
+    /// Rank the entries against `query`, and return how many match, or
+    /// `None` when the query is blank and the list shows every binding.
+    /// `None` for the query closes the search.
+    ///
+    /// Case never matters. Results order by score, then the shorter chain,
+    /// then the order of the tree.
+    pub(crate) fn set_query(&mut self, query: Option<&str>) -> Option<usize> {
+        self.searching = query.is_some();
+        let pattern = Pattern::new(query.unwrap_or_default(), Case::Ignore);
+        if pattern.is_empty() {
+            self.results = None;
+            return None;
+        }
+        let mut scorer = Scorer::new(Haystack::Text);
+        let mut scored = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(order, entry)| {
+                let haystack = entry.haystack();
+                scorer
+                    .score(&pattern, &haystack)
+                    .map(|score| (score, entry.chain.len(), order, haystack))
+            })
+            .collect::<Vec<_>>();
+        scored.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then(left.1.cmp(&right.1))
+                .then(left.2.cmp(&right.2))
+        });
+        let rows = scored
+            .into_iter()
+            .map(|(_, _, order, haystack)| {
+                let entry = &self.entries[order];
+                let positions = scorer.positions(&pattern, &haystack).into();
+                let trail = text::graphemes(&haystack).count()
+                    - text::graphemes(&entry.description).count();
+                let mut text = haystack;
+                if entry.opens_menu {
+                    text.push_str(MENU_MARKER);
+                }
+                ResultRow {
+                    chain: entry.chain_label(),
+                    text,
+                    trail: u32::try_from(trail).unwrap_or(u32::MAX),
+                    positions,
+                }
+            })
+            .collect::<Vec<_>>();
+        let count = rows.len();
+        self.results = Some(rows);
+        Some(count)
+    }
+
+    /// Return the rows of the bindings without a query.
+    fn rows(&self) -> Vec<BindingRow> {
+        self.tree
+            .as_ref()
+            .map_or_else(Vec::new, |tree| snapshot_rows(&tree.snapshot))
+    }
+
+    /// Return the width that shows every row on one line. While a search is
+    /// open, the width also fits every entry a query could show, so the
+    /// panel keeps its width as the query changes.
+    fn natural_width(&self) -> usize {
+        let rows = natural_width(&self.rows());
+        if !self.searching {
+            return rows;
+        }
+        let chains = self
+            .entries
+            .iter()
+            .map(|entry| text_width(&entry.chain_label()))
+            .max()
+            .unwrap_or(0);
+        let texts = self
+            .entries
+            .iter()
+            .map(|entry| {
+                let marker = if entry.opens_menu { MENU_MARKER } else { "" };
+                text_width(&entry.haystack()) + text_width(marker)
+            })
+            .max()
+            .unwrap_or(0);
+        rows.max(chains + 2 + texts)
     }
 
     /// Build the exact vertical canvas for one viewport width.
     pub(super) fn display_lines(&self, width: u32) -> Vec<DisplayLine> {
-        let rows = self.snapshot.as_ref().map_or_else(Vec::new, snapshot_rows);
-        display_lines(&rows, width)
-    }
-}
-
-impl Register for BindingList {
-    fn register(setup: &mut Setup) -> Result<()> {
-        setup.add_commands::<Self>()
+        match &self.results {
+            Some(results) => result_lines(results, width),
+            None => display_lines(&self.rows(), width),
+        }
     }
 }
 
@@ -89,8 +213,7 @@ impl Widget for BindingList {
     }
 
     fn measure(&self, constraints: MeasureConstraints) -> Measurement {
-        let rows = self.snapshot.as_ref().map_or_else(Vec::new, snapshot_rows);
-        let natural = u32::try_from(natural_width(&rows)).unwrap_or(u32::MAX);
+        let natural = u32::try_from(self.natural_width()).unwrap_or(u32::MAX);
         let width = match constraints.width {
             Constraint::Exact(width) => width,
             Constraint::AtMost(width) => natural.min(width),
@@ -147,7 +270,7 @@ pub(super) struct BindingRow {
     sort: (u8, String),
     /// Label shown in the input column.
     label: String,
-    /// Action text, including any reason it is unavailable.
+    /// Action text.
     description: String,
 }
 
@@ -155,12 +278,13 @@ pub(super) struct BindingRow {
 ///
 /// Mouse inputs sort after every key, so the familiar key list keeps its order
 /// and the pointer rows gather at the end. An input that shares an action with
-/// a key joins that action's row rather than repeating it.
+/// a key joins that action's row rather than repeating it. A binding whose
+/// command cannot run now is left out, as its input does nothing.
 pub(super) fn snapshot_rows(snapshot: &BindingSnapshot) -> Vec<BindingRow> {
     let mice = snapshot
         .mouse_bindings
         .iter()
-        .filter(|binding| binding.show_in_help)
+        .filter(|binding| binding.show_in_help && acts(binding))
         .map(|binding| BindingRow {
             sort: (MOUSE_SORT_GROUP, binding.input.to_string()),
             label: binding.input.to_string(),
@@ -172,11 +296,12 @@ pub(super) fn snapshot_rows(snapshot: &BindingSnapshot) -> Vec<BindingRow> {
         .collect()
 }
 
-/// Return the rows for key bindings alone.
+/// Return the rows for key bindings alone, leaving out those whose command
+/// cannot run now.
 pub(super) fn key_rows_of(bindings: &[AvailableBinding<Key>]) -> Vec<BindingRow> {
     bindings
         .iter()
-        .filter(|binding| binding.show_in_help)
+        .filter(|binding| binding.show_in_help && acts(binding))
         .map(|binding| BindingRow {
             sort: key_sort_key(binding.input),
             label: Key::label(&binding.input),
@@ -192,6 +317,7 @@ pub(super) fn display_lines(rows: &[BindingRow], width: u32) -> Vec<DisplayLine>
             key: None,
             text: "No key bindings in this context".to_string(),
             style: "label",
+            matched: None,
         }];
     }
 
@@ -236,17 +362,155 @@ pub(super) fn render_line(
     y: u32,
     width: u32,
 ) -> Result<()> {
-    let Some(key) = &line.key else {
-        return render.text(line.style, Line::new(x, y, width), &line.text);
+    let start = match (&line.key, &line.matched) {
+        (Some(key), _) => {
+            render_keys(render, key, x, y, width)?;
+            text::width(key).saturating_add(2)
+        }
+        (None, Some(matched)) => matched.indent,
+        (None, None) => 0,
+    }
+    .min(width);
+    let Some(matched) = &line.matched else {
+        return render.text(
+            line.style,
+            Line::new(x + start, y, width - start),
+            &line.text,
+        );
     };
-    let key_width = u32::try_from(text_width(key)).unwrap_or(u32::MAX);
-    render_keys(render, key, x, y, width)?;
-    let start = key_width.saturating_add(2).min(width);
-    render.text(
+    // The trail reads quietly before the description. Each part paints the
+    // graphemes the query matched.
+    let trail = matched.trail.saturating_sub(matched.first);
+    let split = text::grapheme_indices(&line.text)
+        .nth(trail as usize)
+        .map_or(line.text.len(), |(index, _)| index);
+    let (quiet, rest) = line.text.split_at(split);
+    let quiet_width = text::width(quiet).min(width - start);
+    let at = |offset: u32| Point {
+        x: x + start + offset,
+        y,
+    };
+    if !quiet.is_empty() {
+        fuzzy::paint_matched(
+            render,
+            at(0),
+            quiet_width,
+            quiet,
+            matched.first,
+            &matched.positions,
+            "trail",
+            "match",
+        )?;
+    }
+    let first = matched
+        .first
+        .saturating_add(u32::try_from(text::graphemes(quiet).count()).unwrap_or(u32::MAX));
+    fuzzy::paint_matched(
+        render,
+        at(quiet_width),
+        width - start - quiet_width,
+        rest,
+        first,
+        &matched.positions,
         line.style,
-        Line::new(x + start, y, width.saturating_sub(start)),
-        &line.text,
+        "match",
     )
+}
+
+/// Placeholder when no entry matches the query.
+const NO_MATCHES: &str = "No matching key bindings";
+
+/// Build the display lines of search results at `width`, stacking chains
+/// above their text on narrow screens as the list does.
+fn result_lines(rows: &[ResultRow], width: u32) -> Vec<DisplayLine> {
+    if rows.is_empty() {
+        return vec![DisplayLine {
+            key: None,
+            text: NO_MATCHES.to_string(),
+            style: "label",
+            matched: None,
+        }];
+    }
+    let width = width as usize;
+    let max_key_width = rows
+        .iter()
+        .map(|row| text_width(&row.chain))
+        .max()
+        .unwrap_or(0);
+    let max_text_width = rows
+        .iter()
+        .map(|row| text_width(&row.text))
+        .max()
+        .unwrap_or(0);
+    let narrow = stacks(width, max_key_width, max_text_width);
+    let mut lines = Vec::new();
+    for row in rows {
+        let (indent, wrap_width) = if narrow {
+            lines.extend(wrap(&row.chain, width).into_iter().map(|text| DisplayLine {
+                key: None,
+                text,
+                style: "key",
+                matched: None,
+            }));
+            (2, width.saturating_sub(2).max(1))
+        } else {
+            (
+                max_key_width + 2,
+                width.saturating_sub(max_key_width + 2).max(1),
+            )
+        };
+        for (index, (first, piece)) in wrapped_pieces(&row.text, wrap_width)
+            .into_iter()
+            .enumerate()
+        {
+            let key = (!narrow && index == 0).then(|| {
+                format!(
+                    "{}{}",
+                    " ".repeat(max_key_width.saturating_sub(text_width(&row.chain))),
+                    row.chain
+                )
+            });
+            lines.push(DisplayLine {
+                key,
+                text: piece,
+                style: "label",
+                matched: Some(Matched {
+                    indent: u32::try_from(indent).unwrap_or(u32::MAX),
+                    first,
+                    trail: row.trail,
+                    positions: row.positions.clone(),
+                }),
+            });
+        }
+    }
+    lines
+}
+
+/// Wrap `text` to lines of at most `width` columns, breaking words at
+/// their hyphens.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    text::wrap_with(
+        text,
+        u32::try_from(width).unwrap_or(u32::MAX),
+        WrapOptions::PLAIN,
+    )
+}
+
+/// Wrap `text` to `width`, and return each line with the position of its
+/// first grapheme in `text`.
+fn wrapped_pieces(text: &str, width: usize) -> Vec<(u32, String)> {
+    let mut cursor = 0;
+    wrap(text, width)
+        .into_iter()
+        .map(|piece| {
+            let start = text[cursor..]
+                .find(piece.as_str())
+                .map_or(cursor, |offset| cursor + offset);
+            cursor = start + piece.len();
+            let first = text::graphemes(&text[..start]).count();
+            (u32::try_from(first).unwrap_or(u32::MAX), piece)
+        })
+        .collect()
 }
 
 /// Render a packed key row, drawing the separators apart from the keys.
@@ -255,7 +519,7 @@ fn render_keys(render: &mut Render, key: &str, x: u32, y: u32, width: u32) -> Re
     let mut cursor = x;
     for (index, piece) in key.split(KEY_SEPARATOR).enumerate() {
         if index > 0 {
-            let separator = u32::try_from(text_width(KEY_SEPARATOR)).unwrap_or(u32::MAX);
+            let separator = text::width(KEY_SEPARATOR);
             render.text(
                 "key/separator",
                 Line::new(cursor, y, separator.min(limit.saturating_sub(cursor))),
@@ -263,7 +527,7 @@ fn render_keys(render: &mut Render, key: &str, x: u32, y: u32, width: u32) -> Re
             )?;
             cursor = cursor.saturating_add(separator);
         }
-        let piece_width = u32::try_from(text_width(piece)).unwrap_or(u32::MAX);
+        let piece_width = text::width(piece);
         render.text(
             "key",
             Line::new(cursor, y, piece_width.min(limit.saturating_sub(cursor))),
@@ -275,6 +539,15 @@ fn render_keys(render: &mut Render, key: &str, x: u32, y: u32, width: u32) -> Re
         }
     }
     Ok(())
+}
+
+/// Return each action of `rows` once, with the keys that share it joined,
+/// such as `j, down`, in sorted order.
+pub(super) fn grouped_keys(rows: &[BindingRow]) -> Vec<(String, String)> {
+    binding_groups(rows)
+        .into_iter()
+        .map(|group| (group.keys.join(KEY_SEPARATOR), group.description))
+        .collect()
 }
 
 /// Merge bindings that show the same action into groups, ordered by their
@@ -302,13 +575,14 @@ fn binding_groups(rows: &[BindingRow]) -> Vec<BindingGroup> {
 /// Pack key labels into rows no wider than [`KEY_ROW_WIDTH`], with at least one
 /// label on each row.
 ///
-/// A comma and a space separate keys.
+/// [`KEY_SEPARATOR`] separates keys.
 fn key_rows(keys: &[String]) -> Vec<String> {
+    let separator = text_width(KEY_SEPARATOR);
     let mut rows: Vec<String> = Vec::new();
     for key in keys {
         match rows.last_mut() {
-            Some(row) if text_width(row) + 2 + text_width(key) <= KEY_ROW_WIDTH => {
-                row.push_str(", ");
+            Some(row) if text_width(row) + separator + text_width(key) <= KEY_ROW_WIDTH => {
+                row.push_str(KEY_SEPARATOR);
                 row.push_str(key);
             }
             _ => rows.push(key.clone()),
@@ -322,6 +596,16 @@ fn text_width(text: &str) -> usize {
     text::width(text) as usize
 }
 
+/// Return whether lines at `width` stack keys above their text, given the
+/// widest key and the widest text.
+fn stacks(width: usize, max_key_width: usize, max_text_width: usize) -> bool {
+    // The width that shows all text beside its keys. A panel measured to its
+    // own content is given exactly this, so stacking at or above it would
+    // break rows that fit. The cramped-column rules only apply below it.
+    let natural = max_text_width.saturating_add(max_key_width.saturating_add(2));
+    width < natural && (width < max_key_width.saturating_add(12) || width < 28)
+}
+
 /// Build aligned shortcut rows, stacking keys above actions on narrow screens.
 ///
 /// A group's extra key rows pair with its wrapped action lines, so a long run
@@ -332,39 +616,35 @@ fn binding_lines(
     max_key_width: usize,
 ) -> Vec<DisplayLine> {
     let width = width as usize;
-    // The width that shows every action beside its keys. A panel measured to
-    // its own content is given exactly this, so stacking at or above it would
-    // break rows that fit. The cramped-column rules only apply below it.
-    let natural = groups
+    let max_description_width = groups
         .iter()
         .map(|(_, description)| text_width(description))
         .max()
-        .unwrap_or(0)
-        .saturating_add(max_key_width.saturating_add(2));
-    let narrow = width < natural && (width < max_key_width.saturating_add(12) || width < 28);
+        .unwrap_or(0);
+    let narrow = stacks(width, max_key_width, max_description_width);
     let mut lines = Vec::new();
     for (keys, description) in groups {
         if narrow {
             for row in keys {
-                lines.extend(textwrap::wrap(row, width.max(1)).into_iter().map(|text| {
-                    DisplayLine {
-                        key: None,
-                        text: text.into_owned(),
-                        style: "key",
-                    }
+                lines.extend(wrap(row, width).into_iter().map(|text| DisplayLine {
+                    key: None,
+                    text,
+                    style: "key",
+                    matched: None,
                 }));
             }
             let wrap_width = width.saturating_sub(2).max(1);
-            for text in textwrap::wrap(description, wrap_width) {
+            for text in wrap(description, wrap_width) {
                 lines.push(DisplayLine {
                     key: None,
                     text: format!("  {text}"),
                     style: "label",
+                    matched: None,
                 });
             }
         } else {
             let wrap_width = width.saturating_sub(max_key_width + 2).max(1);
-            let wrapped = textwrap::wrap(description, wrap_width);
+            let wrapped = wrap(description, wrap_width);
             for index in 0..keys.len().max(wrapped.len()) {
                 let text = wrapped
                     .get(index)
@@ -377,11 +657,13 @@ fn binding_lines(
                         )),
                         text,
                         style: "label",
+                        matched: None,
                     },
                     None => DisplayLine {
                         key: None,
                         text: format!("{}  {text}", " ".repeat(max_key_width)),
                         style: "label",
+                        matched: None,
                     },
                 });
             }
@@ -395,26 +677,27 @@ fn binding_lines(
 /// terminal or font draws it wider than the cells it is counted in.
 const MENU_MARKER: &str = "...";
 
-/// Show the action and useful availability feedback, leaving diagnostics to
-/// inspection APIs. A binding that opens a menu carries [`MENU_MARKER`].
+/// Return whether `binding` acts now: it runs no command, such as a menu,
+/// a script, or an intent, or its command is enabled here. A disabled
+/// binding still takes its input, so it does nothing, and help leaves it out.
+pub(super) fn acts<I>(binding: &AvailableBinding<I>) -> bool {
+    binding.command.as_ref().is_none_or(|command| {
+        matches!(
+            command
+                .availability
+                .as_ref()
+                .and_then(|availability| availability.status.as_ref()),
+            Some(CommandStatus::Enabled)
+        )
+    })
+}
+
+/// Show the action, leaving diagnostics to inspection APIs. A binding that
+/// opens a menu carries [`MENU_MARKER`].
 pub(super) fn binding_description<I>(binding: &AvailableBinding<I>) -> String {
     let mut description = binding.description.clone();
     if binding.action == BindingActionKind::Menu {
         description.push_str(MENU_MARKER);
-    }
-    let Some(command) = &binding.command else {
-        return description;
-    };
-    match command
-        .availability
-        .as_ref()
-        .and_then(|availability| availability.status.as_ref())
-    {
-        Some(CommandStatus::Disabled(reason)) => {
-            description.push_str(&format!(" — Unavailable: {reason}"));
-        }
-        None => description.push_str(" — Unavailable here"),
-        Some(CommandStatus::Enabled) => {}
     }
     description
 }
@@ -431,7 +714,7 @@ const MOUSE_SORT_GROUP: u8 = 6;
 /// set, keys order alphabetically by the name the list shows, ignoring case.
 /// A NUL ends the modifiers, so one set's keys never interleave with a longer
 /// set's.
-fn key_sort_key(key: Key) -> (u8, String) {
+pub(super) fn key_sort_key(key: Key) -> (u8, String) {
     let name = Key {
         mods: Empty,
         key: key.key,

@@ -11,7 +11,7 @@ use crate::{
         Core, inputmap,
         inputmap::{ResolvedBinding, RunBinding, RunTarget},
         notice::NoticeSource,
-        world::scroll::DefaultAction,
+        world::{CoreOwner, scroll::DefaultAction},
     },
     error::{Error, Result},
     geom::{Point, PointI32, Size},
@@ -308,9 +308,14 @@ impl Canopy {
                             &path,
                             format!("offered intent {intent}"),
                         );
-                        let outcome = match self
-                            .offer_intent(binding_id, &intent, id, input, &mut guard)
-                        {
+                        let outcome = match self.offer_intent(
+                            binding_id,
+                            &intent,
+                            id,
+                            route_focus,
+                            input,
+                            &mut guard,
+                        ) {
                             Ok(Some(outcome)) => outcome,
                             Ok(None) => return Ok(true),
                             Err(error) => {
@@ -383,11 +388,11 @@ impl Canopy {
                     RoutedInput::Key(key) => self.core.node_key_outcome(id, key, route_focus).ok(),
                     RoutedInput::Mouse(_) => None,
                 };
-                let sources = self.core.push_notice_source(NoticeSource::Widget);
-                let dispatched = self.with_dispatch_boundary(|canopy| {
-                    canopy.core.dispatch_event_on_node(id, &event)
-                });
-                self.core.pop_notice_source(sources);
+                let dispatched = self
+                    .enter_notice(NoticeSource::Widget)
+                    .with_dispatch_boundary(|canopy| {
+                        canopy.core.dispatch_event_on_node(id, &event)
+                    });
                 let outcome = match dispatched {
                     Ok(outcome) => outcome,
                     Err(error) => return self.route_notice(error, NoticeSource::Widget, id, &path),
@@ -470,9 +475,6 @@ impl Canopy {
                     if modal_owner == Some(id) {
                         if let Some(guard) = guard.as_deref_mut() {
                             guard.observe_end();
-                            if guard.tripped() {
-                                return Ok(true);
-                            }
                         }
                         return Ok(true);
                     }
@@ -568,7 +570,6 @@ impl Canopy {
         key: key::Key,
         guard: Option<&mut KeyRouteGuard>,
     ) -> Result<bool> {
-        self.dismiss_notice()?;
         if self.core.effective_transient_mode().is_some() {
             self.with_notice_boundary(NoticeSource::Widget, None, |canopy| {
                 canopy.route_transient_key(start, &path, key, scope, guard)
@@ -629,13 +630,14 @@ impl Canopy {
                     &path,
                     format!("offered intent {intent} in a transient mode"),
                 );
-                let outcome = match self.offer_intent(binding_id, &intent, id, input, &mut guard) {
-                    Ok(Some(outcome)) => outcome,
-                    Ok(None) => return Ok(true),
-                    Err(error) => {
-                        return self.route_notice(error, NoticeSource::Widget, id, &path);
-                    }
-                };
+                let outcome =
+                    match self.offer_intent(binding_id, &intent, id, start, input, &mut guard) {
+                        Ok(Some(outcome)) => outcome,
+                        Ok(None) => return Ok(true),
+                        Err(error) => {
+                            return self.route_notice(error, NoticeSource::Widget, id, &path);
+                        }
+                    };
                 // A transient decision is spent once the mode pops, so a
                 // declined intent ends the key as a transient dismissal. It
                 // does not reselect into the default tier or run raw.
@@ -682,39 +684,39 @@ impl Canopy {
         );
 
         let event = input.event_for_node(&self.core, node_id);
-        let depth = self.core.push_event_scope(&event);
-        let sources = self.core.push_notice_source(NoticeSource::Binding);
         // The run has its own completion boundary, so a failed run drops the
         // removals it queued even when its failure becomes a notice.
-        let result = self.with_dispatch_boundary(|canopy| match binding.target {
-            RunTarget::Script(function) => canopy
-                .execute_binding_with_scope(node_id, function, scope)
-                .map(|()| None),
-            // A menu that conflicts with an active mode or waiting menu
-            // reports a notice, as a failing script binding does.
-            RunTarget::Menu(mode) => canopy
-                .core
-                .input_map
-                .open_menu(&mode)
-                .map(|()| None)
-                .map_err(|error| Error::App(Box::new(error))),
-            RunTarget::Command(call) => {
-                // Eligibility is read here, inside the event scope, rather than
-                // taken from the last frame, so a status hook sees the same
-                // injections the command would.
-                match commands::command_status(&canopy.core, node_id, &call) {
-                    Ok(commands::CommandStatus::Disabled(reason)) => Ok(Some(reason)),
-                    Ok(commands::CommandStatus::Enabled) => {
-                        commands::dispatch(&mut canopy.core, node_id, &call)
-                            .map(|_| None)
-                            .map_err(Into::into)
+        let result = self
+            .enter_event(&event)
+            .enter_notice(NoticeSource::Binding)
+            .with_dispatch_boundary(|canopy| match binding.target {
+                RunTarget::Script(function) => canopy
+                    .execute_binding_with_scope(node_id, function, scope)
+                    .map(|()| None),
+                // A menu that conflicts with an active mode or waiting menu
+                // reports a notice, as a failing script binding does.
+                RunTarget::Menu(mode) => canopy
+                    .core
+                    .input_map
+                    .open_menu(&mode)
+                    .map(|()| None)
+                    .map_err(Error::app),
+                RunTarget::Command(call) => {
+                    // Eligibility is read here, inside the event scope, rather
+                    // than taken from the last frame, so a
+                    // status hook sees the same injections
+                    // the command would.
+                    match commands::command_status(&canopy.core, node_id, &call) {
+                        Ok(commands::CommandStatus::Disabled(reason)) => Ok(Some(reason)),
+                        Ok(commands::CommandStatus::Enabled) => {
+                            commands::dispatch(&mut canopy.core, node_id, &call)
+                                .map(|_| None)
+                                .map_err(Into::into)
+                        }
+                        Err(error) => Err(error),
                     }
-                    Err(error) => Err(error),
                 }
-            }
-        });
-        self.core.pop_notice_source(sources);
-        self.core.pop_event_scope(depth);
+            });
         let skipped = match result {
             Ok(skipped) => skipped,
             Err(error) => return self.route_notice(error, NoticeSource::Binding, node_id, path),
@@ -737,10 +739,6 @@ impl Canopy {
     pub(crate) fn mouse(&mut self, scope: Option<&Scope<'_>>, m: mouse::MouseEvent) -> Result<()> {
         if m.action == mouse::Action::Leave {
             return self.leave_all();
-        }
-        // A bare pointer move is not a response to a notice.
-        if m.action != mouse::Action::Moved {
-            self.dismiss_notice()?;
         }
         let under = self.node_at(m.location)?;
         self.leave(under, m.location)?;
@@ -781,10 +779,9 @@ impl Canopy {
                 break;
             }
             let local = Event::Mouse(RoutedInput::local_mouse(&self.core, node, event));
-            let sources = self.core.push_notice_source(NoticeSource::Widget);
             let dispatched = self
+                .enter_notice(NoticeSource::Widget)
                 .with_dispatch_boundary(|canopy| canopy.core.dispatch_event_on_node(node, &local));
-            self.core.pop_notice_source(sources);
             if let Err(error) = dispatched {
                 self.notice_or_fail(error, NoticeSource::Widget, Some(node))?;
             }
@@ -837,7 +834,8 @@ impl Canopy {
         Ok(self.core.focus.unwrap_or(self.core.root))
     }
 
-    /// Offer one selected intent to its consumer.
+    /// Offer one selected intent to its consumer, for the route that `focus`
+    /// started.
     ///
     /// Returns the consumer's outcome, or `None` when a checked-route guard
     /// tripped; the caller then ends the route without acting further.
@@ -846,17 +844,18 @@ impl Canopy {
         binding: BindingId,
         action: &IntentName,
         node: NodeId,
+        focus: NodeId,
         input: RoutedInput,
         guard: &mut Option<&mut KeyRouteGuard>,
     ) -> Result<Option<EventOutcome>> {
         let event = input.event_for_node(&self.core, node);
-        let sources = self.core.push_notice_source(NoticeSource::Widget);
-        let outcome = self.with_dispatch_boundary(|canopy| {
-            canopy
-                .core
-                .dispatch_action_on_node(node, action.as_str(), &event)
-        });
-        self.core.pop_notice_source(sources);
+        let outcome = self
+            .enter_notice(NoticeSource::Widget)
+            .with_dispatch_boundary(|canopy| {
+                canopy
+                    .core
+                    .dispatch_action_on_node(node, action.as_str(), &event, focus)
+            });
         let outcome = outcome?;
         debug_assert_eq!(
             outcome,
@@ -890,12 +889,8 @@ impl Canopy {
     /// Dispatch a paste or focus event to the focused node, bubbling as
     /// needed.
     ///
-    /// A paste is input, so it dismisses the shown notice. A handler's
-    /// notice-class failure becomes a notice.
+    /// A handler's notice-class failure becomes a notice.
     fn dispatch_focus_event(&mut self, event: &Event) -> Result<()> {
-        if matches!(event, Event::Paste(_)) {
-            self.dismiss_notice()?;
-        }
         let start = self.focus_or_root()?;
         let dispatched = self.with_notice_boundary(NoticeSource::Widget, None, |canopy| {
             canopy.core.dispatch_event(start, event)

@@ -7,50 +7,61 @@ use std::{
 };
 
 use canopy::{
-    Canopy, CanopyBuilder, Context, ContextExt, Register, Widget,
+    Canopy, CanopyBuilder, Register, Widget,
     error::{Error, Result},
     input::key::Key,
-    layout::{Direction, Layout, LayoutOverride, Sizing},
+    layout::{LayoutOverride, Sizing},
     style::{AttrSet, PartialStyle, StyleRules, themes::Palette},
     terminal::{InterruptPolicy, RunOptions},
 };
 use canopy_mcp::{AppFactory, AppMetadata, Error as McpError, LaunchMode, ResetPolicy, launch};
-use canopy_widgets::{ImageView, KeyHint, Root, StatusBar, Text};
+use canopy_widgets::{ImageView, Root};
 use clap::{Parser, Subcommand};
+use shell::DemoShell;
 
 /// Label every demo footer gives the help key.
 pub(crate) const HELP_LABEL: &str = "help";
 
 /// Big text gym example nodes.
-mod biggym;
+mod big;
+/// Markdown edited a block at a time, with a host copy of the text.
+mod blocks;
 /// Char gym example nodes.
-mod chargym;
+mod char;
 /// Chart gym example nodes.
-mod chartgym;
-mod cursorgym;
+mod chart;
+/// Cursor gym example nodes.
+mod cursor;
 /// Editor gym example nodes.
-mod editorgym;
+mod editor;
 /// Focus gym example nodes.
-mod focusgym;
+mod focus;
 /// Font gym example nodes.
-mod fontgym;
+mod font;
 /// Frame gym example nodes.
-mod framegym;
+mod frame;
 /// Image viewer example nodes.
 mod imgview;
 /// Intervals example nodes.
 mod intervals;
 /// List gym example nodes.
-mod listgym;
-mod motiongym;
+mod list;
+/// Interactive Markdown and controlled streaming fixtures.
+mod markdown;
+/// Motion gym example nodes.
+mod motion;
 /// Pager example nodes.
 mod pager;
-/// Stylegym example nodes.
-mod stylegym;
+/// Shared viewport controls and launcher footer.
+mod shell;
+/// Style gym example nodes.
+mod style;
+/// Keyed table navigation and rectangle selection.
+mod table;
 /// Terminal gym example nodes.
-mod termgym;
+mod term;
 /// Text gym example nodes.
-mod textgym;
+mod text;
 /// Widget editor example nodes.
 mod widget_editor;
 
@@ -99,7 +110,9 @@ canopy.keymap({
 /// script installs first.
 #[must_use]
 fn demo_canopy() -> CanopyBuilder {
-    CanopyBuilder::new().configure(Root::register)
+    CanopyBuilder::new()
+        .configure(Root::register)
+        .configure(DemoShell::register)
 }
 
 /// Install `app` under a root with the demo shell, as the builder's assembly.
@@ -110,59 +123,6 @@ fn install<T: Widget + 'static>(builder: CanopyBuilder, app: T, inspector: bool)
             .install(cnpy, DemoShell::new(app))?;
         Ok(())
     })
-}
-
-/// Wrap a demo app in the shared footer bar every launcher demo carries.
-///
-/// The footer names the app and pins the standard help hint to the right edge.
-/// The app keeps the rest of the shell and its own layout; the shell only adds
-/// the row beneath it.
-struct DemoShell<T> {
-    /// The demo application, mounted on first mount.
-    app: Option<T>,
-    /// Status text shown on the left of the footer.
-    status: String,
-}
-
-impl<T: Widget + 'static> DemoShell<T> {
-    /// Construct a shell around one demo app.
-    fn new(app: T) -> Self {
-        Self {
-            status: app.name().to_string(),
-            app: Some(app),
-        }
-    }
-}
-
-impl<T: Widget + 'static> Widget for DemoShell<T> {
-    fn layout(&self) -> Layout {
-        Layout::fill().direction(Direction::Column)
-    }
-
-    fn on_mount(&mut self, c: &mut dyn Context) -> Result<()> {
-        let app = self
-            .app
-            .take()
-            .ok_or_else(|| Error::Internal("demo app missing".into()))?;
-        let app_node = c.add_child(c.node_id(), app)?;
-        c.set_layout_override(
-            app_node.into(),
-            LayoutOverride {
-                min_width: Some(None),
-                max_width: Some(None),
-                min_height: Some(None),
-                max_height: Some(None),
-                ..LayoutOverride::new().flex_horizontal(1).flex_vertical(1)
-            },
-        )?;
-        c.add_child(
-            c.node_id(),
-            StatusBar::new()
-                .with_left(Text::new(self.status.clone()))
-                .with_right(KeyHint::for_command(Root::call_toggle_help(), HELP_LABEL)),
-        )?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -207,7 +167,7 @@ struct Args {
     headless: bool,
 
     /// Serve live MCP automation over this Unix-domain socket.
-    #[clap(long, global = true)]
+    #[clap(long, global = true, conflicts_with = "headless")]
     mcp: Option<PathBuf>,
 
     /// The demo to run.
@@ -224,21 +184,23 @@ enum Demo {
         file: PathBuf,
     },
     /// Try custom text in every face, size, and setting of big text.
-    Biggym,
+    Big,
+    /// Edit Markdown a block at a time, in place in the rendered view.
+    Blocks,
     /// Browse the character and glyph rendering gym.
-    Chargym,
+    Char,
     /// Watch the chart primitives update live in every theme.
-    Chartgym,
+    Chart,
     /// Compare every cursor role, motion, and shape.
-    Cursorgym,
+    Cursor,
     /// Drive the experimental editor widget.
-    Editorgym,
+    Editor,
     /// Explore focus traversal across a node grid.
-    Focusgym,
+    Focus,
     /// Render large text with the ASCII font engine.
-    Fontgym,
+    Font,
     /// Explore frames, scrolling, and canvases.
-    Framegym,
+    Frame,
     /// View an image in the terminal.
     Imgview {
         /// Image to display.
@@ -247,20 +209,24 @@ enum Demo {
     /// Watch periodic poll callbacks drive a list.
     Intervals,
     /// Explore the list widget.
-    Listgym,
+    List,
+    /// Read Markdown, inspect cards, and publish controlled stream chunks.
+    Markdown,
     /// Watch colors change over time.
-    Motiongym,
+    Motion,
     /// Page through a text file.
     Pager {
         /// File to page.
         file: PathBuf,
     },
     /// Explore themes and render effects.
-    Stylegym,
+    Style,
+    /// Inspect a keyed table with two-axis navigation and exact copying.
+    Table,
     /// Run a shell inside the terminal widget.
-    Termgym,
+    Term,
     /// Explore text wrapping and tab expansion.
-    Textgym,
+    Text,
 }
 
 /// Run one demo, interactively or under MCP automation.
@@ -278,61 +244,58 @@ fn main() -> StdResult<ExitCode, Box<dyn StdError>> {
             options: args.demo.run_options()?,
         }
     };
-    let demo = args.demo;
-    let inspector = args.inspector;
-    let factory = AppFactory::new(
-        AppMetadata {
-            app: "gyms".into(),
-            reset: ResetPolicy::Isolated,
-        },
-        move || demo.build(inspector).map_err(McpError::app),
-    );
-    Ok(launch(factory, mode)?)
+    Ok(launch(args.demo.factory(args.inspector), mode)?)
 }
 
 impl Demo {
+    /// Return the factory that builds the demo for each run, with the
+    /// inspector when `inspector` is set.
+    fn factory(self, inspector: bool) -> AppFactory {
+        AppFactory::new(
+            AppMetadata {
+                app: "gyms".into(),
+                reset: ResetPolicy::Isolated,
+            },
+            move || self.build(inspector).map_err(McpError::app),
+        )
+    }
+
     /// Queue the demo's API registration and binding setup.
     fn configure(&self, builder: CanopyBuilder) -> CanopyBuilder {
         match self {
             Self::Cedit { .. } => widget_editor::binding_setup(
                 builder.configure(widget_editor::WidgetEditor::register),
             ),
-            Self::Biggym => biggym::binding_setup(builder.configure(biggym::BigGym::register)),
-            Self::Chargym => chargym::binding_setup(builder.configure(chargym::CharGym::register)),
-            Self::Chartgym => {
-                chartgym::binding_setup(builder.configure(chartgym::ChartGym::register))
-            }
-            Self::Cursorgym => cursorgym::binding_setup(builder),
-            Self::Editorgym => {
-                editorgym::binding_setup(builder.configure(editorgym::EditorGym::register))
-            }
-            Self::Focusgym => {
-                focusgym::binding_setup(builder.configure(focusgym::FocusGym::register))
-            }
-            Self::Fontgym => fontgym::binding_setup(builder),
-            Self::Framegym => {
-                framegym::binding_setup(builder.configure(framegym::FrameGym::register))
-            }
-            Self::Imgview { .. } => imgview::binding_setup(builder.configure(ImageView::register)),
+            Self::Big => big::binding_setup(builder.configure(big::BigGym::register)),
+            Self::Blocks => blocks::binding_setup(builder.configure(blocks::BlocksGym::register)),
+            Self::Char => char::binding_setup(builder),
+            Self::Chart => chart::binding_setup(builder.configure(chart::ChartGym::register)),
+            Self::Cursor => cursor::binding_setup(builder),
+            Self::Editor => editor::binding_setup(builder.configure(editor::EditorGym::register)),
+            Self::Focus => focus::binding_setup(builder.configure(focus::FocusGym::register)),
+            Self::Font => font::binding_setup(builder.configure(font::FontGym::register)),
+            Self::Frame => frame::binding_setup(builder.configure(frame::FrameGym::register)),
+            Self::Imgview { .. } => imgview::binding_setup(builder),
             Self::Intervals => {
                 intervals::binding_setup(builder.configure(intervals::Intervals::register))
             }
-            Self::Listgym => listgym::binding_setup(builder.configure(listgym::ListGym::register)),
-            Self::Motiongym => motiongym::binding_setup(builder),
-            Self::Pager { .. } => pager::binding_setup(builder.configure(pager::Pager::register)),
-            Self::Stylegym => {
-                stylegym::binding_setup(builder.configure(stylegym::Stylegym::register))
+            Self::List => list::binding_setup(builder.configure(list::ListGym::register)),
+            Self::Markdown => {
+                markdown::binding_setup(builder.configure(markdown::MarkdownGym::register))
             }
-            Self::Termgym => termgym::binding_setup(builder.configure(termgym::TermGym::register)),
-            Self::Textgym => textgym::binding_setup(builder),
+            Self::Motion => motion::binding_setup(builder),
+            Self::Pager { .. } => pager::binding_setup(builder),
+            Self::Style => style::binding_setup(builder.configure(style::Stylegym::register)),
+            Self::Table => table::binding_setup(builder.configure(table::TableGym::register)),
+            Self::Term => term::binding_setup(builder.configure(term::TermGym::register)),
+            Self::Text => text::binding_setup(builder),
         }
     }
 
     /// Build the demo application: its registration, bindings, and root.
     fn build(&self, inspector: bool) -> Result<Canopy> {
         let builder = self.configure(demo_canopy());
-        let read =
-            |file: &PathBuf| fs::read_to_string(file).map_err(|error| Error::App(Box::new(error)));
+        let read = |file: &PathBuf| fs::read_to_string(file).map_err(Error::app);
         let builder = match self {
             Self::Cedit { file } => install(
                 builder,
@@ -343,22 +306,29 @@ impl Demo {
                 ),
                 inspector,
             ),
-            Self::Biggym => install(builder, biggym::BigGym::new(), inspector),
-            Self::Chargym => install(builder, chargym::CharGym::new(), inspector),
-            Self::Chartgym => install(builder, chartgym::ChartGym::new(), inspector),
-            Self::Cursorgym => install(builder, cursorgym::CursorGym::new(), inspector),
-            Self::Editorgym => install(builder, editorgym::EditorGym::new(), inspector),
-            Self::Focusgym => install(builder, focusgym::FocusGym::new(), inspector),
-            Self::Fontgym => install(builder, fontgym::FontGym::new(), inspector),
-            Self::Framegym => install(builder, framegym::FrameGym::new(), inspector),
-            Self::Imgview { file } => install(builder, ImageView::from_path(file)?, inspector),
+            Self::Big => install(builder, big::BigGym::new(), inspector),
+            Self::Blocks => install(builder, blocks::BlocksGym::new(), inspector),
+            Self::Char => install(builder, char::CharGym::new(), inspector),
+            Self::Chart => install(builder, chart::ChartGym::new(), inspector),
+            Self::Cursor => install(builder, cursor::CursorGym::new(), inspector),
+            Self::Editor => install(builder, editor::EditorGym::new(), inspector),
+            Self::Focus => install(builder, focus::FocusGym::new(), inspector),
+            Self::Font => install(builder, font::FontGym::new(), inspector),
+            Self::Frame => install(builder, frame::FrameGym::new(), inspector),
+            Self::Imgview { file } => install(
+                builder,
+                imgview::ImgGym::new(ImageView::from_path(file)?),
+                inspector,
+            ),
             Self::Intervals => install(builder, intervals::Intervals::new(), inspector),
-            Self::Listgym => install(builder, listgym::ListGym::new(), inspector),
-            Self::Motiongym => install(builder, motiongym::MotionGym::new(), inspector),
+            Self::List => install(builder, list::ListGym::new(), inspector),
+            Self::Markdown => install(builder, markdown::MarkdownGym::new(), inspector),
+            Self::Motion => install(builder, motion::MotionGym::new(), inspector),
             Self::Pager { file } => install(builder, pager::Pager::new(&read(file)?), inspector),
-            Self::Stylegym => install(builder, stylegym::Stylegym::new(), inspector),
-            Self::Termgym => install(builder, termgym::TermGym::new(), inspector),
-            Self::Textgym => install(builder, textgym::TextGym::new(), inspector),
+            Self::Style => install(builder, style::Stylegym::new(), inspector),
+            Self::Table => install(builder, table::TableGym::new(), inspector),
+            Self::Term => install(builder, term::TermGym::new(), inspector),
+            Self::Text => install(builder, text::TextGym::new(), inspector),
         };
         builder.build()
     }
@@ -368,7 +338,7 @@ impl Demo {
     /// The terminal gym routes Ctrl+C to its shell, with an emergency exit.
     fn run_options(&self) -> Result<RunOptions> {
         Ok(match self {
-            Self::Termgym => RunOptions {
+            Self::Term => RunOptions {
                 interrupt_policy: InterruptPolicy::RouteToApplication,
                 emergency_exit: Some(Key::parse_spec("Ctrl+Alt+q")?),
                 ..RunOptions::default()

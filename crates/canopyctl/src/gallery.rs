@@ -20,11 +20,15 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use canopy::render::ScreenCapture;
 use canopy_mcp::{ScreenSize, SuiteConfig, plan_suite};
-use canopy_widgets::screenshot::{Screenshot, ScreenshotOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{config::GallerySettings, parse_screen, session::Session};
+use crate::{
+    config::GallerySettings,
+    parse_screen,
+    screenshot::{Screenshot, ScreenshotOptions},
+    session::Session,
+};
 
 /// The viewer page. The manifest takes the place of [`PLACEHOLDER`].
 const VIEWER: &str = include_str!("gallery.html");
@@ -65,10 +69,24 @@ struct Manifest {
     sizes: Vec<String>,
     /// Pages, in script and shot order.
     pages: Vec<Page>,
+    /// One section for each script, in script order.
+    #[serde(default)]
+    sections: Vec<Section>,
     /// Script runs that failed.
     failures: Vec<Failure>,
     /// Characters that the screenshot font lacks, in every image.
     missing_glyphs: Vec<char>,
+}
+
+/// One section of the viewer: the pages of one script.
+#[derive(Serialize, Deserialize)]
+struct Section {
+    /// Script, relative to the suite.
+    script: String,
+    /// Heading, from the script's file name.
+    title: String,
+    /// What the script shows, from its leading comment.
+    summary: Option<String>,
 }
 
 /// One page: the images of one shot at each size.
@@ -138,9 +156,22 @@ impl Run {
         });
     }
 
-    /// Draw one shot of a script at a size, and file it under its page.
+    /// Draw one shot of a script at a size, and file it under its page. A
+    /// shot that fails adds no page.
     fn add(&mut self, script: &str, size: &str, shot: &Shot) -> Result<(), String> {
         check_id(&shot.id)?;
+        if let Some(page) = self.index.get(&shot.id).map(|at| &self.pages[*at])
+            && (page.script != script || page.shots.iter().any(|image| image.size == size))
+        {
+            return Err(format!("shot ID `{}` repeats", shot.id));
+        }
+        let png = self
+            .shooter
+            .png(&shot.capture)
+            .map_err(|error| format!("shot `{}`: {error}", shot.id))?;
+        let file = format!("{}-{size}.png", shot.id);
+        fs::write(self.staging.join(&file), png.data)
+            .map_err(|error| format!("write {file}: {error}"))?;
         let at = *self.index.entry(shot.id.clone()).or_insert_with(|| {
             self.pages.push(Page {
                 id: shot.id.clone(),
@@ -151,18 +182,7 @@ impl Run {
             });
             self.pages.len() - 1
         });
-        let page = &mut self.pages[at];
-        if page.script != script || page.shots.iter().any(|image| image.size == size) {
-            return Err(format!("shot ID `{}` repeats", shot.id));
-        }
-        let png = self
-            .shooter
-            .png(&shot.capture)
-            .map_err(|error| format!("shot `{}`: {error}", shot.id))?;
-        let file = format!("{}-{size}.png", shot.id);
-        fs::write(self.staging.join(&file), png.data)
-            .map_err(|error| format!("write {file}: {error}"))?;
-        page.shots.push(Image {
+        self.pages[at].shots.push(Image {
             size: size.to_owned(),
             file,
             width: png.width,
@@ -187,9 +207,6 @@ pub async fn run(
     suite.scripts = scripts;
     suite.timeout_ms = settings.timeout_ms;
     let plan = plan_suite(&suite)?;
-    if plan.is_empty() {
-        bail!("no gallery scripts in {}", settings.suite.display());
-    }
     check_out(&settings.out)?;
     let staging = sibling(&settings.out, "staging")?;
     if staging.exists() {
@@ -222,12 +239,9 @@ pub async fn run(
             let started = Instant::now();
             let report = session.eval(request).await?;
             let elapsed = started.elapsed().as_millis();
-            let shots = if report.success {
-                shots(report.value).map_err(|error| format!("{error:#}"))
-            } else {
-                Err(report
-                    .error
-                    .map_or_else(|| "the script failed".to_owned(), |error| error.message))
+            let shots = match report.outcome {
+                Ok(value) => shots(value).map_err(|error| format!("{error:#}")),
+                Err(error) => Err(error.message),
             };
             let shots = match shots {
                 Ok(shots) => shots,
@@ -259,13 +273,14 @@ pub async fn run(
         scale: settings.scale,
         sizes: sizes.into_iter().map(|(label, _)| label).collect(),
         pages: run.pages,
+        sections: Vec::new(),
         failures: run.failures,
         missing_glyphs: Vec::new(),
     };
     if partial {
         keep_others(&settings.out, &staging, &ran, &mut manifest)?;
     }
-    finish(&mut manifest);
+    finish(&mut manifest, &settings.suite);
     let json = serde_json::to_string_pretty(&manifest)?;
     fs::write(staging.join(MANIFEST), &json).context("write the manifest")?;
     // JSON holds `<` only in strings, where the escape keeps any text, such
@@ -364,8 +379,25 @@ fn keep_others(
 }
 
 /// Derive the summaries of a manifest from its pages: the sizes that only
-/// kept pages have, and the characters that the font lacks.
-fn finish(manifest: &mut Manifest) {
+/// kept pages have, the characters that the font lacks, and one section for
+/// each script with pages or failures, read from the script in `suite`.
+fn finish(manifest: &mut Manifest, suite: &Path) {
+    let scripts = manifest
+        .pages
+        .iter()
+        .map(|page| &page.script)
+        .chain(manifest.failures.iter().map(|failure| &failure.script))
+        .collect::<BTreeSet<_>>();
+    manifest.sections = scripts
+        .into_iter()
+        .map(|script| Section {
+            script: script.clone(),
+            title: section_title(script),
+            summary: fs::read_to_string(suite.join(script))
+                .ok()
+                .and_then(|source| leading_comment(&source)),
+        })
+        .collect();
     let images = manifest.pages.iter().flat_map(|page| &page.shots);
     let mut missing = BTreeSet::new();
     for image in images {
@@ -377,12 +409,44 @@ fn finish(manifest: &mut Manifest) {
     manifest.missing_glyphs = missing.into_iter().collect();
 }
 
+/// Return the heading of a script: its file stem without an ordering prefix
+/// such as `10_`, with spaces for separators and a capital first letter.
+fn section_title(script: &str) -> String {
+    let stem = Path::new(script).file_stem().map_or_else(
+        || script.to_owned(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
+    let trimmed = stem.trim_start_matches(|c: char| c.is_ascii_digit());
+    let name = match trimmed.strip_prefix(['_', '-']) {
+        Some(rest) if trimmed.len() < stem.len() && !rest.is_empty() => rest,
+        _ => stem.as_str(),
+    };
+    let words = name.replace(['_', '-'], " ");
+    let mut chars = words.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+/// Return the leading `--` comment of a Luau script as one line, or `None`
+/// for a script that starts with code.
+fn leading_comment(source: &str) -> Option<String> {
+    let lines = source
+        .lines()
+        .map(str::trim)
+        .take_while(|line| line.starts_with("--") && !line.starts_with("--[["))
+        .map(|line| line.trim_start_matches('-').trim())
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    (!lines.is_empty()).then(|| lines.join(" "))
+}
+
 /// Read the shots of a script's return value. Luau returns an empty list as
 /// an empty table, which JSON shows as an object.
-fn shots(value: Option<Value>) -> Result<Vec<Shot>> {
+fn shots(value: Value) -> Result<Vec<Shot>> {
     match value {
-        Some(Value::Object(map)) if map.is_empty() => Ok(Vec::new()),
-        Some(value @ Value::Array(_)) => {
+        Value::Object(map) if map.is_empty() => Ok(Vec::new()),
+        value @ Value::Array(_) => {
             serde_json::from_value(value).context("the script returns malformed shots")
         }
         _ => bail!("the script returns no list of shots"),
@@ -452,14 +516,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sections_take_their_title_from_the_name_and_their_summary_from_the_comment() {
+        assert_eq!(section_title("10_home.luau"), "Home");
+        assert_eq!(section_title("notices.luau"), "Notices");
+        assert_eq!(section_title("40-git_view.luau"), "Git view");
+        assert_eq!(section_title("2024.luau"), "2024");
+        assert_eq!(
+            leading_comment("-- One line.\n-- Two lines.\nlocal x = 1\n-- later\n").as_deref(),
+            Some("One line. Two lines.")
+        );
+        assert_eq!(leading_comment("local x = 1\n"), None);
+    }
+
+    #[test]
     fn shots_read_lists_and_reject_other_values() {
-        assert!(shots(Some(json!({}))).expect("empty").is_empty());
+        assert!(shots(json!({})).expect("empty").is_empty());
         let capture = json!({ "width": 1, "height": 1, "styles": [], "rows": [[]] });
-        let read = shots(Some(json!([{ "id": "a", "capture": capture }]))).expect("one");
+        let read = shots(json!([{ "id": "a", "capture": capture }])).expect("one");
         assert_eq!(read[0].id, "a");
         assert!(read[0].title.is_none());
-        assert!(shots(None).is_err());
-        assert!(shots(Some(json!("text"))).is_err());
+        assert!(shots(Value::Null).is_err());
+        assert!(shots(json!("text")).is_err());
         assert!(check_id("landing-page_2").is_ok());
         assert!(check_id("../up").is_err());
         assert!(check_id("").is_err());
@@ -475,6 +552,23 @@ mod tests {
             .collect();
         assert_eq!(labels, ["80x24", "120x36"]);
         assert!(sizes(&["80".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn a_failed_shot_adds_no_page() -> Result<()> {
+        let staging = tempdir()?;
+        let mut run = Run {
+            shooter: Screenshot::new(ScreenshotOptions::default())?,
+            staging: staging.path().join("missing"),
+            pages: Vec::new(),
+            index: HashMap::new(),
+            failures: Vec::new(),
+        };
+        let capture = json!({ "width": 1, "height": 1, "styles": [], "rows": [[]] });
+        let read = shots(json!([{ "id": "a", "capture": capture }]))?;
+        assert!(run.add("a.luau", "80x24", &read[0]).is_err());
+        assert!(run.pages.is_empty());
+        Ok(())
     }
 
     #[test]

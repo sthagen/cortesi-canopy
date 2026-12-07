@@ -7,6 +7,7 @@ use canopy::{
     input::key,
     render::Render,
     style::roles,
+    text,
 };
 
 use super::widget::{Editor, prompt_text};
@@ -36,33 +37,59 @@ pub enum SearchDirection {
     Backward,
 }
 
+/// Where the matches of a search come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Source {
+    /// No search.
+    None,
+    /// A literal query, which an edit searches again.
+    Query {
+        /// The query text.
+        text: String,
+        /// The direction of the search.
+        direction: SearchDirection,
+        /// Whether matching ignores ASCII case.
+        ignore_case: bool,
+    },
+    /// Matches that the host installed, which an edit drops.
+    Installed,
+}
+
 /// Search state and cached matches.
 #[derive(Debug, Clone)]
 pub struct SearchState {
-    /// Current search query.
-    query: String,
-    /// Direction of the current search.
-    direction: SearchDirection,
+    /// Where the matches come from.
+    source: Source,
     /// Cached match ranges.
     matches: Vec<TextRange>,
     /// Current match index.
     current: Option<usize>,
     /// Buffer revision that matches were computed for.
     revision: u64,
-    /// Whether matching ignores ASCII case.
-    ignore_case: bool,
 }
 
 impl SearchState {
     /// Construct an empty search state.
     pub fn new() -> Self {
         Self {
-            query: String::new(),
-            direction: SearchDirection::Forward,
+            source: Source::None,
             matches: Vec::new(),
             current: None,
             revision: 0,
-            ignore_case: false,
+        }
+    }
+
+    /// Return where the matches come from.
+    #[cfg(test)]
+    pub(super) fn source(&self) -> &Source {
+        &self.source
+    }
+
+    /// Return the direction of the search: forward without a query.
+    fn direction(&self) -> SearchDirection {
+        match self.source {
+            Source::Query { direction, .. } => direction,
+            Source::None | Source::Installed => SearchDirection::Forward,
         }
     }
 
@@ -73,9 +100,11 @@ impl SearchState {
         query: impl Into<String>,
         direction: SearchDirection,
     ) {
-        self.query = query.into();
-        self.direction = direction;
-        self.ignore_case = false;
+        self.source = Source::Query {
+            text: query.into(),
+            direction,
+            ignore_case: false,
+        };
         self.recompute(buffer);
         self.current = if self.matches.is_empty() {
             None
@@ -97,18 +126,14 @@ impl SearchState {
         query: impl Into<String>,
         from: TextPosition,
     ) {
-        self.query = query.into();
-        self.direction = SearchDirection::Forward;
-        self.ignore_case = !self.query.chars().any(char::is_uppercase);
+        let text = query.into();
+        self.source = Source::Query {
+            ignore_case: !text.chars().any(char::is_uppercase),
+            text,
+            direction: SearchDirection::Forward,
+        };
         self.recompute(buffer);
-        self.current = (!self.matches.is_empty()).then(|| {
-            self.matches
-                .iter()
-                .position(|range| {
-                    (range.start.line, range.start.column) >= (from.line, from.column)
-                })
-                .unwrap_or(0)
-        });
+        self.current = self.first_at_or_after(from);
     }
 
     /// Install precomputed match ranges, making the first match at or after
@@ -116,10 +141,9 @@ impl SearchState {
     ///
     /// The ranges must arrive in ascending order without spanning lines, the
     /// way [`find_matches`] produces them, because the per-line renderer
-    /// locates one line's slice by partition points. The query stays empty:
-    /// the buffer is read-only under an installed set, and a new buffer
-    /// replaces the search state outright, so no recompute can clobber these
-    /// ranges. When no match follows `from`, the search wraps to the first.
+    /// locates one line's slice by partition points. An edit drops installed
+    /// matches, since no query can find them again. When no match follows
+    /// `from`, the search wraps to the first.
     pub fn set_matches(
         &mut self,
         buffer: &TextBuffer,
@@ -127,25 +151,15 @@ impl SearchState {
         from: TextPosition,
     ) {
         debug_assert!(
-            matches.windows(2).all(|pair| {
-                (pair[0].start.line, pair[0].start.column)
-                    <= (pair[1].start.line, pair[1].start.column)
-            }),
+            matches
+                .windows(2)
+                .all(|pair| pair[0].start <= pair[1].start),
             "installed matches must arrive in ascending order"
         );
-        self.query.clear();
-        self.direction = SearchDirection::Forward;
-        self.ignore_case = false;
+        self.source = Source::Installed;
         self.matches = matches;
         self.revision = buffer.revision();
-        self.current = (!self.matches.is_empty()).then(|| {
-            self.matches
-                .iter()
-                .position(|range| {
-                    (range.start.line, range.start.column) >= (from.line, from.column)
-                })
-                .unwrap_or(0)
-        });
+        self.current = self.first_at_or_after(from);
     }
 
     /// Return the number of matches.
@@ -163,34 +177,30 @@ impl SearchState {
         self.current
     }
 
-    /// Update match cache if the buffer changed.
+    /// Make match `index` current, or none.
+    pub fn set_current(&mut self, index: Option<usize>) {
+        self.current = index.filter(|&index| index < self.matches.len());
+    }
+
+    /// Update match cache if the buffer changed: search a query again, and
+    /// drop installed matches.
     pub fn update(&mut self, buffer: &TextBuffer) {
-        if self.query.is_empty() {
-            // Without a query there is nothing to recompute. An installed
-            // match set pins its revision, so a matching revision keeps it;
-            // only a changed buffer drops it. Clearing an already empty set
-            // is a no-op either way, so no existing flow changes behavior.
-            if self.revision != buffer.revision() {
-                self.matches.clear();
-                self.current = None;
-            }
+        if self.revision == buffer.revision() {
             return;
         }
-        if self.revision != buffer.revision() {
-            let current_range = self.current.and_then(|idx| self.matches.get(idx).copied());
-            self.recompute(buffer);
-            if let Some(range) = current_range {
-                self.current = self
-                    .matches
-                    .iter()
-                    .position(|candidate| *candidate == range)
-                    .or({
-                        if self.matches.is_empty() {
-                            None
-                        } else {
-                            Some(0)
-                        }
-                    });
+        match self.source {
+            Source::None => {}
+            Source::Installed => *self = Self::new(),
+            Source::Query { .. } => {
+                let current_range = self.current_match();
+                self.recompute(buffer);
+                if let Some(range) = current_range {
+                    self.current = self
+                        .matches
+                        .iter()
+                        .position(|candidate| *candidate == range)
+                        .or((!self.matches.is_empty()).then_some(0));
+                }
             }
         }
     }
@@ -220,13 +230,10 @@ impl SearchState {
         if self.matches.is_empty() {
             return None;
         }
-        let direction = if reverse {
-            match self.direction {
-                SearchDirection::Forward => SearchDirection::Backward,
-                SearchDirection::Backward => SearchDirection::Forward,
-            }
-        } else {
-            self.direction
+        let direction = match (self.direction(), reverse) {
+            (direction, false) => direction,
+            (SearchDirection::Forward, true) => SearchDirection::Backward,
+            (SearchDirection::Backward, true) => SearchDirection::Forward,
         };
 
         let current = self.current.unwrap_or(0);
@@ -240,33 +247,69 @@ impl SearchState {
         self.matches.get(next).map(|range| range.start)
     }
 
+    /// Make the next match from `from` current and return it, as Vim's `n`
+    /// finds it: the first match that starts after `from` in the direction
+    /// of the search, or the opposite direction with `reverse`. The search
+    /// wraps around the ends of the text.
+    pub fn next_from(
+        &mut self,
+        buffer: &TextBuffer,
+        from: TextPosition,
+        reverse: bool,
+    ) -> Option<TextRange> {
+        self.update(buffer);
+        let count = self.matches.len();
+        if count == 0 {
+            return None;
+        }
+        let forward = (self.direction() == SearchDirection::Forward) != reverse;
+        let index = if forward {
+            let after = self.matches.partition_point(|range| range.start <= from);
+            if after < count { after } else { 0 }
+        } else {
+            self.matches
+                .partition_point(|range| range.start < from)
+                .checked_sub(1)
+                .unwrap_or(count - 1)
+        };
+        self.current = Some(index);
+        self.matches.get(index).copied()
+    }
+
+    /// Return the index of the first match at or after `from`, wrapping to
+    /// the first match when none follows.
+    fn first_at_or_after(&self, from: TextPosition) -> Option<usize> {
+        (!self.matches.is_empty()).then(|| {
+            self.matches
+                .iter()
+                .position(|range| range.start >= from)
+                .unwrap_or(0)
+        })
+    }
+
     /// Recompute match cache for the current query.
     fn recompute(&mut self, buffer: &TextBuffer) {
-        self.matches = find_matches_in(
-            buffer,
-            &self.query,
-            TextPosition::new(0, 0),
-            self.ignore_case,
-        );
+        if let Source::Query {
+            text, ignore_case, ..
+        } = &self.source
+        {
+            self.matches = find_matches_in(buffer, text, TextPosition::new(0, 0), *ignore_case);
+        }
         self.revision = buffer.revision();
     }
 }
 
 /// Find text matches for a query within the buffer.
 pub fn find_matches(buffer: &TextBuffer, query: &str) -> Vec<TextRange> {
-    find_matches_from(buffer, query, TextPosition::new(0, 0))
+    find_matches_in(buffer, query, TextPosition::new(0, 0), false)
 }
 
-/// Find matches entirely within the suffix beginning at a character position.
-fn find_matches_from(buffer: &TextBuffer, query: &str, start: TextPosition) -> Vec<TextRange> {
-    find_matches_in(buffer, query, start, false)
-}
-
-/// Find matches within the suffix beginning at a character position,
-/// optionally ignoring ASCII case.
+/// Find matches entirely within the suffix beginning at a character
+/// position, optionally ignoring ASCII case.
 ///
 /// ASCII case folding keeps every byte offset, so match columns index the
-/// original text.
+/// original text. A match starts and ends on grapheme boundaries, as in Vim,
+/// so `e` does not match the `e` of an `e` with a combining accent.
 fn find_matches_in(
     buffer: &TextBuffer,
     query: &str,
@@ -297,9 +340,20 @@ fn find_matches_in(
         } else {
             0
         };
+        let boundaries = grapheme_boundaries(&line);
+        let on_boundary = |byte: usize| {
+            boundaries
+                .as_ref()
+                .is_none_or(|bytes| bytes.binary_search(&byte).is_ok())
+        };
         while let Some(found) = line[offset..].find(query) {
             let byte_start = offset.saturating_add(found);
             let byte_end = byte_start.saturating_add(query.len());
+            if !(on_boundary(byte_start) && on_boundary(byte_end)) {
+                // The match splits a grapheme: look again from the next char.
+                offset = byte_start + line[byte_start..].chars().next().map_or(1, char::len_utf8);
+                continue;
+            }
             let start_col = line[..byte_start].chars().count();
             let end_col = line[..byte_end].chars().count();
             out.push(TextRange::new(
@@ -312,80 +366,15 @@ fn find_matches_in(
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn search_finds_matches() {
-        let buffer = TextBuffer::new("hello\nworld hello");
-        let matches = find_matches(&buffer, "hello");
-        assert_eq!(matches.len(), 2);
-        assert_eq!(matches[0].start.line, 0);
-        assert_eq!(matches[1].start.line, 1);
+/// Return the byte offsets of the grapheme boundaries of `line`, both ends
+/// included, or `None` for ASCII, where every byte is a boundary.
+fn grapheme_boundaries(line: &str) -> Option<Vec<usize>> {
+    if line.is_ascii() {
+        return None;
     }
-
-    #[test]
-    fn search_moves_forward_and_backward() {
-        let buffer = TextBuffer::new("alpha beta alpha");
-        let mut state = SearchState::new();
-        state.set_query(&buffer, "alpha", SearchDirection::Forward);
-        let first = state.current_match().unwrap().start;
-        let second = state.move_next(&buffer, false).unwrap();
-        assert_ne!(first, second);
-        let back = state.move_next(&buffer, true).unwrap();
-        assert_eq!(back, first);
-    }
-
-    #[test]
-    fn installed_matches_make_the_first_match_at_or_after_from_current() {
-        let buffer = TextBuffer::new("one two one");
-        let ranges = find_matches(&buffer, "one");
-        assert_eq!(ranges.len(), 2);
-        let mut state = SearchState::new();
-        state.set_matches(&buffer, ranges.clone(), TextPosition::new(0, 4));
-        assert_eq!(state.match_count(), 2);
-        assert_eq!(state.current_index(), Some(1));
-        assert_eq!(state.current_match(), Some(ranges[1]));
-    }
-
-    #[test]
-    fn installed_matches_wrap_and_survive_navigation() {
-        let buffer = TextBuffer::new("one two one");
-        let ranges = find_matches(&buffer, "one");
-        let mut state = SearchState::new();
-        state.set_matches(&buffer, ranges.clone(), TextPosition::new(0, 99));
-        assert_eq!(state.current_match(), Some(ranges[0]));
-        // The buffer did not change, so navigation keeps the installed set
-        // instead of recomputing a literal query.
-        state.move_next(&buffer, false);
-        assert_eq!(state.current_match(), Some(ranges[1]));
-        state.move_next(&buffer, false);
-        assert_eq!(state.current_match(), Some(ranges[0]));
-    }
-
-    #[test]
-    fn suffix_search_starts_before_nonoverlapping_match_collection() {
-        let buffer = TextBuffer::new("ééé");
-        assert_eq!(
-            find_matches_from(&buffer, "éé", TextPosition::new(0, 1)),
-            [TextRange::new(
-                TextPosition::new(0, 1),
-                TextPosition::new(0, 3)
-            )]
-        );
-        assert!(find_matches_from(&buffer, "é", TextPosition::new(0, 99)).is_empty());
-        assert!(find_matches_from(&buffer, "é", TextPosition::new(1, 0)).is_empty());
-        assert!(find_matches(&buffer, "").is_empty());
-    }
-
-    #[test]
-    fn crlf_and_lf_have_equivalent_search_matches() {
-        let lf = TextBuffer::new("ab\nab\n");
-        let crlf = TextBuffer::new("ab\r\nab\r\n");
-        assert_eq!(find_matches(&lf, "ab"), find_matches(&crlf, "ab"));
-        assert!(find_matches(&crlf, "\r").is_empty());
-    }
+    let mut bytes: Vec<usize> = text::grapheme_indices(line).map(|(byte, _)| byte).collect();
+    bytes.push(line.len());
+    Some(bytes)
 }
 
 /// Prompt modes for search and replace interactions.
@@ -420,8 +409,6 @@ pub(super) enum PromptState {
         matches: Vec<TextRange>,
         /// Current match index.
         index: usize,
-        /// Whether to replace all remaining matches.
-        replace_all: bool,
     },
 }
 
@@ -490,7 +477,7 @@ impl Editor {
     /// Run one classified prompt command.
     pub(super) fn execute_prompt(&mut self, command: PromptCommand, ctx: &mut dyn Context) {
         match command {
-            PromptCommand::Cancel => self.prompt = None,
+            PromptCommand::Cancel => self.close_prompt(),
             PromptCommand::Backspace => {
                 if let Some(field) = self.prompt.as_mut().and_then(Self::prompt_edit_field) {
                     let _ = field.pop();
@@ -512,12 +499,13 @@ impl Editor {
             return;
         };
         match prompt {
+            // An empty query clears the search, as `Editor::search` does.
+            PromptState::Search { query, .. } if query.is_empty() => {
+                self.search = SearchState::new();
+            }
             PromptState::Search { direction, query } => {
                 self.search.set_query(&self.buffer, query, direction);
-                if let Some(pos) = self.search.current_match().map(|range| range.start) {
-                    self.buffer.set_cursor(pos);
-                    self.ensure_cursor_visible(ctx);
-                }
+                self.jump_to_match(ctx, false);
             }
             PromptState::ReplaceQuery { query } => {
                 self.prompt = Some(PromptState::ReplaceWith {
@@ -532,7 +520,6 @@ impl Editor {
                     replacement,
                     matches,
                     index: 0,
-                    replace_all: false,
                 });
             }
             prompt => self.prompt = Some(prompt),
@@ -544,7 +531,7 @@ impl Editor {
         if self.config.interaction.read_only()
             && matches!(self.prompt, Some(PromptState::ReplaceConfirm { .. }))
         {
-            self.prompt = None;
+            self.close_prompt();
             return;
         }
         let Some(PromptState::ReplaceConfirm {
@@ -552,7 +539,6 @@ impl Editor {
             replacement,
             matches,
             index,
-            replace_all,
         }) = self.prompt.as_mut()
         else {
             return;
@@ -576,41 +562,29 @@ impl Editor {
                 *index = index.saturating_add(1);
             }
             'a' => {
-                *replace_all = true;
+                // Replace every remaining match, and close.
+                let query = query.clone();
+                let replacement = replacement.clone();
+                let mut matches = mem::take(matches);
+                let mut index = *index;
+                while let Some(range) = matches.get(index).copied() {
+                    matches = self.replace_match(&query, &replacement, range, ctx);
+                    index = 0;
+                }
+                self.close_prompt();
+                return;
             }
             'q' => {
-                self.prompt = None;
+                self.close_prompt();
                 return;
             }
             _ => {}
         }
 
-        let Some(PromptState::ReplaceConfirm {
-            query,
-            replacement,
-            matches,
-            index,
-            replace_all,
-        }) = self.prompt.as_mut()
-        else {
-            return;
-        };
-
-        if *replace_all {
-            let query = query.clone();
-            let replacement = replacement.clone();
-            let mut matches = mem::take(matches);
-            let mut index = *index;
-            while let Some(range) = matches.get(index).copied() {
-                matches = self.replace_match(&query, &replacement, range, ctx);
-                index = 0;
-            }
-            self.prompt = None;
-            return;
-        }
-
-        if *index >= matches.len() {
-            self.prompt = None;
+        if let Some(PromptState::ReplaceConfirm { matches, index, .. }) = &self.prompt
+            && *index >= matches.len()
+        {
+            self.close_prompt();
         }
     }
 
@@ -626,7 +600,7 @@ impl Editor {
             .set_selection(Selection::new(range.start, range.end));
         self.handle_insert_text(replacement);
         self.ensure_cursor_visible(ctx);
-        find_matches_from(&self.buffer, query, self.buffer.cursor())
+        find_matches_in(&self.buffer, query, self.buffer.cursor(), false)
     }
 
     /// Render the search/replace prompt overlay.
@@ -642,5 +616,155 @@ impl Editor {
         let y = origin.y.saturating_add(view_rect.h.saturating_sub(1));
         let line = Line::new(origin.x, y, view_rect.w);
         r.text(roles::PROMPT, line, &prompt_text(prompt))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_match_never_splits_a_grapheme() {
+        let buffer = TextBuffer::new("e\u{301}x ex e");
+        let starts: Vec<usize> = find_matches(&buffer, "e")
+            .iter()
+            .map(|range| range.start.column)
+            .collect();
+        assert_eq!(starts, [4, 7]);
+        assert_eq!(find_matches(&buffer, "e\u{301}").len(), 1);
+        assert!(find_matches(&buffer, "\u{301}").is_empty());
+        assert_eq!(find_matches(&buffer, "x").len(), 2);
+    }
+
+    #[test]
+    fn search_finds_matches() {
+        let buffer = TextBuffer::new("hello\nworld hello");
+        let matches = find_matches(&buffer, "hello");
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].start.line, 0);
+        assert_eq!(matches[1].start.line, 1);
+    }
+
+    #[test]
+    fn next_from_finds_the_match_after_a_position_and_wraps() {
+        let buffer = TextBuffer::new("ab ab\nab");
+        let at = |line, column| TextPosition::new(line, column);
+        let mut state = SearchState::new();
+        state.set_query(&buffer, "ab", SearchDirection::Forward);
+        let start = |state: &mut SearchState, from, reverse| {
+            state
+                .next_from(&buffer, from, reverse)
+                .map(|range| range.start)
+        };
+        assert_eq!(start(&mut state, at(0, 0), false), Some(at(0, 3)));
+        assert_eq!(state.current_index(), Some(1));
+        assert_eq!(start(&mut state, at(0, 1), false), Some(at(0, 3)));
+        assert_eq!(start(&mut state, at(1, 0), false), Some(at(0, 0)));
+        assert_eq!(start(&mut state, at(0, 3), true), Some(at(0, 0)));
+        assert_eq!(start(&mut state, at(0, 0), true), Some(at(1, 0)));
+        assert_eq!(start(&mut state, at(0, 4), true), Some(at(0, 3)));
+
+        state.set_query(&buffer, "ab", SearchDirection::Backward);
+        assert_eq!(start(&mut state, at(0, 3), false), Some(at(0, 0)));
+        assert_eq!(start(&mut state, at(0, 3), true), Some(at(1, 0)));
+
+        state.set_query(&buffer, "zz", SearchDirection::Forward);
+        assert_eq!(start(&mut state, at(0, 0), false), None);
+    }
+
+    #[test]
+    fn search_moves_forward_and_backward() {
+        let buffer = TextBuffer::new("alpha beta alpha");
+        let mut state = SearchState::new();
+        state.set_query(&buffer, "alpha", SearchDirection::Forward);
+        let first = state.current_match().unwrap().start;
+        let second = state.move_next(&buffer, false).unwrap();
+        assert_ne!(first, second);
+        let back = state.move_next(&buffer, true).unwrap();
+        assert_eq!(back, first);
+    }
+
+    #[test]
+    fn installed_matches_make_the_first_match_at_or_after_from_current() {
+        let buffer = TextBuffer::new("one two one");
+        let ranges = find_matches(&buffer, "one");
+        assert_eq!(ranges.len(), 2);
+        let mut state = SearchState::new();
+        state.set_matches(&buffer, ranges.clone(), TextPosition::new(0, 4));
+        assert_eq!(state.match_count(), 2);
+        assert_eq!(state.current_index(), Some(1));
+        assert_eq!(state.current_match(), Some(ranges[1]));
+    }
+
+    #[test]
+    fn installed_matches_wrap_and_survive_navigation() {
+        let buffer = TextBuffer::new("one two one");
+        let ranges = find_matches(&buffer, "one");
+        let mut state = SearchState::new();
+        state.set_matches(&buffer, ranges.clone(), TextPosition::new(0, 99));
+        assert_eq!(state.current_match(), Some(ranges[0]));
+        // The buffer did not change, so navigation keeps the installed set
+        // instead of recomputing a literal query.
+        state.move_next(&buffer, false);
+        assert_eq!(state.current_match(), Some(ranges[1]));
+        state.move_next(&buffer, false);
+        assert_eq!(state.current_match(), Some(ranges[0]));
+    }
+
+    #[test]
+    fn an_edit_drops_installed_matches_and_ends_the_search() {
+        let mut buffer = TextBuffer::new("one two one");
+        let ranges = find_matches(&buffer, "one");
+        let mut state = SearchState::new();
+        state.set_matches(&buffer, ranges, TextPosition::new(0, 0));
+        assert_eq!(state.source(), &Source::Installed);
+        state.update(&buffer);
+        assert_eq!(state.match_count(), 2, "an unchanged text keeps them");
+        buffer.insert_text("x");
+        state.update(&buffer);
+        assert_eq!(state.match_count(), 0);
+        assert_eq!(state.current_match(), None);
+        assert_eq!(state.source(), &Source::None);
+    }
+
+    #[test]
+    fn an_edit_searches_a_query_again() {
+        let mut buffer = TextBuffer::new("ONE two");
+        let mut state = SearchState::new();
+        state.set_smart_query(&buffer, "ONE", TextPosition::new(0, 0));
+        assert_eq!(state.match_count(), 1);
+        buffer.insert_text(" one ONE");
+        state.update(&buffer);
+        assert_eq!(state.match_count(), 2, "an uppercase query keeps case");
+        assert!(matches!(
+            state.source(),
+            Source::Query {
+                ignore_case: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn suffix_search_starts_before_nonoverlapping_match_collection() {
+        let buffer = TextBuffer::new("ééé");
+        assert_eq!(
+            find_matches_in(&buffer, "éé", TextPosition::new(0, 1), false),
+            [TextRange::new(
+                TextPosition::new(0, 1),
+                TextPosition::new(0, 3)
+            )]
+        );
+        assert!(find_matches_in(&buffer, "é", TextPosition::new(0, 99), false).is_empty());
+        assert!(find_matches_in(&buffer, "é", TextPosition::new(1, 0), false).is_empty());
+        assert!(find_matches(&buffer, "").is_empty());
+    }
+
+    #[test]
+    fn crlf_and_lf_have_equivalent_search_matches() {
+        let lf = TextBuffer::new("ab\nab\n");
+        let crlf = TextBuffer::new("ab\r\nab\r\n");
+        assert_eq!(find_matches(&lf, "ab"), find_matches(&crlf, "ab"));
+        assert!(find_matches(&crlf, "\r").is_empty());
     }
 }

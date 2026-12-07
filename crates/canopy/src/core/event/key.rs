@@ -46,7 +46,10 @@ impl Add<Self> for Mods {
 }
 
 /// No modifiers pressed.
-#[allow(non_upper_case_globals)]
+#[expect(
+    non_upper_case_globals,
+    reason = "modifier constants read as values, as in `mods::Ctrl`"
+)]
 pub const Empty: Mods = Mods {
     shift: false,
     ctrl: false,
@@ -54,7 +57,10 @@ pub const Empty: Mods = Mods {
 };
 
 /// Shift-only modifier state.
-#[allow(non_upper_case_globals)]
+#[expect(
+    non_upper_case_globals,
+    reason = "modifier constants read as values, as in `mods::Ctrl`"
+)]
 pub const Shift: Mods = Mods {
     shift: true,
     ctrl: false,
@@ -62,7 +68,10 @@ pub const Shift: Mods = Mods {
 };
 
 /// Control-only modifier state.
-#[allow(non_upper_case_globals)]
+#[expect(
+    non_upper_case_globals,
+    reason = "modifier constants read as values, as in `mods::Ctrl`"
+)]
 pub const Ctrl: Mods = Mods {
     shift: false,
     ctrl: true,
@@ -70,7 +79,10 @@ pub const Ctrl: Mods = Mods {
 };
 
 /// Alt-only modifier state.
-#[allow(non_upper_case_globals)]
+#[expect(
+    non_upper_case_globals,
+    reason = "modifier constants read as values, as in `mods::Ctrl`"
+)]
 pub const Alt: Mods = Mods {
     shift: false,
     ctrl: false,
@@ -213,6 +225,12 @@ impl Key {
             }
         }
 
+        // A terminal reports Shift+Tab as BackTab, so both name one key.
+        if normalized.key == KeyCode::BackTab {
+            normalized.key = KeyCode::Tab;
+            normalized.mods.shift = true;
+        }
+
         // Shift is folded into the character it produced, except for space,
         // which keeps it.
         if normalized.mods.shift
@@ -246,7 +264,7 @@ impl Key {
         if spec.chars().count() == 1 {
             return Ok(Self::from(parse_key_code(spec).map_err(ParseError::new)?).normalize());
         }
-        let (mods, key_part) = parse_spec_parts(spec, &['-', '+']).map_err(ParseError::new)?;
+        let (mods, key_part) = parse_spec_parts(spec).map_err(ParseError::new)?;
         Ok((mods + parse_key_code(key_part).map_err(ParseError::new)?).normalize())
     }
 
@@ -278,16 +296,11 @@ impl Key {
 }
 
 /// Split an input specification into its modifier set and its trailing body.
-///
-/// The separators differ per input kind: key specs accept `-` and `+`, mouse
-/// specs only `-`.
-pub(crate) fn parse_spec_parts<'a>(
-    spec: &'a str,
-    separators: &[char],
-) -> Result<(Mods, &'a str), String> {
+/// Modifiers separate with `-` or `+`.
+pub(crate) fn parse_spec_parts(spec: &str) -> Result<(Mods, &str), String> {
     let parts = spec
         .trim()
-        .split(separators)
+        .split(['-', '+'])
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>();
     let Some((body, modifier_parts)) = parts.split_last() else {
@@ -473,7 +486,18 @@ impl fmt::Display for Key {
 
 #[cfg(test)]
 mod tests {
+    use proptest::{prelude::*, test_runner::TestCaseResult};
+
     use crate::{error::Result, input::key::*};
+
+    #[test]
+    fn a_back_tab_normalizes_to_shift_tab() {
+        assert_eq!(
+            Key::from(KeyCode::BackTab).normalize(),
+            Shift + KeyCode::Tab
+        );
+        assert_eq!((Shift + KeyCode::BackTab).normalize(), Shift + KeyCode::Tab);
+    }
 
     #[test]
     fn normalize() -> Result<()> {
@@ -529,5 +553,67 @@ mod tests {
         assert_eq!(Key::parse_spec("-"), Ok('-'.into()));
         assert!(Key::parse_spec("ctrl-what").is_err());
         Ok(())
+    }
+
+    /// A key spec in the shape a keymap writes: modifiers, separators, and a
+    /// key name, a function key, or any one character.
+    fn key_spec() -> impl Strategy<Value = String> {
+        let modifier = prop::sample::select(vec!["ctrl", "Control", "alt", "Shift", "meta", ""]);
+        let separator = prop::sample::select(vec!["-", "+", "--", " "]);
+        let body = prop_oneof![
+            prop::sample::select(vec![
+                "Enter",
+                "esc",
+                "PageDown",
+                "BackTab",
+                "space",
+                "F12",
+                "f0",
+                "f300",
+                "Left",
+                "ArrowUp",
+                "KeypadBegin",
+                "nope",
+            ])
+            .prop_map(str::to_owned),
+            any::<char>().prop_map(String::from),
+            "[a-z]{0,3}",
+        ];
+        (prop::collection::vec((modifier, separator), 0..3), body).prop_map(|(mods, body)| {
+            let mut spec = String::new();
+            for (modifier, separator) in mods {
+                spec.push_str(modifier);
+                spec.push_str(separator);
+            }
+            spec + &body
+        })
+    }
+
+    /// `spec` parses without a panic, and a key it parses to prints a spec
+    /// that parses back to the same key.
+    fn round_trips(spec: &str) -> TestCaseResult {
+        if let Ok(key) = Key::parse_spec(spec) {
+            let printed = key.to_string();
+            prop_assert_eq!(
+                Key::parse_spec(&printed).ok(),
+                Some(key),
+                "{:?} printed {:?}",
+                spec,
+                printed
+            );
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #[test]
+        fn an_arbitrary_key_spec_parses_or_fails_and_prints_back(spec in any::<String>()) {
+            round_trips(&spec)?;
+        }
+
+        #[test]
+        fn a_keymap_shaped_key_spec_parses_or_fails_and_prints_back(spec in key_spec()) {
+            round_trips(&spec)?;
+        }
     }
 }

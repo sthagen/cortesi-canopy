@@ -22,27 +22,6 @@ fn def_style() -> ResolvedStyle {
     }
 }
 
-#[test]
-fn restyling_preserves_wide_and_combining_graphemes() -> Result<()> {
-    let mut buffer = TermBuf::new(Size::new(5, 1), ' ', def_style())?;
-    buffer.text(&def_style(), Line::new(0, 0, 5), "界e\u{301}")?;
-    let before = buffer.clone();
-    let mut style = def_style();
-    style.fg = Color::Red;
-    buffer.restyle_grapheme(Point { x: 1, y: 0 }, style);
-    buffer.restyle_grapheme(Point { x: 2, y: 0 }, style);
-    for x in 0..3 {
-        let old = before.get(Point { x, y: 0 }).expect("old cell");
-        let new = buffer.get(Point { x, y: 0 }).expect("new cell");
-        assert_eq!(
-            (new.ch, &new.suffix, new.continuation),
-            (old.ch, &old.suffix, old.continuation)
-        );
-        assert_eq!(new.style, style);
-    }
-    Ok(())
-}
-
 fn buf_from_rows(rows: &[&str]) -> TermBuf {
     let height = rows.len() as u32;
     let width = rows.first().map(|row| row.len()).unwrap_or(0) as u32;
@@ -195,7 +174,7 @@ fn cursor_overlay_styles_complete_graphemes() -> Result<()> {
 #[test]
 fn rendering_rejects_noncanonical_buffers() -> Result<()> {
     let mut buf = TermBuf::new(Size::new(1, 1), '\0', def_style())?;
-    buf.cells[0] = Cell::continuation(def_style());
+    buf.cells[0].set_continuation(def_style());
     let mut backend = RecBackend::new();
     assert!(matches!(buf.emit(&mut backend), Err(Error::Internal(_))));
 
@@ -222,6 +201,23 @@ fn text_write() {
         .expect("test buffer mutation should succeed");
 
     BufTest::new(&tb).assert_matches(buf!["hi   "]);
+}
+
+#[test]
+fn text_paints_line_breaks_blank() {
+    let mut tb = TermBuf::new(Size::new(9, 1), 'x', def_style())
+        .expect("test render target should allocate");
+    tb.text(&def_style(), Line::new(0, 0, 9), "a\nb\r\nc\rd\x1b")
+        .expect("test buffer mutation should succeed");
+
+    BufTest::new(&tb).assert_matches(buf!["a b c d  "]);
+    for x in 0..tb.size().w {
+        let cell = tb.get(Point { x, y: 0 }).expect("missing cell");
+        assert!(
+            !cell.ch.is_control() && !cell.suffix.chars().any(char::is_control),
+            "cell {x} holds a control character: {cell:?}"
+        );
+    }
 }
 
 #[test]
@@ -488,8 +484,8 @@ impl ModelBuffer {
         let Some(rect) = self.size.rect().intersect(rect) else {
             return;
         };
-        for y in rect.tl.y..rect.tl.y.saturating_add(rect.h) {
-            for x in rect.tl.x..rect.tl.x.saturating_add(rect.w) {
+        for y in rect.tl.y..rect.bottom() {
+            for x in rect.tl.x..rect.right() {
                 self.put_grapheme(Point { x, y }, &ch.to_string(), style);
             }
         }
@@ -891,6 +887,54 @@ fn diff_interior_shift_replays_to_the_full_repaint() {
     backend.model.assert_matches(&cur).unwrap();
 }
 
+proptest! {
+    #[test]
+    fn scrolled_frames_replay_to_the_full_repaint(
+        rows in prop::collection::vec("[ab界]{0,4}", 8),
+        top in 0u32..8,
+        len in 1u32..9,
+        shift in -4i32..=4,
+        edits in prop::collection::vec((0u32..6, 0u32..8, "[c界]"), 0..4),
+    ) {
+        let style = def_style();
+        let mut alternate = style;
+        alternate.fg = Color::Red;
+        let size = Size::new(6, 8);
+        let paint = |text: &dyn Fn(u32) -> String| -> Result<TermBuf> {
+            let mut buf = TermBuf::new(size, ' ', style)?;
+            for y in 0..8 {
+                let row = text(y);
+                let row_style = if row.starts_with('a') { alternate } else { style };
+                buf.text(&row_style, Line::new(0, y, 6), &row)?;
+            }
+            Ok(buf)
+        };
+        let prev = paint(&|y| rows[y as usize].clone())?;
+        // The rows of a region move by `shift`, and new rows fill the gap.
+        let bottom = (top + len).min(8);
+        let mut cur = paint(&|y| {
+            let source = i64::from(y) - i64::from(shift);
+            if !(top..bottom).contains(&y) {
+                rows[y as usize].clone()
+            } else if (i64::from(top)..i64::from(bottom)).contains(&source) {
+                rows[source as usize].clone()
+            } else {
+                "new".into()
+            }
+        })?;
+        for (x, y, grapheme) in &edits {
+            cur.put_grapheme(Point { x: *x, y: *y }, grapheme, alternate)?;
+        }
+        let mut backend = ModelBackend {
+            model: ModelBuffer::new(size, style),
+            style,
+        };
+        prev.emit(&mut backend)?;
+        cur.emit_diff(&prev, &mut backend)?;
+        backend.model.assert_matches(&cur)?;
+    }
+}
+
 #[test]
 fn diff_skips_the_interior_shift_when_a_side_column_varies() {
     let style = def_style();
@@ -1099,7 +1143,7 @@ fn identical_multirow_buffers_emit_no_operations() -> Result<()> {
         assert_eq!(backend.flush_ops, 0);
     }
     let mut invalid = buf_from_rows(&["abc", "abc", "abc"]);
-    invalid.cells[0] = Cell::continuation(def_style());
+    invalid.cells[0].set_continuation(def_style());
     assert!(
         invalid
             .emit_diff(&invalid, &mut RegionShiftBackend::default())

@@ -14,6 +14,14 @@ pub fn doc_string(attrs: &[Attribute]) -> Option<String> {
     extract_doc_comments(attrs).0
 }
 
+/// A tag of a method's documentation.
+enum Tag {
+    /// The `@param` tag of the named parameter.
+    Param(String),
+    /// The `@return` tag.
+    Return,
+}
+
 /// Extract documentation from `#[doc = "..."]` attributes.
 fn extract_doc_comments(
     attrs: &[Attribute],
@@ -45,19 +53,38 @@ fn extract_doc_comments(
     }
 
     let mut body = Vec::new();
+    // The tag that a wrapped line goes on with, up to a blank line or another
+    // tag.
+    let mut open = None;
     for line in lines {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("@param ") {
             let mut parts = rest.splitn(2, char::is_whitespace);
+            open = None;
             if let Some(name) = parts.next()
                 && let Some(doc) = parts.next()
             {
                 param_docs.insert(name.to_string(), doc.trim().to_string());
+                open = Some(Tag::Param(name.to_string()));
             }
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("@return ") {
             return_doc = Some(rest.trim().to_string());
+            open = Some(Tag::Return);
+            continue;
+        }
+        if trimmed.is_empty() {
+            open = None;
+        } else if let Some(tag) = &open {
+            let doc = match tag {
+                Tag::Param(name) => param_docs.get_mut(name),
+                Tag::Return => return_doc.as_mut(),
+            };
+            if let Some(doc) = doc {
+                doc.push(' ');
+                doc.push_str(trimmed);
+            }
             continue;
         }
         body.push(line);
@@ -176,6 +203,12 @@ fn parse_command_macro_args(attrs: &[Attribute]) -> Result<Option<MacroArgs>> {
         if !attr.path().is_ident("command") {
             continue;
         }
+        if macro_args.is_some() {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "a method takes one #[command] attribute",
+            ));
+        }
 
         let mut args = MacroArgs::default();
         match &attr.meta {
@@ -267,20 +300,12 @@ fn parse_command_param(pat: &syn::PatType, index: usize) -> Result<ParamMeta> {
     let ty = (*pat.ty).clone();
     let ty_str = type_to_string(&ty);
 
-    if let Some(mutable) = is_context_ref(&ty, "Context") {
-        return Ok(ParamMeta {
-            ident,
-            user_ident,
-            name,
-            ty,
-            ty_str,
-            kind: ParamKind::Context { mutable },
-            is_option: false,
-            doc: None,
-        });
-    }
-
-    let (kind, is_option) = classify_value_param(&ty)?;
+    // A read takes `&dyn ViewContext`, which the shared context coerces to.
+    let context = is_context_ref(&ty, "Context").or_else(|| is_context_ref(&ty, "ViewContext"));
+    let (kind, is_option) = match context {
+        Some(mutable) => (ParamKind::Context { mutable }, false),
+        None => classify_value_param(&ty)?,
+    };
 
     Ok(ParamMeta {
         ident,
@@ -335,6 +360,7 @@ pub fn parse_command_method(owner: &str, method: &ImplItemFn) -> Result<Option<C
         params,
         ignore_result: macro_args.ignore_result,
         enabled: macro_args.enabled,
+        enabled_params: false,
         ret,
         doc,
     }))

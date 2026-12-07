@@ -1,7 +1,9 @@
+use proptest::{collection, prelude::*};
+
 use super::*;
 use crate::{
     commands::{CommandArgs, CommandCall, CommandId, CommandTarget},
-    core::id::testing_node_id,
+    core::id::{NodeArena, testing_node_id},
     error::Result,
     input::{key, mouse::Mouse},
 };
@@ -131,8 +133,8 @@ fn resolution_uses_global_then_newest_mode_then_default() -> Result<()> {
     )?;
     bind(&mut map, BindingTier::Global, '?', "/root/**/", "Help", 4)?;
 
-    map.enter_mode("normal")?;
-    map.enter_mode("modal")?;
+    map.enter_mode("normal", ModeHolder::Root)?;
+    map.enter_mode("modal", ModeHolder::Root)?;
     assert_eq!(
         target(&map, "/root/editor", 'a'),
         Some(BindingAction::Script(script(3)))
@@ -143,12 +145,12 @@ fn resolution_uses_global_then_newest_mode_then_default() -> Result<()> {
     );
     assert_eq!(map.active_modes(), vec!["modal", "normal"]);
 
-    map.leave_mode("modal")?;
+    map.leave_mode("modal", ModeHolder::Root)?;
     assert_eq!(
         target(&map, "/root/editor", 'a'),
         Some(BindingAction::Script(script(2)))
     );
-    map.leave_mode("normal")?;
+    map.leave_mode("normal", ModeHolder::Root)?;
     assert_eq!(
         target(&map, "/root/editor", 'a'),
         Some(BindingAction::Script(script(1)))
@@ -220,6 +222,23 @@ fn framework_registration_is_idempotent_and_rejects_conflicts() -> Result<()> {
         )
         .is_err()
     );
+    assert!(
+        framework(
+            &mut map,
+            InputSpec::Key('j'.into()),
+            BindingOptions {
+                show_in_help: false,
+                path: Some("/root/help/**/".parse()?),
+                tier: BindingTier::Framework(HELP),
+                description: "Scroll down".to_string(),
+                source: None,
+                phase: Some(BindingPhase::AfterWidget),
+            },
+            command("binding_list::scroll_down"),
+        )
+        .is_err(),
+        "a record hidden from help differs from one shown"
+    );
     Ok(())
 }
 
@@ -290,6 +309,91 @@ fn modal_bindings_block_all_application_tiers() -> Result<()> {
 }
 
 #[test]
+fn a_scoped_modal_admits_bindings_scoped_to_its_owner_and_an_open_menu() -> Result<()> {
+    let mut map = InputMap::new();
+    let owner = "/root/view/reader";
+    let inside = "/root/view/reader/inspector/table";
+    bind(&mut map, BindingTier::Default, 'j', "", "Unscoped", 1)?;
+    bind(
+        &mut map,
+        BindingTier::Default,
+        'k',
+        "view",
+        "Around the owner",
+        2,
+    )?;
+    bind(
+        &mut map,
+        BindingTier::Default,
+        'v',
+        "**/reader/**/",
+        "Menu",
+        3,
+    )?;
+    bind(
+        &mut map,
+        BindingTier::Mode("menu".into()),
+        'n',
+        "",
+        "Menu item",
+        4,
+    )?;
+    bind_framework(
+        &mut map,
+        HELP,
+        InputSpec::Key('n'.into()),
+        "**/inspector/**/",
+        "Next match",
+        command("inspector::next_match"),
+    )?;
+    map.set_modal_bindings(Some(ModalBindings::Scoped { groups: &[HELP] }));
+    map.set_modal_enclosing(Some(Path::from("/root/view")));
+
+    assert_eq!(
+        target(&map, inside, 'j'),
+        None,
+        "an unscoped binding stays out"
+    );
+    assert_eq!(
+        target(&map, inside, 'k'),
+        None,
+        "a binding scoped to a region around the owner stays out"
+    );
+    assert_eq!(
+        target(&map, inside, 'v'),
+        Some(BindingAction::Script(script(3))),
+        "a binding scoped to the owner reaches the modal"
+    );
+    assert_eq!(
+        target(&map, owner, 'v'),
+        Some(BindingAction::Script(script(3)))
+    );
+    assert_eq!(
+        target(&map, inside, 'n'),
+        Some(BindingAction::Command(command("inspector::next_match"))),
+        "the modal's group takes its keys"
+    );
+
+    assert!(!map.modal_suspends_menus(), "the modal keeps its menus");
+    map.open_menu("menu")?;
+    assert_eq!(
+        target(&map, inside, 'n'),
+        Some(BindingAction::Script(script(4))),
+        "a menu opened inside the modal takes its keys first"
+    );
+    map.close_menu();
+    map.set_modal_bindings(Some(ModalBindings::Framework {
+        groups: &[HELP],
+        intents: &[],
+    }));
+    assert!(
+        map.modal_suspends_menus(),
+        "a framework modal suspends menus"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_transient_mode_hides_older_modes_and_the_default_tier() -> Result<()> {
     let mut map = InputMap::new();
     let default = bind(&mut map, BindingTier::Default, 'a', "", "Default", 1)?;
@@ -311,7 +415,7 @@ fn a_transient_mode_hides_older_modes_and_the_default_tier() -> Result<()> {
     )?;
     bind(&mut map, BindingTier::Global, '?', "/root/**/", "Help", 4)?;
 
-    map.enter_mode("normal")?;
+    map.enter_mode("normal", ModeHolder::Root)?;
     let generation = map.mode_generation();
     map.open_menu("prefix")?;
     assert_ne!(map.mode_generation(), generation);
@@ -915,40 +1019,88 @@ fn a_framework_modal_suspends_the_transient_cutoff() -> Result<()> {
 }
 
 #[test]
+fn a_mode_is_active_while_a_holder_is_on_the_focus_path() -> Result<()> {
+    let mut arena = NodeArena::new();
+    let (a, b) = (arena.insert(()), arena.insert(()));
+    let mut map = InputMap::new();
+    map.sync_mode_holders(vec![a], |_| true);
+    map.enter_mode("voice", ModeHolder::Node(a))?;
+    map.enter_mode("voice", ModeHolder::Node(b))?;
+    assert_eq!(map.active_modes(), vec!["voice"]);
+
+    map.leave_mode("voice", ModeHolder::Node(b))?;
+    assert_eq!(
+        map.active_modes(),
+        vec!["voice"],
+        "one holder's leave keeps the other's hold"
+    );
+    map.sync_mode_holders(vec![b], |_| true);
+    assert!(
+        map.active_modes().is_empty(),
+        "a holder off the focus path makes no mode active"
+    );
+    assert!(
+        map.menu_stack("voice").is_none(),
+        "a held mode names no menu, live or not"
+    );
+    map.sync_mode_holders(vec![a], |_| true);
+    assert_eq!(
+        map.active_modes(),
+        vec!["voice"],
+        "the hold comes back with the focus"
+    );
+
+    map.enter_mode("global", ModeHolder::Root)?;
+    map.sync_mode_holders(Vec::new(), |node| node != a);
+    assert_eq!(
+        map.active_modes(),
+        vec!["global"],
+        "the root holds everywhere, and a removed node holds nothing"
+    );
+    map.sync_mode_holders(vec![a], |_| true);
+    assert_eq!(
+        map.active_modes(),
+        vec!["global"],
+        "a removed node's hold does not come back"
+    );
+    Ok(())
+}
+
+#[test]
 fn named_modes_enter_move_and_leave_by_name() -> Result<()> {
     let mut map = InputMap::new();
-    map.enter_mode("normal")?;
-    map.enter_mode("insert")?;
+    map.enter_mode("normal", ModeHolder::Root)?;
+    map.enter_mode("insert", ModeHolder::Root)?;
     assert_eq!(map.active_modes(), vec!["insert", "normal"]);
 
     let generation = map.mode_generation();
-    map.enter_mode("insert")?;
+    map.enter_mode("insert", ModeHolder::Root)?;
     assert_eq!(
         map.mode_generation(),
         generation,
         "entering the newest mode changes nothing"
     );
-    map.enter_mode("normal")?;
+    map.enter_mode("normal", ModeHolder::Root)?;
     assert_eq!(
         map.active_modes(),
         vec!["normal", "insert"],
         "an active mode moves to the top, and one name appears once"
     );
 
-    map.leave_mode("insert")?;
+    map.leave_mode("insert", ModeHolder::Root)?;
     assert_eq!(
         map.active_modes(),
         vec!["normal"],
         "a mode leaves from any position"
     );
     let generation = map.mode_generation();
-    map.leave_mode("insert")?;
+    map.leave_mode("insert", ModeHolder::Root)?;
     assert!(
-        map.enter_mode("").is_err(),
+        map.enter_mode("", ModeHolder::Root).is_err(),
         "the default mode has no name to enter"
     );
     assert!(
-        map.leave_mode("").is_err(),
+        map.leave_mode("", ModeHolder::Root).is_err(),
         "the default mode has no name to leave"
     );
     assert_eq!(
@@ -961,17 +1113,43 @@ fn named_modes_enter_move_and_leave_by_name() -> Result<()> {
 }
 
 #[test]
+fn a_mode_enters_under_a_menu_that_a_framework_modal_suspends() -> Result<()> {
+    let mut map = InputMap::new();
+    map.open_menu("go")?;
+    map.set_modal_bindings(Some(ModalBindings::Framework {
+        groups: &[HELP],
+        intents: &[],
+    }));
+    assert!(map.modal_suspends_menus());
+    map.enter_mode("insert", ModeHolder::Root)?;
+    map.set_modal_bindings(None);
+    assert_eq!(map.active_modes(), vec!["go", "insert"]);
+    assert_eq!(map.transient_mode(), Some("go"), "the menu still waits");
+    let snapshot = map.snapshot_application();
+    map.clear_application();
+    assert!(map.active_modes().is_empty());
+    map.restore_application(snapshot);
+    assert_eq!(map.active_modes(), vec!["go", "insert"]);
+    assert_eq!(map.mode(), "go", "a restore keeps the menu newest");
+    Ok(())
+}
+
+#[test]
 fn a_waiting_menu_stays_the_newest_mode() -> Result<()> {
     let mut map = InputMap::new();
-    map.enter_mode("normal")?;
+    map.enter_mode("normal", ModeHolder::Root)?;
     map.open_menu("go")?;
     let generation = map.mode_generation();
     assert!(
-        map.enter_mode("insert").is_err(),
-        "a mode cannot bury a waiting menu"
+        map.enter_mode("go", ModeHolder::Root).is_err(),
+        "one name never names a mode and a menu at once"
     );
     assert!(
-        map.leave_mode("go").is_err(),
+        map.enter_mode("", ModeHolder::Root).is_err(),
+        "a mode must have a name"
+    );
+    assert!(
+        map.leave_mode("go", ModeHolder::Root).is_err(),
         "the menu closes with its key"
     );
     assert_eq!(map.active_modes(), vec!["go", "normal"]);
@@ -981,20 +1159,169 @@ fn a_waiting_menu_stays_the_newest_mode() -> Result<()> {
         "the failed calls change nothing"
     );
 
-    map.leave_mode("normal")?;
+    map.enter_mode("insert", ModeHolder::Root)?;
     assert_eq!(
         map.active_modes(),
-        vec!["go"],
+        vec!["go", "insert", "normal"],
+        "a mode enters under the waiting menu"
+    );
+    assert_eq!(map.transient_mode(), Some("go"));
+    assert_eq!(map.mode(), "go");
+    map.leave_mode("normal", ModeHolder::Root)?;
+    assert_eq!(
+        map.active_modes(),
+        vec!["go", "insert"],
         "other modes can leave while a menu waits"
     );
     map.close_menu();
-    assert!(map.active_modes().is_empty());
+    assert_eq!(map.active_modes(), vec!["insert"]);
+    assert_eq!(
+        map.mode(),
+        "insert",
+        "the mode is active once the menu closes"
+    );
+    map.leave_mode("insert", ModeHolder::Root)?;
     assert!(map.open_menu("").is_err(), "a menu must name its mode");
-    map.enter_mode("go")?;
+    map.enter_mode("go", ModeHolder::Root)?;
     assert!(
         map.open_menu("go").is_err(),
         "one name never names a mode and a menu at once"
     );
     assert_eq!(map.active_modes(), vec!["go"]);
     Ok(())
+}
+
+/// One event on the mode stack.
+#[derive(Clone, Debug)]
+enum ModeOp {
+    /// Enter a mode.
+    Enter(&'static str),
+    /// Leave a mode.
+    Leave(&'static str),
+    /// Open a menu.
+    Open(&'static str),
+    /// Close the waiting menu.
+    Close,
+    /// Clear the application modes.
+    Clear,
+    /// Capture the application state.
+    Snapshot,
+    /// Restore the last captured state.
+    Restore,
+}
+
+/// Reference model of the mode stack: entries in push order, each with
+/// whether it is the menu.
+#[derive(Clone, Debug, Default)]
+struct ModeModel(Vec<(&'static str, bool)>);
+
+impl ModeModel {
+    /// Return the waiting menu.
+    fn menu(&self) -> Option<&'static str> {
+        self.0
+            .last()
+            .filter(|(_, menu)| *menu)
+            .map(|(name, _)| *name)
+    }
+
+    /// Apply `op`, returning whether it succeeded.
+    fn apply(&mut self, op: &ModeOp, saved: &mut Option<Self>) -> bool {
+        let admitted = match *op {
+            ModeOp::Enter(name) => !name.is_empty() && self.menu() != Some(name),
+            ModeOp::Leave(name) => !name.is_empty() && self.menu() != Some(name),
+            ModeOp::Open(name) => {
+                !name.is_empty()
+                    && self.menu().is_none()
+                    && !self.0.iter().any(|(active, _)| *active == name)
+            }
+            ModeOp::Close | ModeOp::Clear | ModeOp::Snapshot | ModeOp::Restore => true,
+        };
+        if !admitted {
+            return false;
+        }
+        match *op {
+            ModeOp::Enter(name) => {
+                self.0.retain(|(active, _)| *active != name);
+                // A mode enters under a waiting menu, which stays newest.
+                let below_menu = self.0.len() - usize::from(self.menu().is_some());
+                self.0.insert(below_menu, (name, false));
+            }
+            ModeOp::Leave(name) => self.0.retain(|(active, _)| *active != name),
+            ModeOp::Open(name) => self.0.push((name, true)),
+            ModeOp::Close => {
+                if self.menu().is_some() {
+                    self.0.pop();
+                }
+            }
+            ModeOp::Clear => self.0.clear(),
+            ModeOp::Snapshot => *saved = Some(self.clone()),
+            ModeOp::Restore => {
+                if let Some(saved) = saved {
+                    *self = saved.clone();
+                }
+            }
+        }
+        true
+    }
+
+    /// Return the modes in resolution order.
+    fn reported(&self) -> Vec<&'static str> {
+        self.0.iter().rev().map(|(name, _)| *name).collect()
+    }
+}
+
+/// Generate one mode stack event over a few names.
+fn mode_op() -> impl Strategy<Value = ModeOp> {
+    let name = prop::sample::select(vec!["", "a", "b", "c"]);
+    prop_oneof![
+        name.clone().prop_map(ModeOp::Enter),
+        name.clone().prop_map(ModeOp::Leave),
+        name.prop_map(ModeOp::Open),
+        Just(ModeOp::Close),
+        Just(ModeOp::Clear),
+        Just(ModeOp::Snapshot),
+        Just(ModeOp::Restore),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn the_mode_stack_reports_modes_in_order_with_the_menu_newest(
+        ops in collection::vec(mode_op(), 0..40)
+    ) {
+        let mut map = InputMap::new();
+        let mut model = ModeModel::default();
+        let mut saved_map = None;
+        let mut saved_model = None;
+        for op in &ops {
+            let ok = match *op {
+                ModeOp::Enter(name) => map.enter_mode(name, ModeHolder::Root).is_ok(),
+                ModeOp::Leave(name) => map.leave_mode(name, ModeHolder::Root).is_ok(),
+                ModeOp::Open(name) => map.open_menu(name).is_ok(),
+                ModeOp::Close => {
+                    map.close_menu();
+                    true
+                }
+                ModeOp::Clear => {
+                    map.clear_application();
+                    true
+                }
+                ModeOp::Snapshot => {
+                    saved_map = Some(map.snapshot_application());
+                    true
+                }
+                ModeOp::Restore => {
+                    if let Some(saved) = &saved_map {
+                        map.restore_application(saved.clone());
+                    }
+                    true
+                }
+            };
+            prop_assert_eq!(ok, model.apply(op, &mut saved_model), "{:?}", op);
+            prop_assert_eq!(map.active_modes(), model.reported());
+            prop_assert_eq!(map.transient_mode(), model.menu());
+            let newest = model.reported().first().copied().unwrap_or("");
+            prop_assert_eq!(map.mode(), newest);
+        }
+    }
 }

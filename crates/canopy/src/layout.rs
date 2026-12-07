@@ -4,7 +4,10 @@ use std::result::Result;
 
 use thiserror::Error;
 
-use crate::geom::{Rect, Size};
+use crate::{
+    core::render::Glyphs,
+    geom::{Rect, Size},
+};
 pub use crate::{
     core::{
         context::{RevealAlign, ScrollDirection, ScrollOp},
@@ -36,6 +39,19 @@ pub enum Align {
     Center,
     /// Align to the end of the axis.
     End,
+}
+
+impl Align {
+    /// Return the offset of `content` aligned within `available`. Content
+    /// that does not fit starts at zero.
+    pub fn offset(self, content: u32, available: u32) -> u32 {
+        let room = available.saturating_sub(content);
+        match self {
+            Self::Start => 0,
+            Self::Center => room / 2,
+            Self::End => room,
+        }
+    }
 }
 
 /// Sizing strategy for a single axis.
@@ -94,6 +110,10 @@ pub enum LayoutValidationError {
         /// Padding axis name.
         axis: &'static str,
     },
+    /// A row centers its children's natural widths, which only a column or a
+    /// stack can.
+    #[error("a row cannot center its children's natural widths")]
+    CenterNaturalRow,
     /// A fraction bound lies outside `(0, 1]`.
     #[error("{axis} fraction {numerator}/{denominator} must lie in (0, 1]")]
     InvalidFraction {
@@ -265,6 +285,17 @@ pub struct Layout {
     /// For columns this aligns the complete child group on the main axis. For
     /// rows it aligns each child on the cross axis. Stacks align each child.
     pub align_vertical: Align,
+
+    /// Start each child where its natural width would sit centered, and
+    /// extend it to the end of the content area.
+    ///
+    /// A child's natural width is its measured width under an unbounded
+    /// width. Content at the child's left edge then reads centered, while the
+    /// child still reaches the right edge of the content area, where its
+    /// scrollbar sits. A child that measures zero, which has no natural
+    /// width, and a child at least as wide as the content area fill it. This
+    /// replaces `align_horizontal` in columns and stacks, and a row rejects it.
+    pub center_natural: bool,
 }
 
 /// Persistent parent constraints applied after the widget's base layout.
@@ -300,6 +331,8 @@ pub struct LayoutOverride {
     pub align_horizontal: Option<Align>,
     /// Override for [`Layout::align_vertical`].
     pub align_vertical: Option<Align>,
+    /// Override for [`Layout::center_natural`].
+    pub center_natural: Option<bool>,
 }
 
 impl LayoutOverride {
@@ -354,6 +387,9 @@ impl LayoutOverride {
         if let Some(value) = self.align_vertical {
             layout.align_vertical = value;
         }
+        if let Some(value) = self.center_natural {
+            layout.center_natural = value;
+        }
         layout.validate()?;
         Ok(layout)
     }
@@ -374,18 +410,35 @@ impl LayoutOverride {
         self.height = Some(Sizing::Flex(weight));
         self
     }
-    /// Set both outer width bounds.
+    /// Fix the outer width at `value`: set both width bounds, and measure the
+    /// width.
+    ///
+    /// A fixed axis is never a flex axis, so a flex parent gives it exactly
+    /// `value`.
     #[must_use]
     pub fn fixed_width(mut self, value: u32) -> Self {
+        self.width = Some(Sizing::Measure);
         self.min_width = Some(Some(value));
         self.max_width = Some(Some(value));
         self
     }
-    /// Set both outer height bounds.
+    /// Fix the outer height at `value`: set both height bounds, and measure the
+    /// height.
+    ///
+    /// A fixed axis is never a flex axis, so a flex parent gives it exactly
+    /// `value`.
     #[must_use]
     pub fn fixed_height(mut self, value: u32) -> Self {
+        self.height = Some(Sizing::Measure);
         self.min_height = Some(Some(value));
         self.max_height = Some(Some(value));
+        self
+    }
+    /// Set whether each child starts where its natural width would sit
+    /// centered, as [`Layout::center_natural`] does.
+    #[must_use]
+    pub fn center_natural(mut self, center: bool) -> Self {
+        self.center_natural = Some(center);
         self
     }
 }
@@ -408,6 +461,7 @@ impl From<Layout> for LayoutOverride {
             gap: Some(layout.gap),
             align_horizontal: Some(layout.align_horizontal),
             align_vertical: Some(layout.align_vertical),
+            center_natural: Some(layout.center_natural),
         }
     }
 }
@@ -436,6 +490,7 @@ impl Layout {
             gap: 0,
             align_horizontal: Align::Start,
             align_vertical: Align::Start,
+            center_natural: false,
         }
     }
 
@@ -529,16 +584,24 @@ impl Layout {
         self.overflow_y = self.overflow_y.resolve(y);
     }
 
-    /// Convenience: fixed outer width without a `Fixed` enum.
+    /// Fix the outer width at `n`: set both width bounds, and measure the
+    /// width.
+    ///
+    /// A fixed axis is never a flex axis, so a flex parent gives it exactly
+    /// `n`.
     #[must_use]
     pub fn fixed_width(self, n: u32) -> Self {
-        self.min_width(n).max_width(n)
+        self.width(Sizing::Measure).min_width(n).max_width(n)
     }
 
-    /// Convenience: fixed outer height without a `Fixed` enum.
+    /// Fix the outer height at `n`: set both height bounds, and measure the
+    /// height.
+    ///
+    /// A fixed axis is never a flex axis, so a flex parent gives it exactly
+    /// `n`.
     #[must_use]
     pub fn fixed_height(self, n: u32) -> Self {
-        self.min_height(n).max_height(n)
+        self.height(Sizing::Measure).min_height(n).max_height(n)
     }
 
     /// Set padding edges.
@@ -566,6 +629,14 @@ impl Layout {
     #[must_use]
     pub fn align_vertical(mut self, align: Align) -> Self {
         self.align_vertical = align;
+        self
+    }
+
+    /// Set whether each child starts where its natural width would sit
+    /// centered, and extends to the end, as the field of that name says.
+    #[must_use]
+    pub fn center_natural(mut self, center: bool) -> Self {
+        self.center_natural = center;
         self
     }
 
@@ -606,6 +677,9 @@ impl Layout {
         validate_padding("horizontal", self.padding.left, self.padding.right)?;
         validate_padding("vertical", self.padding.top, self.padding.bottom)?;
         validate_fraction("width", self.max_width_fraction)?;
+        if self.center_natural && self.direction == Direction::Row {
+            return Err(LayoutValidationError::CenterNaturalRow);
+        }
         Ok(())
     }
 }
@@ -685,6 +759,14 @@ impl Constraint {
         }
     }
 
+    /// Return the bound of `AtMost` or `Exact`, or `None` when unbounded.
+    pub fn limit(self) -> Option<u32> {
+        match self {
+            Self::Unbounded => None,
+            Self::AtMost(n) | Self::Exact(n) => Some(n),
+        }
+    }
+
     /// Return true if this constraint is exact.
     pub fn is_exact(self) -> bool {
         matches!(self, Self::Exact(_))
@@ -698,9 +780,22 @@ pub struct MeasureConstraints {
     pub width: Constraint,
     /// Height constraint.
     pub height: Constraint,
+    /// The block mosaic characters that the terminal draws well. A widget
+    /// whose size depends on its symbols, such as big text, reads them here,
+    /// so that it measures as it renders.
+    pub glyphs: Glyphs,
 }
 
 impl MeasureConstraints {
+    /// Constraints on width and height, with the default glyphs.
+    pub fn new(width: Constraint, height: Constraint) -> Self {
+        Self {
+            width,
+            height,
+            glyphs: Glyphs::default(),
+        }
+    }
+
     /// Leaf widgets: clamp a content size to these constraints and return
     /// Fixed.
     pub fn clamp(&self, content: Size) -> Measurement {
@@ -747,12 +842,15 @@ pub enum Measurement {
 pub struct CanvasContext<'a> {
     /// Child layout results in this node's content coordinate space.
     children: &'a [CanvasChild],
+    /// The block mosaic characters that the terminal draws well.
+    glyphs: Glyphs,
 }
 
 impl<'a> CanvasContext<'a> {
-    /// Construct a canvas context from a child slice.
-    pub fn new(children: &'a [CanvasChild]) -> Self {
-        Self { children }
+    /// Construct a canvas context from a child slice and the terminal's
+    /// glyphs.
+    pub fn new(children: &'a [CanvasChild], glyphs: Glyphs) -> Self {
+        Self { children, glyphs }
     }
 
     /// Child layout results in this node's content coordinate space.
@@ -760,13 +858,21 @@ impl<'a> CanvasContext<'a> {
         self.children
     }
 
+    /// The block mosaic characters that the terminal draws well, as
+    /// [`MeasureConstraints::glyphs`] carries them. A widget whose canvas
+    /// depends on its symbols reads them here, so that its canvas matches
+    /// what it renders.
+    pub fn glyphs(&self) -> Glyphs {
+        self.glyphs
+    }
+
     /// Extent of children outer rects.
     pub fn children_extent(&self) -> Size {
         let mut max_x = 0u32;
         let mut max_y = 0u32;
         for child in self.children {
-            max_x = max_x.max(child.rect.tl.x.saturating_add(child.rect.w));
-            max_y = max_y.max(child.rect.tl.y.saturating_add(child.rect.h));
+            max_x = max_x.max(child.rect.right());
+            max_y = max_y.max(child.rect.bottom());
         }
         Size::new(max_x, max_y)
     }
@@ -794,31 +900,28 @@ mod tests {
     use crate::geom::Rect;
 
     #[test]
+    fn a_row_rejects_center_natural() {
+        assert!(Layout::row().center_natural(true).validate().is_err());
+        assert!(Layout::column().center_natural(true).validate().is_ok());
+    }
+
+    #[test]
     fn clamp_size_unbounded() {
-        let c = MeasureConstraints {
-            width: Constraint::Unbounded,
-            height: Constraint::Unbounded,
-        };
+        let c = MeasureConstraints::new(Constraint::Unbounded, Constraint::Unbounded);
         let size = Size::new(12, 7);
         assert_eq!(c.clamp_size(size), size);
     }
 
     #[test]
     fn clamp_size_at_most() {
-        let c = MeasureConstraints {
-            width: Constraint::AtMost(3),
-            height: Constraint::AtMost(0),
-        };
+        let c = MeasureConstraints::new(Constraint::AtMost(3), Constraint::AtMost(0));
         let size = Size::new(10, 4);
         assert_eq!(c.clamp_size(size), Size::new(3, 0));
     }
 
     #[test]
     fn clamp_size_exact() {
-        let c = MeasureConstraints {
-            width: Constraint::Exact(0),
-            height: Constraint::Exact(5),
-        };
+        let c = MeasureConstraints::new(Constraint::Exact(0), Constraint::Exact(5));
         let size = Size::new(3, 3);
         assert_eq!(c.clamp_size(size), Size::new(0, 5));
     }
@@ -832,7 +935,7 @@ mod tests {
 
     #[test]
     fn children_extent_empty() {
-        let ctx = CanvasContext::new(&[]);
+        let ctx = CanvasContext::new(&[], Glyphs::default());
         assert_eq!(ctx.children_extent(), Size::ZERO);
     }
 
@@ -842,7 +945,7 @@ mod tests {
             CanvasChild::new(Rect::new(0, 0, 5, 3), Size::new(1, 1)),
             CanvasChild::new(Rect::new(6, 2, 4, 2), Size::new(100, 100)),
         ];
-        let ctx = CanvasContext::new(&children);
+        let ctx = CanvasContext::new(&children, Glyphs::default());
         assert_eq!(ctx.children_extent(), Size::new(10, 4));
     }
 
@@ -869,7 +972,8 @@ mod tests {
             .apply(base)
             .expect("valid override");
         assert_eq!(layout.width, Sizing::Flex(2));
-        assert_eq!(layout.height, Sizing::Flex(3));
+        // A fixed axis is measured, whatever came before.
+        assert_eq!(layout.height, Sizing::Measure);
         assert_eq!((layout.min_height, layout.max_height), (Some(4), Some(4)));
         assert_eq!((layout.padding, layout.gap), (base.padding, base.gap));
         assert!(matches!(

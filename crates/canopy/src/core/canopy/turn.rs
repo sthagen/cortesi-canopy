@@ -1,11 +1,14 @@
 //! Adapter-independent runtime turns and frame publication.
 
 use std::{
-    collections::HashMap,
+    error::Error as StdError,
+    fmt,
     future::Future,
     mem,
+    ops::{Deref, DerefMut},
+    result::Result as StdResult,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll, Wake, Waker},
@@ -23,9 +26,10 @@ use futures::{
 };
 use tokio::{task::yield_now, time::sleep};
 
-use super::{AdapterEvent, Canopy};
+use super::{AdapterEvent, Canopy, scripting::Startup};
 use crate::{
     commands::ArgValue,
+    core::wake::PollOwner,
     error::{Error, Result},
     input::Event,
     script,
@@ -144,11 +148,48 @@ pub struct TurnOutcome {
     pub exit_code: Option<i32>,
 }
 
+/// A turn that failed, with the exit that the turn requested before it
+/// failed.
+///
+/// A turn takes the exit request on every path, so no request survives into
+/// the next turn. `?` converts it to [`Error`], keeping the inner error and
+/// dropping the code; a host that exits on request reads `exit_code` first.
+#[derive(Debug)]
+pub struct TurnError {
+    /// The failure.
+    pub error: Error,
+    /// Exit status requested in the turn, if any.
+    pub exit_code: Option<i32>,
+}
+
+impl fmt::Display for TurnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+/// The display is the inner error's, so the chain continues from the inner
+/// error's source and prints each cause once.
+impl StdError for TurnError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.error.source()
+    }
+}
+
+impl From<TurnError> for Error {
+    fn from(failure: TurnError) -> Self {
+        failure.error
+    }
+}
+
 /// Shared state for publication subscriptions.
 #[derive(Default)]
 struct PublicationState {
     /// Last published generation.
     generation: u64,
+    /// Count of observable changes: publications, and turns that dispatched
+    /// input, which changes the input count even when no frame changes.
+    changes: u64,
     /// Driver time, including deterministic test advances.
     now: Option<Instant>,
     /// Pending subscriber wakers and deadlines.
@@ -158,22 +199,31 @@ struct PublicationState {
 #[derive(Clone, Default)]
 pub struct PublicationWatch(Arc<Mutex<PublicationState>>);
 impl PublicationWatch {
+    /// Lock the shared state. Its holders only count and swap wakers, so a
+    /// panic under the lock is a defect.
+    fn state(&self) -> MutexGuard<'_, PublicationState> {
+        self.0.lock().expect("publication lock poisoned")
+    }
     /// Read the current generation.
     pub(crate) fn generation(&self) -> u64 {
-        self.0.lock().expect("publication lock poisoned").generation
+        self.state().generation
     }
-    /// Register and recheck atomically before parking.
+    /// Read the count of observable changes.
+    pub(crate) fn changes(&self) -> u64 {
+        self.state().changes
+    }
+    /// Register and recheck atomically before parking, until the count of
+    /// observable changes moves from `since` or the deadline passes.
     pub(crate) fn poll_changed(
         &self,
         since: u64,
         deadline: Option<Instant>,
         cx: &Context<'_>,
     ) -> Poll<u64> {
-        let mut state = self.0.lock().expect("publication lock poisoned");
-        if state.generation != since
-            || deadline.is_some_and(|d| state.now.is_some_and(|now| now >= d))
+        let mut state = self.state();
+        if state.changes != since || deadline.is_some_and(|d| state.now.is_some_and(|now| now >= d))
         {
-            return Poll::Ready(state.generation);
+            return Poll::Ready(state.changes);
         }
         if let Some(waiter) = state
             .waiters
@@ -188,9 +238,22 @@ impl PublicationWatch {
     }
     /// Publish after all frame construction succeeds.
     pub(super) fn publish(&self) {
+        self.change(true);
+    }
+    /// Wake subscribers after a turn took input, which changes what they
+    /// observe even when no frame follows.
+    fn took_input(&self) {
+        self.change(false);
+    }
+    /// Count one observable change, and a new frame when `frame` is set, then
+    /// wake every subscriber.
+    fn change(&self, frame: bool) {
         let waiters = {
-            let mut state = self.0.lock().expect("publication lock poisoned");
-            state.generation += 1;
+            let mut state = self.state();
+            if frame {
+                state.generation += 1;
+            }
+            state.changes += 1;
             mem::take(&mut state.waiters)
         };
         for (waker, _) in waiters {
@@ -199,7 +262,7 @@ impl PublicationWatch {
     }
     /// Wake deadline subscribers using the driver's clock.
     fn advance(&self, now: Instant) {
-        let mut state = self.0.lock().expect("publication lock poisoned");
+        let mut state = self.state();
         state.now = Some(now);
         let mut ready = Vec::new();
         state.waiters.retain(|(w, d)| {
@@ -217,21 +280,16 @@ impl PublicationWatch {
     }
     /// Release all subscriptions when their only evaluation completes.
     fn clear_waiters(&self) {
-        self.0
-            .lock()
-            .expect("publication lock poisoned")
-            .waiters
-            .clear();
+        self.state().waiters.clear();
+    }
+    /// Count the pending subscribers.
+    #[cfg(test)]
+    pub(super) fn waiter_count(&self) -> usize {
+        self.state().waiters.len()
     }
     /// Earliest subscribed timeout.
     fn next_deadline(&self) -> Option<Instant> {
-        self.0
-            .lock()
-            .expect("publication lock poisoned")
-            .waiters
-            .iter()
-            .filter_map(|(_, d)| *d)
-            .min()
+        self.state().waiters.iter().filter_map(|(_, d)| *d).min()
     }
 }
 /// Coalesced notification for a suspended VM.
@@ -265,50 +323,126 @@ struct ActiveEval {
     invocation: script::ScriptInvocation,
     /// Journal origin time.
     started: Instant,
+    /// Completion receiver of an automation ticket. An evaluation that a turn
+    /// started reports in that turn's outcome instead.
+    reply: Option<oneshot::Sender<EvalOutcome>>,
 }
+
+/// The driver's one evaluation, from admission until its outcome is settled.
+#[derive(Default)]
+enum EvalSlot {
+    /// No evaluation is admitted.
+    #[default]
+    Idle,
+    /// An admitted evaluation waits for its next VM step.
+    Parked(ActiveEval),
+    /// An evaluation has ended, and settles at the end of this turn.
+    Finishing(ActiveEval, Result<ArgValue>),
+}
+
+impl EvalSlot {
+    /// Return whether no evaluation holds the slot.
+    fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    /// Return the parked evaluation.
+    fn parked(&self) -> Option<&ActiveEval> {
+        match self {
+            Self::Parked(active) => Some(active),
+            Self::Idle | Self::Finishing(..) => None,
+        }
+    }
+
+    /// Take the parked evaluation, leaving the slot idle.
+    fn take_parked(&mut self) -> Option<ActiveEval> {
+        match mem::take(self) {
+            Self::Parked(active) => Some(active),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+
+    /// Take the evaluation that has ended, with its result.
+    fn take_finishing(&mut self) -> Option<(ActiveEval, Result<ArgValue>)> {
+        match mem::take(self) {
+            Self::Finishing(active, result) => Some((active, result)),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+
+    /// Take the evaluation in any state, leaving the slot idle.
+    fn take(&mut self) -> Option<ActiveEval> {
+        match mem::take(self) {
+            Self::Idle => None,
+            Self::Parked(active) | Self::Finishing(active, _) => Some(active),
+        }
+    }
+}
+
 /// Runtime scheduling state, held independently of adapters.
 pub(super) struct Driver {
-    /// Current evaluation, if parked.
-    active: Option<ActiveEval>,
+    /// The admitted evaluation, until its outcome is settled.
+    eval: EvalSlot,
     /// VM notification shared with host futures.
     wake: Arc<VmWake>,
     /// Snapshot publication subscribers.
     pub(super) publication: PublicationWatch,
     /// Reject nested synchronous driver entry.
     pub(super) in_turn: bool,
-    /// Whether automatic startup has already been attempted.
-    pub(super) startup_attempted: bool,
-    /// Live completion receivers awaiting a terminal evaluation outcome.
-    tickets: HashMap<EvalId, oneshot::Sender<EvalOutcome>>,
+    /// Whether automatic startup has run.
+    pub(super) startup: Startup,
 }
 impl Driver {
     /// Construct an idle driver.
     pub(super) fn new(tx: UnboundedSender<AdapterEvent>) -> Self {
         Self {
-            active: None,
+            eval: EvalSlot::Idle,
             wake: Arc::new(VmWake {
                 ready: AtomicBool::new(false),
                 tx,
             }),
             publication: PublicationWatch::default(),
             in_turn: false,
-            startup_attempted: false,
-            tickets: Default::default(),
+            startup: Startup::Pending,
         }
     }
 }
 impl Canopy {
-    /// Admit an evaluation before changing retained runtime state.
+    /// Admit a top-level evaluation, or report the runtime busy.
     ///
-    /// A busy runtime is an error. Any other failure to start completes the
-    /// evaluation at once, and the returned outcome reports it with the
-    /// source's diagnostics.
-    fn start_eval(&mut self, id: EvalId, request: EvalRequest) -> Result<Option<EvalOutcome>> {
-        if self.driver.active.is_some() || self.script.host.is_eval_active() {
+    /// The runtime is busy while the driver holds an evaluation, while the
+    /// script host holds one that it started itself, and while a script runs
+    /// in a live VM scope.
+    pub(crate) fn eval_admission(&self) -> Result<()> {
+        if !self.driver.eval.is_idle()
+            || self.script.host.is_eval_active()
+            || script::in_live_scope(self)
+        {
             return Err(busy());
         }
+        Ok(())
+    }
+
+    /// Start an admitted evaluation, which then answers `reply`, or the
+    /// outcome of the turn that settles it when `reply` is `None`.
+    ///
+    /// The caller checks [`Self::eval_admission`] first. A failure to start
+    /// completes the evaluation at once, with the source's diagnostics: the
+    /// outcome goes to `reply`, or returns when there is none.
+    fn start_eval(
+        &mut self,
+        id: EvalId,
+        request: EvalRequest,
+        reply: Option<oneshot::Sender<EvalOutcome>>,
+    ) -> Option<EvalOutcome> {
         let started = self.now();
-        let origin = self.core.root_id();
+        let origin = self.core.root;
         let mut diagnostics = Vec::new();
         let prepared = (|| {
             self.prepare_frame(false)?;
@@ -328,47 +462,56 @@ impl Canopy {
                         diagnostics = found;
                         error
                     })?;
-            let mut invocation = self.script.host.start_invocation(origin, script)?;
+            let incarnation = self.core.nodes[origin].incarnation;
+            let mut invocation = self
+                .script
+                .host
+                .start_invocation(origin, incarnation, script)?;
             invocation.set_reporting_timeout(request.timeout);
-            invocation.set_origin_incarnation(self.core.nodes[origin].incarnation);
             Ok((deadline, invocation))
         })();
         let (deadline, invocation) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                let result: Result<()> = Err(error);
+                let result = Err(error);
                 self.record_eval_journal(&request.source, started, &result, &[], &[]);
-                return Ok(Some(EvalOutcome {
+                let outcome = EvalOutcome {
                     id,
-                    result: result.map(|()| ArgValue::Null),
+                    result,
                     logs: Vec::new(),
                     assertions: Vec::new(),
                     diagnostics,
-                }));
+                };
+                return match reply {
+                    Some(sender) => {
+                        let _closed = sender.send(outcome);
+                        None
+                    }
+                    None => Some(outcome),
+                };
             }
         };
-        self.driver.active = Some(ActiveEval {
+        self.driver.eval = EvalSlot::Parked(ActiveEval {
             id,
             request,
             deadline,
             gas: script::SCRIPT_GAS_LIMIT,
             invocation,
             started,
+            reply,
         });
         self.driver.wake.ready.store(true, Ordering::Release);
-        Ok(None)
+        None
     }
     /// Service one typed automation request without starting a nested turn.
     pub(super) fn service_message(&mut self, message: AutomationMessage) {
         match message {
             AutomationMessage::Callback(callback) => callback(self),
             AutomationMessage::Eval(_, _, sender) if sender.is_canceled() => {}
-            AutomationMessage::Eval(id, request, sender) => match self.start_eval(id, request) {
-                Ok(None) => {
-                    self.driver.tickets.insert(id, sender);
-                }
-                Ok(Some(outcome)) => {
-                    let _closed = sender.send(outcome);
+            AutomationMessage::Eval(id, request, sender) => match self.eval_admission() {
+                Ok(()) => {
+                    let answered = self.start_eval(id, request, Some(sender));
+                    debug_assert!(answered.is_none(), "a ticket's outcome goes to its reply");
                 }
                 Err(error) => {
                     let _closed = sender.send(EvalOutcome {
@@ -392,7 +535,7 @@ impl Canopy {
     }
     /// Register an adapter for coalesced node-worker notifications.
     pub(crate) fn poll_runtime_wake(&self, cx: &Context<'_>) -> Poll<Result<()>> {
-        if self.driver.active.is_some() && self.driver.wake.ready.load(Ordering::Acquire) {
+        if self.driver.eval.parked().is_some() && self.driver.wake.ready.load(Ordering::Acquire) {
             return Poll::Ready(Ok(()));
         }
         self.core.wake_registry.poll_notified(cx)
@@ -401,7 +544,7 @@ impl Canopy {
     pub(crate) fn next_deadline(&mut self) -> Option<Instant> {
         [
             self.poller.next_deadline(),
-            self.driver.active.as_ref().and_then(|a| a.deadline),
+            self.driver.eval.parked().and_then(|a| a.deadline),
             self.driver.publication.next_deadline(),
             self.motion_deadline(),
         ]
@@ -428,123 +571,104 @@ impl Canopy {
                 if self.core.exit_requested.is_some() {
                     break;
                 }
+                // Work an earlier input woke, such as closing an inspector
+                // that escape asked to close, lands before the next input,
+                // as it would had the inputs arrived apart.
+                self.poll_woken()?;
                 if matches!(event, Event::Mouse(_)) {
                     self.settle_layout()?;
                 }
             }
+            self.count_input();
             self.event(event)?;
         }
         Ok(())
     }
 
-    /// Advance one bounded runtime turn.
-    pub fn turn(&mut self, work: TurnInput) -> Result<TurnOutcome> {
-        if self.driver.in_turn {
-            return Err(busy());
+    /// Poll each live node whose wake is pending, once.
+    fn poll_woken(&mut self) -> Result<()> {
+        let woken = self.core.wake_registry.drain()?;
+        self.poll_owners(woken)
+    }
+
+    /// Poll each live owner in `owners` once.
+    fn poll_owners(&mut self, mut owners: Vec<PollOwner>) -> Result<()> {
+        owners.sort_unstable();
+        owners.dedup_by_key(|stamp| (stamp.node, stamp.incarnation));
+        for stamp in owners {
+            if self.core.work_stamp_valid(stamp) {
+                self.poll_node(stamp.node)?;
+            }
         }
-        self.driver.in_turn = true;
-        let result = self.turn_inner(work);
-        self.driver.in_turn = false;
-        result
+        Ok(())
+    }
+
+    /// Advance one bounded runtime turn.
+    ///
+    /// The turn takes the application's exit request whether it succeeds or
+    /// fails: a success reports it in [`TurnOutcome::exit_code`], and a
+    /// failure in [`TurnError::exit_code`]. A turn refused because another
+    /// runs takes nothing.
+    pub fn turn(&mut self, work: TurnInput) -> StdResult<TurnOutcome, TurnError> {
+        if self.driver.in_turn {
+            return Err(TurnError {
+                error: busy(),
+                exit_code: None,
+            });
+        }
+        let mut scope = TurnScope::enter(self);
+        let result = scope.turn_inner(work);
+        let exit_code = scope.core.exit_requested.take();
+        match result {
+            Ok(mut outcome) => {
+                outcome.exit_code = exit_code;
+                Ok(outcome)
+            }
+            Err(error) => Err(TurnError { error, exit_code }),
+        }
     }
     /// Dispatch, poll and publish one turn after admission.
+    ///
+    /// An evaluation that ends in this turn settles at its end on every path:
+    /// a runtime failure replaces its result, and the turn returns that
+    /// failure after the evaluation is journaled and its ticket answered.
     fn turn_inner(&mut self, work: TurnInput) -> Result<TurnOutcome> {
         let mut outcome = TurnOutcome::default();
-        let mut completed = None;
         let before = self.driver.publication.generation();
         let mut dispatch_error = None;
         self.driver.publication.advance(self.now());
         match work {
             TurnInput::Events(events) => {
                 dispatch_error = self.dispatch_batch(&events).err();
+                self.driver.publication.took_input();
             }
             TurnInput::StartEval(request) => {
+                self.eval_admission()?;
                 let id = EvalId::next();
-                if let Some(failed) = self.start_eval(id, request)? {
+                if let Some(failed) = self.start_eval(id, request, None) {
                     outcome.completed.push(failed);
                 }
                 outcome.started = Some(id);
             }
             TurnInput::CancelEval(id) => {
-                if self.driver.active.as_ref().is_some_and(|a| a.id == id) {
-                    let mut active = self.driver.active.take().expect("active evaluation exists");
-                    self.script.host.abort_invocation(&mut active.invocation)?;
-                    completed = Some((active, Err(Error::ScriptCancelled)));
+                if self.driver.eval.parked().is_some_and(|a| a.id == id)
+                    && let Some(mut active) = self.driver.eval.take_parked()
+                {
+                    // The cancelled evaluation settles now, so automation
+                    // that this turn services finds the slot idle.
+                    let aborted = self.abort_eval(&mut active);
+                    let cancelled = Err(Error::ScriptCancelled);
+                    self.settle(active, cancelled, aborted, Ok(()), &mut outcome)?;
                 }
             }
             TurnInput::Wake | TurnInput::Prepare => {}
         }
-        self.service_automation();
-        self.poller
-            .retain(|stamp| self.core.work_stamp_valid(stamp));
-        let mut due = self.poller.collect_due();
-        due.extend(self.core.wake_registry.drain()?);
-        due.sort_unstable();
-        due.dedup_by_key(|stamp| (stamp.node, stamp.incarnation));
-        for stamp in due {
-            if self.core.work_stamp_valid(stamp) {
-                self.poll_node(stamp.node)?;
-            }
-        }
-        if let Some(mut active) = self.driver.active.take() {
-            let now = self.now();
-            // Clear before registering cancellation: a concurrent receiver
-            // drop must leave a fresh wake for the next turn.
-            let vm_ready = self.driver.wake.ready.swap(false, Ordering::AcqRel);
-            let waker = Waker::from(Arc::clone(&self.driver.wake));
-            let mut cx = Context::from_waker(&waker);
-            let cancelled = self
-                .driver
-                .tickets
-                .get_mut(&active.id)
-                .is_some_and(|sender| sender.poll_canceled(&mut cx).is_ready());
-            if cancelled {
-                self.script.host.abort_invocation(&mut active.invocation)?;
-                completed = Some((active, Err(Error::ScriptCancelled)));
-            } else if active.deadline.is_some_and(|d| now >= d) {
-                self.script.host.abort_invocation(&mut active.invocation)?;
-                let timeout_ms = active
-                    .request
-                    .timeout
-                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-                completed = Some((active, Err(Error::ScriptTimeout { timeout_ms })));
-            } else if vm_ready {
-                let host = self.script.host.clone();
-                let step = host.poll_invocation(
-                    self,
-                    &mut active.invocation,
-                    &mut cx,
-                    active.gas,
-                    active.deadline.map(|d| d.saturating_duration_since(now)),
-                );
-                active.gas = active.gas.saturating_sub(step.gas_spent);
-                match step.poll {
-                    Poll::Ready(result) => completed = Some((active, result)),
-                    Poll::Pending => self.driver.active = Some(active),
-                }
-            } else {
-                self.driver.active = Some(active);
-            }
-        }
-        let prepared = self.prepare_frame(false);
-        if let Some((mut active, result)) = completed {
-            let result = prepared.and(result);
-            let (logs, assertions) = self.finish_eval(&mut active, &result);
-            let completion = EvalOutcome {
-                id: active.id,
-                result,
-                logs,
-                assertions,
-                diagnostics: Vec::new(),
-            };
-            if let Some(sender) = self.driver.tickets.remove(&active.id) {
-                let _closed = sender.send(completion);
-            } else {
-                outcome.completed.push(completion);
-            }
-        } else {
-            prepared?;
-        }
+        let failure = self.service_turn().err();
+        let prepared = match failure {
+            Some(_) => Ok(()),
+            None => self.prepare_frame(false),
+        };
+        self.settle_eval(failure, prepared, &mut outcome)?;
         if self.driver.publication.generation() != before {
             outcome.frame = Some(FrameId(self.driver.publication.generation()));
         } else {
@@ -553,10 +677,173 @@ impl Canopy {
         if let Some(error) = dispatch_error {
             return Err(error);
         }
-        outcome.exit_code = self.core.exit_requested.take();
         Ok(outcome)
     }
+
+    /// Service automation, poll due and woken owners, and step the parked
+    /// evaluation.
+    fn service_turn(&mut self) -> Result<()> {
+        self.service_automation();
+        self.poller
+            .retain(|stamp| self.core.work_stamp_valid(stamp));
+        let mut due = self.poller.collect_due();
+        due.extend(self.core.wake_registry.drain()?);
+        self.poll_owners(due)?;
+        self.step_eval().map_or(Ok(()), Err)
+    }
+
+    /// Run one VM step of the parked evaluation, or end it on cancellation or
+    /// timeout. Return a runtime failure, which the evaluation then reports.
+    fn step_eval(&mut self) -> Option<Error> {
+        let mut active = self.driver.eval.take_parked()?;
+        let now = self.now();
+        // Clear before registering cancellation: a concurrent receiver
+        // drop must leave a fresh wake for the next turn.
+        let vm_ready = self.driver.wake.ready.swap(false, Ordering::AcqRel);
+        let waker = Waker::from(Arc::clone(&self.driver.wake));
+        let mut cx = Context::from_waker(&waker);
+        let cancelled = active
+            .reply
+            .as_mut()
+            .is_some_and(|sender| sender.poll_canceled(&mut cx).is_ready());
+        if cancelled {
+            return self.end_eval(active, Err(Error::ScriptCancelled), true);
+        }
+        if active.deadline.is_some_and(|d| now >= d) {
+            let error = script::script_timeout(active.request.timeout);
+            return self.end_eval(active, Err(error), true);
+        }
+        if !vm_ready {
+            self.driver.eval = EvalSlot::Parked(active);
+            return None;
+        }
+        let host = self.script.host.clone();
+        let step = host.poll_invocation(
+            self,
+            &mut active.invocation,
+            &mut cx,
+            active.gas,
+            active.deadline.map(|d| d.saturating_duration_since(now)),
+        );
+        active.gas = active.gas.saturating_sub(step.gas_spent);
+        match step.poll {
+            Poll::Ready(result) => self.end_eval(active, result, false),
+            Poll::Pending => {
+                self.driver.eval = EvalSlot::Parked(active);
+                None
+            }
+        }
+    }
+
+    /// Move an evaluation to `Finishing` with `result`, aborting its VM work
+    /// first when `abort` is set. Return the abort's failure.
+    fn end_eval(
+        &mut self,
+        mut active: ActiveEval,
+        result: Result<ArgValue>,
+        abort: bool,
+    ) -> Option<Error> {
+        let failure = if abort {
+            self.abort_eval(&mut active)
+        } else {
+            None
+        };
+        self.driver.eval = EvalSlot::Finishing(active, result);
+        failure
+    }
+
+    /// Abort an evaluation's VM work, and return the abort's failure.
+    fn abort_eval(&self, active: &mut ActiveEval) -> Option<Error> {
+        self.script
+            .host
+            .abort_invocation(&mut active.invocation)
+            .err()
+    }
+
+    /// Settle an evaluation that ended in this turn, and return the turn's
+    /// result.
+    ///
+    /// A runtime `failure` replaces the evaluation's own result, and the turn
+    /// still returns it. Otherwise a frame failure in `prepared` joins the
+    /// evaluation's result, and the turn succeeds. With no evaluation to
+    /// settle, the turn returns the failure, or the frame result.
+    fn settle_eval(
+        &mut self,
+        failure: Option<Error>,
+        prepared: Result<()>,
+        outcome: &mut TurnOutcome,
+    ) -> Result<()> {
+        let Some((active, result)) = self.driver.eval.take_finishing() else {
+            return failure.map_or(prepared, Err);
+        };
+        self.settle(active, result, failure, prepared, outcome)
+    }
+
+    /// Settle an evaluation that has ended with `result`, as
+    /// [`Self::settle_eval`] describes.
+    fn settle(
+        &mut self,
+        mut active: ActiveEval,
+        result: Result<ArgValue>,
+        failure: Option<Error>,
+        prepared: Result<()>,
+        outcome: &mut TurnOutcome,
+    ) -> Result<()> {
+        // The error is not `Clone`: the evaluation reports its text, and the
+        // turn returns the error itself.
+        let (result, turn) = match failure {
+            Some(error) => (Err(Error::Driver(error.to_string())), Err(error)),
+            None => (prepared.and(result), Ok(())),
+        };
+        let (logs, assertions) = self.finish_eval(&mut active, &result);
+        let completion = EvalOutcome {
+            id: active.id,
+            result,
+            logs,
+            assertions,
+            diagnostics: Vec::new(),
+        };
+        match active.reply.take() {
+            Some(sender) => {
+                let _closed = sender.send(completion);
+            }
+            None => outcome.completed.push(completion),
+        }
+        turn
+    }
 }
+/// A turn in progress, which admits no nested turn until it ends, by return
+/// or by unwind.
+struct TurnScope<'a>(&'a mut Canopy);
+
+impl<'a> TurnScope<'a> {
+    /// Mark a turn as running on `canopy`.
+    fn enter(canopy: &'a mut Canopy) -> Self {
+        canopy.driver.in_turn = true;
+        Self(canopy)
+    }
+}
+
+impl Deref for TurnScope<'_> {
+    type Target = Canopy;
+
+    fn deref(&self) -> &Canopy {
+        self.0
+    }
+}
+
+impl DerefMut for TurnScope<'_> {
+    fn deref_mut(&mut self) -> &mut Canopy {
+        self.0
+    }
+}
+
+impl Drop for TurnScope<'_> {
+    fn drop(&mut self) {
+        self.0.driver.in_turn = false;
+    }
+}
+
 /// Structured admission error shared by driver entry points.
 fn busy() -> Error {
     Error::ScriptBusy("another runtime turn or evaluation is active".into())
@@ -607,9 +894,10 @@ impl Canopy {
 
     /// Drive bounded turns inside the owned blocking runtime.
     async fn eval_async(&mut self, request: EvalRequest) -> Result<EvalOutcome> {
-        if self.driver.in_turn || self.driver.active.is_some() || script::in_live_scope(self) {
+        if self.driver.in_turn {
             return Err(busy());
         }
+        self.eval_admission()?;
         let events = self.event_rx.take().ok_or_else(busy)?;
         let mut guard = HeadlessEval {
             canopy: self,
@@ -624,8 +912,8 @@ impl Canopy {
 
     /// Release pending work and preserve its diagnostics on driver failure.
     fn abort_headless_eval<T>(&mut self, result: &Result<T>) {
-        if let Some(mut active) = self.driver.active.take() {
-            if let Err(error) = self.script.host.abort_invocation(&mut active.invocation) {
+        if let Some(mut active) = self.driver.eval.take() {
+            if let Some(error) = self.abort_eval(&mut active) {
                 tracing::error!(%error, "aborting failed headless evaluation");
             }
             self.finish_eval(&mut active, result);
@@ -779,10 +1067,11 @@ impl Drop for Canopy {
             tracing::error!(%error, "closing wake registry");
         }
         self.driver.publication.clear_waiters();
-        self.driver.active.take();
-        for (id, sender) in self.driver.tickets.drain() {
+        if let Some(mut active) = self.driver.eval.take()
+            && let Some(sender) = active.reply.take()
+        {
             let _closed = sender.send(EvalOutcome {
-                id,
+                id: active.id,
                 result: Err(Error::Driver(
                     "application stopped before evaluation completed".into(),
                 )),
@@ -801,6 +1090,19 @@ mod tests {
     use futures::executor::block_on;
 
     use super::*;
+
+    #[test]
+    fn regression_a_turn_error_prints_each_cause_once() {
+        let failure = TurnError {
+            error: Error::app("broke"),
+            exit_code: None,
+        };
+        assert_eq!(failure.to_string(), failure.error.to_string());
+        assert!(
+            failure.source().is_none(),
+            "the display already shows the inner error"
+        );
+    }
 
     #[test]
     fn selector_rotates_between_ready_input_wake_and_deadline() -> Result<()> {

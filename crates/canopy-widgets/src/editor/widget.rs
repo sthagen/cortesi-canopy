@@ -1,14 +1,11 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, mem::size_of};
 
 use canopy::{
     Context, EventOutcome, NodeName, Register, Setup, ViewContext, Widget, derive_commands,
     error::Result,
     geom::{Line, Point, Rect, Size},
     input::{Event, key, mouse},
-    layout::{
-        CanvasContext, Constraint, MeasureConstraints, Measurement, RevealAlign, ScrollAxis,
-        ScrollMark,
-    },
+    layout::{CanvasContext, MeasureConstraints, Measurement, RevealAlign, ScrollAxis, ScrollMark},
     render::{
         Render,
         cursor::{self, CursorRequest},
@@ -23,25 +20,16 @@ use super::{
         LayoutCache, LineLayout, Wrap, WrapSegment, layout_line, metrics, point_for_position,
     },
     search::{PromptState, SearchDirection, SearchState},
-    vi::{ViMode, ViState},
+    vi::{Entry, InsertKey, Target, ViMode, ViState},
 };
 use crate::{
     CLEAR_INTENT,
     click::ClickTracker,
-    highlight::{HighlightSpan, Highlighter},
+    highlight::{HighlightSpan, Highlighter, SpanWalk},
     register_clear_intent, run_paint,
-    scrollbar::ScrollbarGlyphs,
     text_buffer::{Selection, TextBuffer, TextPosition, TextRange, single_line},
+    view_search,
 };
-
-/// Rows of context kept above a revealed search match, when space allows.
-const SEARCH_MATCH_TOP_CONTEXT: u32 = 3;
-
-/// Glyph of a search-match mark on a scrollbar track.
-///
-/// This is the shared thin track vertical, so a mark blends into the
-/// surrounding divider or border and only its color stands out.
-const SEARCH_MARK: char = ScrollbarGlyphs::THIN.track_vertical;
 
 /// One text-entry action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,15 +98,57 @@ pub struct Editor {
     pub(super) highlighter: Option<Box<dyn Highlighter>>,
     /// Cached syntax highlight spans.
     pub(super) highlight_cache: HighlightCache,
+    /// Fixed geometry of a prepared view until its next publication.
+    prepared_width: Option<u32>,
+    /// The ranges that the host marks, and the revision of the text that
+    /// they address.
+    marks: (Vec<TextRange>, u64),
+}
+
+/// The style of the ranges that a host marks with [`Editor::set_marks`].
+pub const MARK_STYLE: &str = "editor/mark";
+
+/// Owned text and wrapping prepared before publication to a read-only editor.
+///
+/// Construct this on a worker when scanning or wrapping a large source would
+/// interrupt interaction. The width includes the line-number gutter.
+#[derive(Debug)]
+pub struct PreparedEditorView {
+    /// Owned text and initial cursor state for the next publication.
+    buffer: TextBuffer,
+    /// Prepared logical lines and soft-wrap segments.
+    layout: LayoutCache,
+    /// Editor preferences captured by the preparation.
+    config: EditorConfig,
+    /// Allocated content width, including any line-number gutter.
+    width: u32,
+    /// Conservative retained-storage estimate computed on the worker.
+    derived_bytes: usize,
+}
+
+impl PreparedEditorView {
+    /// Conservative retained storage estimate, computed during preparation.
+    /// Includes rope text/tree storage, wrapping, and the mounted Editor value.
+    pub fn derived_bytes(&self) -> usize {
+        self.derived_bytes
+    }
+}
+
+/// Highlight spans prepared off the render path, one list per logical line.
+struct PreparedSpans(Vec<Vec<HighlightSpan>>);
+
+impl Highlighter for PreparedSpans {
+    fn highlight_line(&self, line: usize, _text: &str) -> Vec<HighlightSpan> {
+        self.0.get(line).cloned().unwrap_or_default()
+    }
 }
 
 /// Mouse selection tracking state.
 #[derive(Debug, Clone)]
 pub(super) struct MouseState {
-    /// Whether a drag selection is active.
-    selecting: bool,
-    /// Anchor position for the selection.
-    anchor: Option<TextPosition>,
+    /// The anchor of the selection that a drag extends, only while the
+    /// button is down.
+    drag: Option<TextPosition>,
     /// Multi-click tracking state.
     click_state: ClickTracker,
 }
@@ -137,6 +167,47 @@ struct RenderLineContext<'a, 'b> {
     /// other matches. The effect stack is constant for one widget render,
     /// so these resolve once per frame.
     styles: CellStyles,
+    /// The logical line the last display row drew, which the line's other
+    /// rows reuse.
+    line: Option<LineText>,
+    /// What the frame paints as selected.
+    selection: SelectionPaint,
+}
+
+/// What one frame paints as selected.
+struct SelectionPaint {
+    /// The selected range.
+    range: TextRange,
+    /// In visual mode, the span of positions whose line breaks are
+    /// selected, both ends included. The end of a line in the span paints
+    /// one selected cell after the text.
+    breaks: Option<(TextPosition, TextPosition)>,
+}
+
+/// The text of one logical line.
+struct LineText {
+    /// Index of the line.
+    index: usize,
+    /// Text of the line, without its separator.
+    text: String,
+    /// Length of the text in chars.
+    chars: usize,
+}
+
+impl LineText {
+    /// Return the text of chars `start..end`.
+    fn chars(&self, start: usize, end: usize) -> &str {
+        if self.chars == self.text.len() {
+            return &self.text[start.min(self.chars)..end.min(self.chars)];
+        }
+        let byte = |char: usize| {
+            self.text
+                .char_indices()
+                .nth(char)
+                .map_or(self.text.len(), |(byte, _)| byte)
+        };
+        &self.text[byte(start)..byte(end.max(start))]
+    }
 }
 
 /// The four effect-applied cell styles a display line draws with.
@@ -149,16 +220,25 @@ struct CellStyles {
     search_current: Style,
     /// Style for other search matches.
     search_match: Style,
+    /// Style for the ranges that the host marks.
+    mark: Style,
 }
 
 impl<'a, 'b> RenderLineContext<'a, 'b> {
     /// Construct a new render context, resolving the fixed cell styles once.
-    fn new(r: &'a mut Render<'b>, view_rect: Rect, origin: Point, gutter_width: u32) -> Self {
+    fn new(
+        r: &'a mut Render<'b>,
+        view_rect: Rect,
+        origin: Point,
+        gutter_width: u32,
+        selection: SelectionPaint,
+    ) -> Self {
         let styles = CellStyles {
             text: r.resolve_style("text"),
             selection: r.resolve_style("selection"),
-            search_current: r.resolve_style("search/current"),
-            search_match: r.resolve_style("search/match"),
+            search_current: r.resolve_style(view_search::CURRENT),
+            search_match: r.resolve_style(view_search::MATCH),
+            mark: r.resolve_style(MARK_STYLE),
         };
         Self {
             r,
@@ -166,6 +246,8 @@ impl<'a, 'b> RenderLineContext<'a, 'b> {
             origin,
             gutter_width,
             styles,
+            line: None,
+            selection,
         }
     }
 }
@@ -218,7 +300,7 @@ impl HighlightCache {
 #[derive_commands]
 impl Editor {
     /// Construct an editor with a configuration.
-    pub fn with_config(text: impl Into<String>, config: EditorConfig) -> Self {
+    pub fn new(text: impl Into<String>, config: EditorConfig) -> Self {
         let mut buffer = TextBuffer::new(text);
         buffer.set_cursor(TextPosition::new(0, 0));
         let preferred_column = buffer.column_for_position(buffer.cursor(), config.tab_stop);
@@ -237,6 +319,26 @@ impl Editor {
             mouse: MouseState::new(),
             highlighter: None,
             highlight_cache: HighlightCache::new(),
+            prepared_width: None,
+            marks: (Vec::new(), 0),
+        }
+    }
+
+    /// Mark `ranges` of the text with [`MARK_STYLE`], under the selection
+    /// and the search matches. A host marks text that it put in place, or
+    /// text that it is about to change. The marks last until the editor takes
+    /// a key, its text changes, or the host marks other ranges. A range may
+    /// span lines.
+    pub fn set_marks(&mut self, ranges: Vec<TextRange>) {
+        self.marks = (ranges, self.buffer.revision());
+    }
+
+    /// Return the ranges that the host marks, or none once the marks end.
+    pub fn marks(&self) -> &[TextRange] {
+        if self.marks.1 == self.buffer.revision() {
+            &self.marks.0
+        } else {
+            &[]
         }
     }
 
@@ -246,7 +348,19 @@ impl Editor {
     }
 
     /// Replace the editor configuration.
+    ///
+    /// A change of edit mode ends the entry of the old mode: an open prompt
+    /// closes, text mode commits its typing, and a vi editor leaves for
+    /// normal mode. A configuration that keeps the mode keeps the prompt.
     pub fn set_config(&mut self, config: EditorConfig) {
+        if config.mode != self.config.mode {
+            self.close_prompt();
+            match self.config.mode {
+                EditMode::Text => self.buffer.commit_transaction(),
+                EditMode::Vi => self.set_vi_mode(ViMode::Normal),
+            }
+        }
+        self.prepared_width = None;
         self.config = config;
         self.update_preferred_column();
     }
@@ -256,14 +370,161 @@ impl Editor {
         self.buffer.text()
     }
 
+    /// Return the revision of the text. It rises with each change, an undo,
+    /// a redo, or [`Self::set_text`], and never repeats, so a caller can
+    /// cache work on the text by its revision.
+    pub fn revision(&self) -> u64 {
+        self.buffer.revision()
+    }
+
     /// Replace the buffer contents.
+    ///
+    /// An open prompt closes and a pointer drag ends. The mode stays, and
+    /// the typing of an insert ends.
     pub fn set_text(&mut self, text: impl Into<String>) {
+        self.close_prompt();
+        self.mouse.end_drag();
+        self.end_entry();
+        self.prepared_width = None;
+        let revision = self.buffer.revision();
         self.buffer = TextBuffer::new(text);
+        self.buffer.follow_revision(revision);
         self.buffer.set_cursor(TextPosition::new(0, 0));
         self.update_preferred_column();
         self.highlight_cache.clear();
         self.layout = LayoutCache::new();
         self.search = SearchState::new();
+    }
+
+    /// Prepare text and wrapping without a mounted editor or UI context.
+    pub fn prepare_view(
+        text: impl Into<String>,
+        config: EditorConfig,
+        width: u32,
+    ) -> PreparedEditorView {
+        let mut editor = Self::new(text, config);
+        let wrap = editor.wrap(width);
+        editor.layout.sync(&mut editor.buffer, wrap);
+        let derived_bytes = size_of::<Self>()
+            .saturating_add(editor.buffer.storage_bytes())
+            .saturating_add(editor.layout.storage_bytes());
+        PreparedEditorView {
+            buffer: editor.buffer,
+            layout: editor.layout,
+            config: editor.config,
+            width,
+            derived_bytes,
+        }
+    }
+
+    /// Publish prepared text without requesting focus or revealing the cursor.
+    ///
+    /// With `preserve`, selection and interaction state survive. The caller
+    /// must preserve the selected prefix or remap the selection afterwards.
+    /// Undo history belongs to the replaced buffer and is discarded. An open
+    /// prompt closes either way.
+    pub fn publish_view(&mut self, prepared: PreparedEditorView, preserve: bool) {
+        self.close_prompt();
+        self.end_entry();
+        let selection = self.buffer.selection();
+        self.buffer = prepared.buffer;
+        self.layout = prepared.layout;
+        self.config = prepared.config;
+        self.prepared_width = Some(prepared.width);
+        if preserve {
+            self.buffer.set_selection(selection);
+            self.snap_visual_ends();
+        } else {
+            self.vi = ViState::new();
+            self.mouse = MouseState::new();
+            self.yank.clear();
+            self.yank_linewise = false;
+        }
+        self.search = SearchState::new();
+        self.highlighter = None;
+        self.highlight_cache.clear();
+        self.cursor_view_point = None;
+        self.update_preferred_column();
+    }
+
+    /// Return the selection endpoints in logical character coordinates.
+    ///
+    /// The range of the selection is half-open. In vi visual mode it holds
+    /// what Vim's inclusive selection holds: a character selection holds
+    /// the characters at both ends, so a new selection holds the character
+    /// at the cursor. An end on the end of a line holds the line break, if
+    /// one follows. A line selection runs from the start of its first line
+    /// to the end of its last line, without the line break after it. The
+    /// head is the end at the cursor, so it lies after the cursor when the
+    /// cursor follows the anchor.
+    pub fn selection(&self) -> Selection {
+        match self.visual_mode() {
+            Some(mode) => self.visual_selection(mode),
+            None => self.buffer.selection(),
+        }
+    }
+
+    /// Replace selection endpoints without scrolling or taking focus.
+    ///
+    /// In vi visual mode, the selection names the range to select, in the
+    /// form that [`Self::selection`] returns, so the two round-trip. A
+    /// character selection then holds the characters of the range, or the
+    /// character at an empty range. A line selection holds the lines of the
+    /// range, and its ends keep their columns.
+    ///
+    /// The typing before the call commits as one undo step, and a vi insert
+    /// repeats only the typing after it.
+    pub fn set_selection(&mut self, selection: Selection) {
+        self.end_entry();
+        match self.visual_mode() {
+            Some(mode) => self.set_visual_selection(mode, selection),
+            None => self.buffer.set_selection(selection),
+        }
+        self.update_preferred_column();
+    }
+
+    /// Return whether the pointer currently owns an unfinished selection.
+    pub fn selection_drag_active(&self) -> bool {
+        self.mouse.drag.is_some()
+    }
+
+    /// End an unfinished pointer gesture, retaining its selected text.
+    /// The host that owns pointer capture must release it separately.
+    pub fn end_selection_drag(&mut self) {
+        self.mouse.end_drag();
+    }
+
+    /// Map a prepared content point to a logical text position.
+    ///
+    /// The point includes the line-number gutter. Prepare or render a view
+    /// before using this mapping.
+    pub fn position_at(&self, point: Point) -> TextPosition {
+        self.layout.position_in_row(
+            &self.buffer,
+            point.y as usize,
+            point.x.saturating_sub(self.gutter_width()) as usize,
+        )
+    }
+
+    /// Map a logical text position to its prepared content point.
+    pub fn point_at(&self, position: TextPosition) -> Point {
+        let mut point = self.layout.point_for_position(&self.buffer, position);
+        point.x = point.x.saturating_add(self.gutter_width());
+        point
+    }
+
+    /// Install already prepared highlighting without a whole-source render
+    /// scan.
+    pub fn set_highlight_spans(&mut self, lines: Vec<Vec<HighlightSpan>>) {
+        self.highlighter = Some(Box::new(PreparedSpans(lines)));
+        self.highlight_cache.clear();
+        self.highlight_cache.revision = Some(self.buffer.revision());
+    }
+
+    /// Install matches without revealing them or moving the selection.
+    pub fn set_matches_preserving_position(&mut self, matches: Vec<TextRange>) {
+        let cursor = self.buffer.cursor();
+        self.search.set_matches(&self.buffer, matches, cursor);
     }
 
     /// Clear what the editor edits, for [`CLEAR_INTENT`]: the field of an
@@ -277,18 +538,16 @@ impl Editor {
         if self.clear_prompt() {
             return true;
         }
-        self.commit_text_entry_transaction();
         if let Some(ViMode::Visual(_)) = self.vi_mode() {
             self.exit_visual();
         }
+        // The clear stands alone in the history, and the typing after it
+        // starts a new step.
+        self.end_entry();
         let last = self.buffer.line_count().saturating_sub(1);
         let end = TextPosition::new(last, self.buffer.line_char_len(last));
         if end != TextPosition::new(0, 0) {
             self.replace_range(TextRange::new(TextPosition::new(0, 0), end), "");
-        }
-        // Insert mode groups its typing into one edit from its start.
-        if self.vi_mode() == Some(ViMode::Insert) {
-            self.begin_text_entry_transaction();
         }
         self.update_preferred_column();
         self.ensure_cursor_visible(ctx);
@@ -333,29 +592,56 @@ impl Editor {
         true
     }
 
-    /// Undo the last edit unless the editor is read-only.
+    /// Undo the last edit unless the editor is read-only, and return
+    /// whether an edit went. An open undo group commits first, so its edits
+    /// are the ones that go, and an insert session stays open with a new
+    /// group from its next key.
     pub(super) fn undo_edit(&mut self) -> bool {
-        let Some(buffer) = self.editable() else {
-            return false;
-        };
-        buffer.undo();
-        true
+        let undone = self.editable().is_some_and(TextBuffer::undo);
+        if undone {
+            self.history_moved();
+        }
+        undone
     }
 
-    /// Redo the last undone edit unless the editor is read-only.
+    /// Redo the last undone edit unless the editor is read-only, as
+    /// [`Self::undo_edit`] undoes.
     pub(super) fn redo_edit(&mut self) -> bool {
-        let Some(buffer) = self.editable() else {
-            return false;
-        };
-        buffer.redo();
-        true
+        let redone = self.editable().is_some_and(TextBuffer::redo);
+        if redone {
+            self.history_moved();
+        }
+        redone
+    }
+
+    /// Follow an undo or a redo that moved the history: an open prompt
+    /// closes, and an insert session repeats only the typing after it.
+    fn history_moved(&mut self) {
+        self.close_prompt();
+        self.vi.restart_segment();
+    }
+
+    /// Close an open prompt, whose state was built from the text. The
+    /// replacements of a confirmation do not close it.
+    pub(super) fn close_prompt(&mut self) {
+        self.prompt = None;
+    }
+
+    /// End the text entry at a relocation of the cursor or a change of the
+    /// text from outside: the typing before it commits as one undo step, as
+    /// in Vim, and a vi insert session repeats only the typing after it.
+    pub(super) fn end_entry(&mut self) {
+        self.buffer.commit_transaction();
+        if self.config.mode == EditMode::Vi {
+            self.vi.end_segment();
+        }
     }
 
     /// Compute the line-number gutter width.
     pub(super) fn gutter_width(&self) -> u32 {
         match self.config.line_numbers {
             LineNumbers::None => 0,
-            LineNumbers::Absolute | LineNumbers::Relative => {
+            LineNumbers::Absolute => {
                 let digits = self.buffer.line_count().max(1).to_string().len() as u32;
                 digits.saturating_add(1)
             }
@@ -388,12 +674,13 @@ impl Editor {
     /// the caret: one for an editor that accepts focus, so a caret after a
     /// word at the wrap width still shows, and none for a display.
     fn caret_column(&self) -> u32 {
-        u32::from(self.config.wrap == WrapMode::Soft && self.config.interaction.focusable())
+        u32::from(self.config.wrap.wraps() && self.config.interaction.focusable())
     }
 
     /// Return how the layout wraps lines for a content width. The text
     /// fills the width less the gutter and the caret column.
     pub(super) fn wrap(&self, width: u32) -> Wrap {
+        let width = self.prepared_width.unwrap_or(width);
         let caret = self.caret_column();
         let text_width = width
             .saturating_sub(self.gutter_width())
@@ -415,22 +702,20 @@ impl Editor {
             .unwrap_or_else(|| metrics(&self.buffer, wrap))
     }
 
-    /// Synchronize layout and return the cursor position in content
-    /// coordinates.
-    pub(super) fn update_layout(&mut self, view_rect: Rect, gutter_width: u32) -> Point {
+    /// Synchronize layout and cache the cursor position in view coordinates.
+    pub(super) fn update_layout(&mut self, view_rect: Rect) {
         let wrap = self.wrap(view_rect.w);
         self.layout.sync(&mut self.buffer, wrap);
         let cursor = self.buffer.cursor();
         let point = self.layout.point_for_position(&self.buffer, cursor);
         let cursor_point = Point {
-            x: point.x.saturating_add(gutter_width),
+            x: point.x.saturating_add(self.gutter_width()),
             y: point.y,
         };
         self.cursor_view_point = view_rect.contains_point(cursor_point).then(|| Point {
             x: cursor_point.x - view_rect.tl.x,
             y: cursor_point.y - view_rect.tl.y,
         });
-        cursor_point
     }
 
     /// Synchronize the wrap layout and reveal the cursor once layout settles.
@@ -439,7 +724,7 @@ impl Editor {
     /// final content width, so edits and resizes in the same turn count.
     pub(super) fn ensure_cursor_visible(&mut self, ctx: &mut dyn Context) {
         let view_rect = ctx.view().view_rect();
-        self.update_layout(view_rect, self.gutter_width());
+        self.update_layout(view_rect);
         ctx.reveal_anchor(RevealAlign::Nearest);
     }
 
@@ -488,7 +773,7 @@ impl Editor {
     /// column of the first one, also through rows too short for it.
     pub(super) fn move_row(&mut self, delta: isize, ctx: &dyn Context) {
         let view_rect = ctx.view().view_rect();
-        self.update_layout(view_rect, self.gutter_width());
+        self.update_layout(view_rect);
         let point = self
             .layout
             .point_for_position(&self.buffer, self.buffer.cursor());
@@ -581,16 +866,6 @@ impl Editor {
         true
     }
 
-    /// Begin a grouped text-entry transaction if needed.
-    pub(super) fn begin_text_entry_transaction(&mut self) {
-        self.buffer.begin_transaction();
-    }
-
-    /// Commit the active text-entry transaction if present.
-    pub(super) fn commit_text_entry_transaction(&mut self) {
-        self.buffer.commit_transaction();
-    }
-
     /// Return whether `key` edits text in text-entry mode.
     fn is_text_edit_key(key: key::Key) -> bool {
         matches!(
@@ -643,27 +918,27 @@ impl Editor {
         match event {
             Event::Key(key) => match self.text_command(*key, ctx.view().view_rect().w) {
                 Some(TextCommand::Insert(character)) => {
-                    self.begin_text_entry_transaction();
+                    self.buffer.begin_transaction();
                     self.handle_insert_text(character.encode_utf8(&mut [0; 4]));
                     self.ensure_cursor_visible(ctx);
                     EventOutcome::Handle
                 }
                 Some(TextCommand::Backspace) => {
-                    self.commit_text_entry_transaction();
+                    self.end_entry();
                     if self.handle_delete_backward() {
                         self.ensure_cursor_visible(ctx);
                     }
                     EventOutcome::Handle
                 }
                 Some(TextCommand::Delete) => {
-                    self.commit_text_entry_transaction();
+                    self.end_entry();
                     if self.handle_delete_forward() {
                         self.ensure_cursor_visible(ctx);
                     }
                     EventOutcome::Handle
                 }
                 Some(TextCommand::Move(TextMove::Left)) => {
-                    self.commit_text_entry_transaction();
+                    self.end_entry();
                     let moved = self.buffer.move_left(self.config.multiline);
                     if moved {
                         self.update_preferred_column();
@@ -672,7 +947,7 @@ impl Editor {
                     EventOutcome::Handle
                 }
                 Some(TextCommand::Move(TextMove::Right)) => {
-                    self.commit_text_entry_transaction();
+                    self.end_entry();
                     let moved = self.buffer.move_right(self.config.multiline);
                     if moved {
                         self.update_preferred_column();
@@ -681,33 +956,33 @@ impl Editor {
                     EventOutcome::Handle
                 }
                 Some(TextCommand::Move(TextMove::Up)) => {
-                    self.commit_text_entry_transaction();
+                    self.end_entry();
                     self.move_row(-1, ctx);
                     self.ensure_cursor_visible(ctx);
                     EventOutcome::Handle
                 }
                 Some(TextCommand::Move(TextMove::Down)) => {
-                    self.commit_text_entry_transaction();
+                    self.end_entry();
                     self.move_row(1, ctx);
                     self.ensure_cursor_visible(ctx);
                     EventOutcome::Handle
                 }
                 Some(TextCommand::Move(TextMove::Home)) => {
-                    self.commit_text_entry_transaction();
+                    self.end_entry();
                     self.buffer.move_line_start();
                     self.update_preferred_column();
                     self.ensure_cursor_visible(ctx);
                     EventOutcome::Handle
                 }
                 Some(TextCommand::Move(TextMove::End)) => {
-                    self.commit_text_entry_transaction();
+                    self.end_entry();
                     self.buffer.move_line_end();
                     self.update_preferred_column();
                     self.ensure_cursor_visible(ctx);
                     EventOutcome::Handle
                 }
                 Some(TextCommand::Newline) => {
-                    self.commit_text_entry_transaction();
+                    self.end_entry();
                     self.handle_insert_text("\n");
                     self.ensure_cursor_visible(ctx);
                     EventOutcome::Handle
@@ -717,20 +992,20 @@ impl Editor {
                     // bubbles, including Esc. A read-only edit key returns
                     // before the commit.
                     if !(self.config.interaction.read_only() && Self::is_text_edit_key(*key)) {
-                        self.commit_text_entry_transaction();
+                        self.end_entry();
                     }
                     EventOutcome::Ignore
                 }
             },
             Event::Paste(_) if self.config.interaction.read_only() => EventOutcome::Ignore,
             Event::Paste(content) => {
-                self.begin_text_entry_transaction();
+                self.buffer.begin_transaction();
                 self.handle_insert_text(content);
                 self.ensure_cursor_visible(ctx);
                 EventOutcome::Handle
             }
             _ => {
-                self.commit_text_entry_transaction();
+                self.end_entry();
                 EventOutcome::Ignore
             }
         }
@@ -745,7 +1020,7 @@ impl Editor {
         let view = ctx.view();
         let view_rect = view.view_rect();
         let gutter_width = self.gutter_width();
-        self.update_layout(view_rect, gutter_width);
+        self.update_layout(view_rect);
         // A drag beyond the top or left edge selects toward the start.
         let content_point = view.viewport_to_content(event.location)?.clamped_point();
         let mut text_point = content_point;
@@ -757,41 +1032,37 @@ impl Editor {
         Ok(match event.action {
             mouse::Action::Down if event.button == mouse::Button::Left => {
                 ctx.set_focus(ctx.node_id())?;
-                match self.mouse.click_state.count(content_point) {
+                // A click ends visual mode, so the pointer selects plain
+                // ranges.
+                if self.visual_mode().is_some() {
+                    self.transition(Target::Normal);
+                }
+                self.end_entry();
+                let (anchor, head) = match self.mouse.click_state.count(content_point, ctx.now()) {
                     2 => {
                         let range = word_range(&self.buffer, pos);
-                        self.mouse.selecting = true;
-                        self.mouse.anchor = Some(range.start);
-                        self.buffer
-                            .set_selection(Selection::new(range.start, range.end));
+                        (range.start, range.end)
                     }
-                    3 => {
-                        let start = TextPosition::new(pos.line, 0);
-                        let end = self.buffer.line_end_position(pos.line, true);
-                        self.mouse.selecting = true;
-                        self.mouse.anchor = Some(start);
-                        self.buffer.set_selection(Selection::new(start, end));
-                    }
-                    _ => {
-                        self.mouse.selecting = true;
-                        self.mouse.anchor = Some(pos);
-                        self.buffer.set_selection(Selection::new(pos, pos));
-                    }
-                }
+                    3 => (
+                        TextPosition::new(pos.line, 0),
+                        self.buffer.line_end_position(pos.line, true),
+                    ),
+                    _ => (pos, pos),
+                };
+                self.mouse.drag = Some(anchor);
+                self.buffer.set_selection(Selection::new(anchor, head));
                 self.update_preferred_column();
                 true
             }
             mouse::Action::Drag if event.button == mouse::Button::Left => {
-                if self.mouse.selecting
-                    && let Some(anchor) = self.mouse.anchor
-                {
+                if let Some(anchor) = self.mouse.drag {
                     self.buffer.set_selection(Selection::new(anchor, pos));
                     self.update_preferred_column();
                 }
                 true
             }
             mouse::Action::Up if event.button == mouse::Button::Left => {
-                self.mouse.selecting = false;
+                self.mouse.end_drag();
                 true
             }
             _ => false,
@@ -812,12 +1083,7 @@ impl Editor {
 
         if ctx.gutter_width > 0 {
             let gutter_line = Line::new(ctx.origin.x, line_y, ctx.gutter_width);
-            let number_text = line_number_text(
-                self.config.line_numbers == LineNumbers::Relative,
-                line_idx,
-                self.buffer.cursor().line,
-                ctx.gutter_width,
-            );
+            let number_text = line_number_text(line_idx, ctx.gutter_width);
             // The cursor marks the line the user would edit. An editor that
             // declines focus is a display with no cursor to place, so its
             // gutter marks no current line.
@@ -830,12 +1096,26 @@ impl Editor {
             ctx.r.text(style, gutter_line, &number_text)?;
         }
 
-        let selection = self.buffer.selection();
-        let selection_range = selection.range();
-        let selection_active = !selection.is_empty();
+        let line: &LineText = match &mut ctx.line {
+            Some(line) if line.index == line_idx => line,
+            slot => {
+                let text = self.buffer.line_text(line_idx);
+                slot.insert(LineText {
+                    index: line_idx,
+                    chars: text.chars().count(),
+                    text,
+                })
+            }
+        };
+        let selection_range = ctx.selection.range;
+        let selection_active = !selection_range.is_empty();
         let selection_on_line = selection_active
             && line_idx >= selection_range.start.line
             && line_idx <= selection_range.end.line;
+        let line_break_selected = ctx.selection.breaks.is_some_and(|(first, last)| {
+            let end = TextPosition::new(line_idx, line.chars);
+            first <= end && end <= last
+        }) && segment.end_char >= line.chars;
         let line_start_sel = if selection_on_line && selection_range.start.line == line_idx {
             selection_range.start.column
         } else {
@@ -844,21 +1124,36 @@ impl Editor {
         let line_end_sel = if selection_on_line && selection_range.end.line == line_idx {
             selection_range.end.column
         } else {
-            self.buffer.line_char_len(line_idx)
+            line.chars
         };
 
+        let marked: Vec<(usize, usize)> = self
+            .marks()
+            .iter()
+            .filter(|range| range.start.line <= line_idx && line_idx <= range.end.line)
+            .map(|range| {
+                let start = if range.start.line == line_idx {
+                    range.start.column
+                } else {
+                    0
+                };
+                let end = if range.end.line == line_idx {
+                    range.end.column
+                } else {
+                    line.chars
+                };
+                (start, end)
+            })
+            .collect();
+
         let highlight_spans: &[HighlightSpan] = match &self.highlighter {
-            Some(highlighter) => {
-                let buffer = &self.buffer;
-                self.highlight_cache.spans_for_line(line_idx, || {
-                    highlighter.highlight_line(line_idx, &buffer.line_text(line_idx))
-                })
-            }
+            Some(highlighter) => self.highlight_cache.spans_for_line(line_idx, || {
+                highlighter.highlight_line(line_idx, &line.text)
+            }),
             None => &[],
         };
 
-        let mut span_idx = 0usize;
-        let mut span_style: Option<Style> = None;
+        let mut span_walk = SpanWalk::new(highlight_spans);
         let search_ranges = self.search.matches_for_line(line_idx);
         let current_search = self
             .search
@@ -866,19 +1161,17 @@ impl Editor {
             .filter(|r| r.start.line == line_idx);
         let current_search_range = current_search.map(|r| (r.start.column, r.end.column));
 
-        let segment_text = self.buffer.range_text(TextRange::new(
-            TextPosition::new(line_idx, segment.start_char),
-            TextPosition::new(line_idx, segment.end_char),
-        ));
+        let segment_text = line.chars(segment.start_char, segment.end_char);
 
         let text_style = ctx.styles.text.clone();
         let selection_style = ctx.styles.selection.clone();
         let search_current_style = ctx.styles.search_current.clone();
         let search_match_style = ctx.styles.search_match.clone();
+        let mark_style = ctx.styles.mark.clone();
 
         run_paint::paint_run(
             ctx.r,
-            &segment_text,
+            segment_text,
             run_paint::column(segment.start_col),
             ctx.gutter_width,
             segment.start_char,
@@ -900,31 +1193,42 @@ impl Editor {
                     .any(|range| g_start < range.end.column && g_end > range.start.column)
                 {
                     search_match_style.clone()
+                } else if marked
+                    .iter()
+                    .any(|&(start, end)| g_start < end && g_end > start)
+                {
+                    mark_style.clone()
                 } else {
-                    let mut chosen = text_style.clone();
-                    while let Some(span) = highlight_spans.get(span_idx) {
-                        if span.range.end <= g_start {
-                            span_idx = span_idx.saturating_add(1);
-                            span_style = None;
-                            continue;
-                        }
-                        if span.range.start < g_end && span.range.end > g_start {
-                            let resolved = span_style
-                                .get_or_insert_with(|| span.paint_style(render, &text_style));
-                            chosen = resolved.clone();
-                        }
-                        break;
-                    }
-                    chosen
+                    span_walk.style(render, &text_style, g_start, g_end)
                 }
             },
-        )
+        )?;
+        if line_break_selected {
+            // The cell after the text shows that the selection holds the
+            // line break.
+            let text_end = ctx.gutter_width.saturating_add(run_paint::column(
+                segment.end_col.saturating_sub(segment.start_col),
+            ));
+            if let Some(draw) = text_end.checked_sub(ctx.view_rect.tl.x)
+                && draw < ctx.view_rect.w
+            {
+                let cell = Point {
+                    x: ctx.origin.x.saturating_add(draw),
+                    y: line_y,
+                };
+                ctx.r
+                    .put_cell(selection_style.resolve_at(line_rect, cell), cell, ' ')?;
+            }
+        }
+        Ok(())
     }
 
-    /// Move the cursor.
+    /// Move the cursor. The typing before the move commits as one undo
+    /// step, and a vi insert repeats only the typing after it.
     /// @param dir The direction to move the cursor.
     #[command]
     pub fn move_cursor(&mut self, ctx: &mut dyn Context, dir: FocusDirection) {
+        self.end_entry();
         match dir {
             FocusDirection::Left | FocusDirection::Prev => {
                 let _ = self.buffer.move_left(self.config.multiline);
@@ -948,24 +1252,38 @@ impl Editor {
     /// text only in insert mode, and a read-only editor never takes it.
     /// @param text Text to insert.
     #[command]
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "command arguments are owned values"
-    )]
     pub fn insert(&mut self, ctx: &mut dyn Context, text: String) {
         match self.config.mode {
             EditMode::Text => {
-                self.begin_text_entry_transaction();
+                self.buffer.begin_transaction();
                 self.handle_insert_text(&text);
             }
             EditMode::Vi => {
                 if self.vi.mode() != ViMode::Insert || self.prompt.is_some() {
                     return;
                 }
-                let inserted = self.handle_insert_text(&text);
-                self.vi.push_inserted(&inserted);
+                self.insert_key(InsertKey::Text(text));
             }
         }
+        self.ensure_cursor_visible(ctx);
+    }
+
+    /// Replace `range` with `text` as one undo step, and put the cursor after
+    /// the new text.
+    ///
+    /// The edit stands alone in the undo history: an open entry ends first, and
+    /// text typed later starts a new step. The call works in both edit modes,
+    /// leaves the vi mode unchanged, and records nothing for vi repetition. A
+    /// read-only editor ignores it. An open prompt closes.
+    pub fn replace(&mut self, ctx: &mut dyn Context, range: TextRange, text: &str) {
+        let text = self.normalize_insert_text(text);
+        if self.config.interaction.read_only() {
+            return;
+        }
+        self.close_prompt();
+        self.end_entry();
+        self.replace_range(range, &text);
+        self.update_preferred_column();
         self.ensure_cursor_visible(ctx);
     }
 
@@ -974,9 +1292,29 @@ impl Editor {
         self.buffer.cursor()
     }
 
+    /// Return the position of the character that holds UTF-8 byte `offset`
+    /// of the text. An offset past the end clamps to the end, and an offset
+    /// in a line's separator clamps to the end of that line.
+    /// [`editor::position_of_offset`](crate::editor::position_of_offset)
+    /// counts a string the same way.
+    pub fn position_of_offset(&self, offset: usize) -> TextPosition {
+        self.buffer.position_of_offset(offset)
+    }
+
+    /// Return the UTF-8 byte offset of `position` in the text, clamped to
+    /// the text.
+    /// [`editor::offset_of_position`](crate::editor::offset_of_position)
+    /// counts a string the same way.
+    pub fn offset_of_position(&self, position: TextPosition) -> usize {
+        self.buffer.offset_of_position(position)
+    }
+
     /// Move the cursor to `position`, and scroll it into view. A position
-    /// past the end of its line or of the text clamps to that end.
+    /// past the end of its line or of the text clamps to that end. The
+    /// typing before the move commits as one undo step, and a vi insert
+    /// repeats only the typing after it.
     pub fn set_cursor(&mut self, ctx: &mut dyn Context, position: TextPosition) {
+        self.end_entry();
         self.buffer.set_cursor(position);
         self.update_preferred_column();
         self.ensure_cursor_visible(ctx);
@@ -988,39 +1326,45 @@ impl Editor {
     }
 
     /// Switch a vi editor to `mode`, as its keys would. Leaving insert mode
-    /// records the insert for repetition. A text editor ignores the call.
+    /// records the insert for repetition. Leaving visual mode moves a
+    /// cursor on the end of a line to its last character, and a switch
+    /// between the kinds of visual selection keeps both ends. A text editor
+    /// ignores the call.
     pub fn set_vi_mode(&mut self, mode: ViMode) {
         if self.config.mode != EditMode::Vi || self.vi.mode() == mode {
             return;
         }
-        match self.vi.mode() {
-            ViMode::Insert => {
-                self.commit_text_entry_transaction();
-                self.vi.end_insert();
-            }
-            ViMode::Visual(_) => self.exit_visual(),
-            ViMode::Normal => {}
+        if let (ViMode::Visual(_), ViMode::Visual(visual)) = (self.vi.mode(), mode) {
+            self.transition(Target::Visual(visual));
+            return;
+        }
+        if self.visual_mode().is_some() {
+            self.exit_visual();
         }
         match mode {
-            ViMode::Insert => {
-                self.begin_text_entry_transaction();
-                self.vi.begin_insert();
-            }
+            ViMode::Insert => self.enter_insert(Entry::Insert),
             ViMode::Visual(visual) => self.enter_visual(visual),
-            ViMode::Normal => {}
+            ViMode::Normal => self.transition(Target::Normal),
         }
     }
 
-    /// Undo the last edit.
+    /// Undo the last edit. Visual mode ends first. An undo that reverts an
+    /// edit closes an open prompt, and insert mode stays.
     #[command]
     pub fn undo(&mut self, _ctx: &mut dyn Context) {
+        if self.visual_mode().is_some() {
+            self.exit_visual();
+        }
         self.undo_edit();
         self.update_preferred_column();
     }
 
-    /// Redo the last undone edit.
+    /// Redo the last undone edit, as [`Self::undo`] undoes.
     #[command]
     pub fn redo(&mut self, _ctx: &mut dyn Context) {
+        if self.visual_mode().is_some() {
+            self.exit_visual();
+        }
         self.redo_edit();
         self.update_preferred_column();
     }
@@ -1037,17 +1381,17 @@ impl Editor {
             self.search = SearchState::new();
             return;
         }
-        let view_rect = ctx.view().view_rect();
-        self.update_layout(view_rect, self.gutter_width());
-        let top = match self.layout.total_lines() {
-            0 => 0,
-            lines => self
-                .layout
-                .line_for_display((view_rect.tl.y as usize).min(lines - 1)),
-        };
-        self.search
-            .set_smart_query(&self.buffer, query, TextPosition::new(top, 0));
+        let top = self.view_top(ctx);
+        self.search.set_smart_query(&self.buffer, query, top);
         self.reveal_search_match(ctx);
+    }
+
+    /// Lay out the view, and return the start of the text line at its top.
+    fn view_top(&mut self, ctx: &dyn ViewContext) -> TextPosition {
+        let view_rect = ctx.view().view_rect();
+        self.update_layout(view_rect);
+        let line = self.layout.line_for_display(view_rect.tl.y as usize);
+        TextPosition::new(line, 0)
     }
 
     /// Highlight precomputed match ranges.
@@ -1062,17 +1406,28 @@ impl Editor {
             self.search = SearchState::new();
             return;
         }
-        let view_rect = ctx.view().view_rect();
-        self.update_layout(view_rect, self.gutter_width());
-        let top = match self.layout.total_lines() {
-            0 => 0,
-            lines => self
-                .layout
-                .line_for_display((view_rect.tl.y as usize).min(lines - 1)),
-        };
-        self.search
-            .set_matches(&self.buffer, matches, TextPosition::new(top, 0));
+        let top = self.view_top(ctx);
+        self.search.set_matches(&self.buffer, matches, top);
         self.reveal_search_match(ctx);
+    }
+
+    /// Highlight precomputed match ranges without moving the view, as when
+    /// the text reloads beneath a held search.
+    ///
+    /// The first match at or after `current`, the match that was current
+    /// before, becomes current, or the first match when none follows; with
+    /// no `current`, no match is. Ranges arrive as for [`Self::set_matches`].
+    pub fn restore_matches(&mut self, matches: Vec<TextRange>, current: Option<TextRange>) {
+        let from = current.map_or(TextPosition::new(0, 0), |range| range.start);
+        self.search.set_matches(&self.buffer, matches, from);
+        if current.is_none() {
+            self.search.set_current(None);
+        }
+    }
+
+    /// Return the current search match.
+    pub fn current_match(&self) -> Option<TextRange> {
+        self.search.current_match()
     }
 
     /// Make another search match current and scroll to it.
@@ -1083,8 +1438,13 @@ impl Editor {
         if count == 0 {
             return;
         }
-        for _ in 0..(delta.unsigned_abs() as usize % count) {
-            self.search.move_next(&self.buffer, delta < 0);
+        if self.search.current_index().is_none() {
+            self.search
+                .set_current(view_search::step(None, count, delta));
+        } else {
+            for _ in 0..(delta.unsigned_abs() as usize % count) {
+                self.search.move_next(&self.buffer, delta < 0);
+            }
         }
         self.reveal_search_match(ctx);
     }
@@ -1174,19 +1534,30 @@ impl Editor {
         rows
     }
 
+    /// Make the next search match from the cursor current, and return its
+    /// start: the first match after the cursor in the direction of the
+    /// search, or before it when `reverse` is set, wrapping around the text.
+    pub(super) fn search_from_cursor(&mut self, reverse: bool) -> Option<TextPosition> {
+        let cursor = self.buffer.cursor();
+        self.search
+            .next_from(&self.buffer, cursor, reverse)
+            .map(|range| range.start)
+    }
+
     /// Put the cursor on the current search match and scroll it into view.
     ///
-    /// The match lands [`SEARCH_MATCH_TOP_CONTEXT`] rows below the top of the
-    /// view when space allows, so its surroundings read above it; near the
-    /// start or end of the text the view clamps to its edge instead. The
-    /// reveal queues behind layout, so it resolves against settled geometry.
+    /// The match lands near the middle of the view, as
+    /// [`view_search::REVEAL`] places it; near the start or end of the text
+    /// the view clamps to its edge instead. The reveal queues behind layout,
+    /// so it resolves against settled geometry.
     fn reveal_search_match(&mut self, ctx: &mut dyn Context) {
         let Some(range) = self.search.current_match() else {
             return;
         };
+        self.end_entry();
         self.buffer.set_cursor(range.start);
         self.update_preferred_column();
-        ctx.reveal_anchor(RevealAlign::Top(SEARCH_MATCH_TOP_CONTEXT));
+        ctx.reveal_anchor(view_search::REVEAL);
     }
 }
 
@@ -1215,7 +1586,7 @@ impl Widget for Editor {
         let view_rect = view.view_rect();
         let origin = view.content_origin();
         let gutter_width = self.gutter_width();
-        self.update_layout(view_rect, gutter_width);
+        self.update_layout(view_rect);
         if self.highlight_cache.sync_revision(self.buffer.revision())
             && let Some(highlighter) = &self.highlighter
         {
@@ -1225,7 +1596,12 @@ impl Widget for Editor {
         self.search.update(&self.buffer);
 
         {
-            let mut line_ctx = RenderLineContext::new(r, view_rect, origin, gutter_width);
+            let selection = SelectionPaint {
+                range: self.selection().range(),
+                breaks: self.visual_mode().map(|mode| self.visual_break_span(mode)),
+            };
+            let mut line_ctx =
+                RenderLineContext::new(r, view_rect, origin, gutter_width, selection);
             for row in 0..view_rect.h {
                 let display_line = view_rect.tl.y.saturating_add(row) as usize;
                 if display_line >= self.layout.total_lines() {
@@ -1258,11 +1634,11 @@ impl Widget for Editor {
     }
 
     fn measure(&self, c: MeasureConstraints) -> Measurement {
-        let mut width = match c.width {
-            Constraint::Exact(n) | Constraint::AtMost(n) => n.max(1),
-            Constraint::Unbounded => self.natural_width(),
-        };
-        width = width.max(1);
+        let width = c
+            .width
+            .limit()
+            .unwrap_or_else(|| self.natural_width())
+            .max(1);
 
         let mut height = if self.config.auto_grow {
             self.display_metrics(self.wrap(width)).0 as u32
@@ -1279,7 +1655,7 @@ impl Widget for Editor {
     fn reveal_anchor(&self, view: Size) -> Option<Rect> {
         let mut cursor = self.cursor_point(view.w);
         // Soft-wrapped text never scrolls sideways.
-        if self.config.wrap == WrapMode::Soft {
+        if self.config.wrap.wraps() {
             cursor.x = 0;
         }
         Some(Rect::new(cursor.x, cursor.y, 1, 1))
@@ -1290,18 +1666,7 @@ impl Widget for Editor {
             return Vec::new();
         }
         // Matches never span lines, so each one marks a single display row.
-        // The mark style carries the match color as a foreground: text
-        // match styles put it in the background, which a block thumb glyph
-        // would hide on scroll-over.
-        self.match_rows(content)
-            .into_iter()
-            .map(|row| ScrollMark {
-                start: row,
-                end: row.saturating_add(1),
-                style: "editor/search/mark",
-                glyph: SEARCH_MARK,
-            })
-            .collect()
+        view_search::marks(self.match_rows(content))
     }
 
     fn canvas(&self, view: Size, _ctx: &CanvasContext) -> Size {
@@ -1313,12 +1678,15 @@ impl Widget for Editor {
                 .saturating_add(1)
                 .saturating_add(gutter)
                 .max(view.w.max(1)),
-            WrapMode::Soft => view.w.max(1),
+            WrapMode::Soft | WrapMode::Spaces => view.w.max(1),
         };
         Size::new(width.max(1), (line_count as u32).max(1))
     }
 
     fn on_event(&mut self, event: &Event, ctx: &mut dyn Context) -> Result<EventOutcome> {
+        if matches!(event, Event::Key(_)) {
+            self.marks.0.clear();
+        }
         if let Event::Mouse(mouse_event) = event {
             let handled = self.handle_mouse_event(mouse_event, ctx)?;
             if handled {
@@ -1375,10 +1743,14 @@ impl MouseState {
     /// Construct a new mouse state.
     fn new() -> Self {
         Self {
-            selecting: false,
-            anchor: None,
+            drag: None,
             click_state: ClickTracker::default(),
         }
+    }
+
+    /// End a drag, keeping what it selected.
+    pub(super) fn end_drag(&mut self) {
+        self.drag = None;
     }
 }
 
@@ -1398,17 +1770,10 @@ pub(super) fn prompt_text(prompt: &PromptState) -> String {
 }
 
 /// Format a line number gutter entry.
-///
-/// A relative gutter shows the distance to the cursor line, and the cursor
-/// line's own number.
-fn line_number_text(relative: bool, line: usize, cursor_line: usize, width: u32) -> String {
-    let number = if relative && line != cursor_line {
-        line.abs_diff(cursor_line)
-    } else {
-        line + 1
-    };
+fn line_number_text(line: usize, width: u32) -> String {
     format!(
-        "{number:>width$} ",
+        "{:>width$} ",
+        line + 1,
         width = width.saturating_sub(1) as usize
     )
 }

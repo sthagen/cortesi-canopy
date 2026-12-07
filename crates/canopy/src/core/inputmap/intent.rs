@@ -7,7 +7,10 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    layout::{ScrollDirection, ScrollOp},
+};
 
 /// Validated name of a bindable intent.
 ///
@@ -136,6 +139,26 @@ impl NavIntent {
         }
     }
 
+    /// Return the scroll this intent makes in a view that does not hold a
+    /// cursor.
+    ///
+    /// `Up`, `Down`, `Left`, and `Right` scroll one line, `PageUp` and
+    /// `PageDown` one page, and `First` and `Last` to the top and the
+    /// bottom.
+    #[must_use]
+    pub const fn scroll_op(self) -> ScrollOp {
+        match self {
+            Self::Up => ScrollOp::Lines(ScrollDirection::Up, 1),
+            Self::Down => ScrollOp::Lines(ScrollDirection::Down, 1),
+            Self::Left => ScrollOp::Lines(ScrollDirection::Left, 1),
+            Self::Right => ScrollOp::Lines(ScrollDirection::Right, 1),
+            Self::PageUp => ScrollOp::Pages(ScrollDirection::Up, 1),
+            Self::PageDown => ScrollOp::Pages(ScrollDirection::Down, 1),
+            Self::First => ScrollOp::Top,
+            Self::Last => ScrollOp::Bottom,
+        }
+    }
+
     /// Return the navigation intent named `name`, if it is one.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
@@ -196,12 +219,6 @@ impl IntentCatalog {
                 Ok(())
             }
         }
-    }
-
-    /// Return whether the catalog holds no actions.
-    #[must_use]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.actions.is_empty()
     }
 
     /// Return whether `name` is registered.

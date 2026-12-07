@@ -11,8 +11,8 @@ use crate::rgb;
 /// How far a scrollbar thumb leans from the theme's base toward the accent.
 const THUMB_ACCENT: f32 = 0.4;
 /// How far the ground of a focused pane leans from the background toward the
-/// accent.
-const FOCUS_TINT: f32 = 0.13;
+/// focus colour.
+const FOCUS_TINT: f32 = 0.07;
 /// How far a search match that is not current fades from yellow toward the
 /// ground, so the current match stands out in the same hue.
 const MATCH_FADE: f32 = 0.5;
@@ -52,6 +52,10 @@ pub struct Palette {
     pub frame_title: Color,
     /// Primary accent: focus and selection.
     pub accent: Color,
+    /// The box around the pane with focus among panes side by side, whose
+    /// ground leans toward it. It stays apart from the accent, which marks
+    /// selections inside the pane.
+    pub focus: Color,
     /// Foreground on panel backgrounds, one step away from `fg`.
     pub muted_fg: Color,
     /// Quiet foreground a step below `muted_fg`: placeholders, gutters, and
@@ -87,10 +91,10 @@ pub struct Palette {
 
 impl Palette {
     /// Return the ground of a pane that holds focus: the background tinted
-    /// toward the accent, so the pane that takes keys stands out among panes
-    /// side by side without a border.
+    /// faintly toward the focus colour, so the pane that takes keys stands
+    /// out among panes side by side.
     pub fn focus_bg(&self) -> Color {
-        self.bg.mix(self.accent, FOCUS_TINT, Mix::Rgb)
+        self.bg.mix(self.focus, FOCUS_TINT, Mix::Rgb)
     }
 
     /// Build the shared rule set for this palette.
@@ -115,10 +119,27 @@ impl Palette {
             .fg("/frame/thumb/active", p.accent)
             .fg("/frame/title", p.frame_title)
             .fg("/columns/divider", p.frame)
+            // A framed row boxes the pane with focus in the focus colour, on
+            // the pane's focus ground, so the box and the ground read as one.
+            .style(
+                "/columns/divider/focused",
+                PartialStyle::new().fg(p.focus).bg(p.focus_bg()),
+            )
+            // A pane paints that ground inside the box of the marked pane.
+            .bg("/pane/focused/background", p.focus_bg())
             .fg("/columns/thumb", thumb)
             .fg("/columns/thumb/active", p.accent)
             // A diff reads changed rows by their colour, and its chrome stays
             // quiet: gaps, the empty half of a one-sided change, and the divider.
+            // The title of a section is a band across the view, so the place
+            // where one diff ends and the next begins shows at a glance.
+            .style(
+                "/diff_view/title",
+                PartialStyle::new()
+                    .fg(p.fg)
+                    .bg(p.element_bg)
+                    .attr(Attr::Bold),
+            )
             .fg("/diff_view/context", p.fg)
             .fg("/diff_view/added", p.green)
             .fg("/diff_view/removed", p.red)
@@ -128,19 +149,6 @@ impl Palette {
             .fg("/diff_view/separator", p.frame)
             .fg("/diff_view/message", p.faint_fg)
             .fg("/diff_view/loading", p.faint_fg)
-            .style(
-                "/diff_view/search/match",
-                PartialStyle::new()
-                    .fg(p.fg)
-                    .bg(p.yellow.mix(p.bg, MATCH_FADE, Mix::Rgb)),
-            )
-            .style(
-                "/diff_view/search/current",
-                PartialStyle::new()
-                    .fg(p.bg)
-                    .bg(p.yellow)
-                    .attrs(AttrSet::new(Attr::Bold)),
-            )
             .fg("/blue", p.blue)
             .fg("/red", p.red)
             .fg("/magenta", p.magenta)
@@ -157,6 +165,9 @@ impl Palette {
             .fg("/meter/fill", p.accent)
             .fg("/meter/track", p.faint_fg.mix(p.bg, TRACK_FADE, Mix::Rgb))
             .fg("/meter/label", p.muted_fg)
+            .fg("/meter/marker", p.muted_fg)
+            // A line of spans draws its rules in the frame colour.
+            .fg("/spans/rule", p.frame)
             .fg("/big_text/text", p.fg)
             // A column chart keeps its axis and scale quiet, so the columns
             // carry the data, and its cursor takes the accent.
@@ -227,26 +238,37 @@ impl Palette {
                 "/editor/selection",
                 PartialStyle::new().fg(p.fg).bg(p.selection_bg),
             )
+            // Every searchable view paints its matches with these roles, so
+            // a search reads alike in text, a diff, and a rendered document.
             // Every match shares one hue, and lightness tells them apart: the
             // other matches fade toward the ground under the ordinary text,
             // and the current match takes the full yellow in bold.
             .style(
-                "/editor/search/match",
+                "/search/match",
                 PartialStyle::new()
                     .fg(p.fg)
                     .bg(p.yellow.mix(p.bg, MATCH_FADE, Mix::Rgb)),
+            )
+            .style(
+                "/search/current",
+                PartialStyle::new()
+                    .fg(p.bg)
+                    .bg(p.yellow)
+                    .attrs(AttrSet::new(Attr::Bold)),
             )
             // Scrollbar marks take the full yellow as a foreground: a mark
             // under the thumb keeps its style but takes the thumb glyph, and a
             // block thumb glyph hides the background, so the text style's dark
             // foreground would turn the mark dark just when it slides under.
-            .fg("/editor/search/mark", p.yellow)
+            .fg("/search/mark", p.yellow)
+            // A host marks text that it put in place, or is about to change,
+            // in green, faded as far as other matches, so a mark never reads
+            // as the selection.
             .style(
-                "/editor/search/current",
+                "/editor/mark",
                 PartialStyle::new()
-                    .fg(p.bg)
-                    .bg(p.yellow)
-                    .attrs(AttrSet::new(Attr::Bold)),
+                    .fg(p.fg)
+                    .bg(p.green.mix(p.bg, MATCH_FADE, Mix::Rgb)),
             )
             .fg("/editor/line-number", p.line_number)
             .fg("/editor/line-number/current", p.accent)
@@ -261,13 +283,48 @@ impl Palette {
                 "/status_bar",
                 PartialStyle::new().fg(p.muted_fg).bg(p.panel_bg),
             )
-            // A notice reports a failure the application survived, so it takes
-            // the error colour on the chrome ground of the row it covers.
-            .style("/root/notice", PartialStyle::new().fg(p.red).bg(p.panel_bg))
+            // A toast floats over the application as a card on the raised
+            // element ground. Its edge takes its level's colour, and so does
+            // the text of a warning or an error.
+            .style(
+                "/root/toast/info",
+                PartialStyle::new().fg(p.fg).bg(p.element_bg),
+            )
+            .style("/root/toast/info/edge", PartialStyle::new().bg(p.accent))
+            .style(
+                "/root/toast/warning",
+                PartialStyle::new().fg(p.yellow).bg(p.element_bg),
+            )
+            .style("/root/toast/warning/edge", PartialStyle::new().bg(p.yellow))
+            .style(
+                "/root/toast/error",
+                PartialStyle::new().fg(p.red).bg(p.element_bg),
+            )
+            .style("/root/toast/error/edge", PartialStyle::new().bg(p.red))
+            // A repeated notice's count reads apart from its message.
+            .style(
+                "/root/toast/count",
+                PartialStyle::new().fg(p.accent).bg(p.element_bg),
+            )
             .style(
                 "/status_bar/key",
                 PartialStyle::new()
                     .fg(p.key)
+                    .attrs(AttrSet::new(Attr::Bold)),
+            )
+            // Status items colour their parts by role: a quiet label, a value
+            // that reads apart from its unit, a structural separator, a
+            // warning, and a badge raised off the bar.
+            .fg("/status_bar/label", p.faint_fg)
+            .fg("/status_bar/value", p.cyan)
+            .fg("/status_bar/unit", p.muted_fg)
+            .fg("/status_bar/separator", p.selection_bg)
+            .fg("/status_bar/warning", p.yellow)
+            .style(
+                "/status_bar/badge",
+                PartialStyle::new()
+                    .fg(p.fg)
+                    .bg(p.element_bg)
                     .attrs(AttrSet::new(Attr::Bold)),
             )
             .style(
@@ -290,6 +347,41 @@ impl Palette {
                 &["/help/label"],
                 PartialStyle::new().fg(p.muted_fg).bg(p.panel_bg),
             )
+            // A search result names the menus on its way quietly, and marks
+            // the letters the query matched in the search hue.
+            .style(
+                "/help/trail",
+                PartialStyle::new().fg(p.faint_fg).bg(p.panel_bg),
+            )
+            .style(
+                "/help/match",
+                PartialStyle::new()
+                    .fg(p.yellow)
+                    .bg(p.panel_bg)
+                    .attrs(AttrSet::new(Attr::Bold).with(Attr::Underline)),
+            )
+            // The notice log reads as the help panel does. A row's level
+            // colors its message as the toast and the error row color it.
+            .style_all(
+                &["/notice_log/panel", "/notice_log/info"],
+                PartialStyle::new().fg(p.fg).bg(p.panel_bg),
+            )
+            .style_all(
+                &["/notice_log/age", "/notice_log/placeholder"],
+                PartialStyle::new().fg(p.muted_fg).bg(p.panel_bg),
+            )
+            .style(
+                "/notice_log/warning",
+                PartialStyle::new().fg(p.yellow).bg(p.panel_bg),
+            )
+            .style(
+                "/notice_log/error",
+                PartialStyle::new().fg(p.red).bg(p.panel_bg),
+            )
+            .style(
+                "/notice_log/count",
+                PartialStyle::new().fg(p.accent).bg(p.panel_bg),
+            )
             .style_all(
                 &["/picker/background", "/picker/text"],
                 PartialStyle::new().fg(p.fg).bg(p.panel_bg),
@@ -307,6 +399,15 @@ impl Palette {
             .style_all(
                 &["/picker/placeholder", "/picker/muted"],
                 PartialStyle::new().fg(p.muted_fg).bg(p.panel_bg),
+            )
+            // A group's heading names the items under it, so it reads as a
+            // title rather than as a row to choose.
+            .style(
+                "/picker/group",
+                PartialStyle::new()
+                    .fg(p.frame_title)
+                    .bg(p.panel_bg)
+                    .attrs(AttrSet::new(Attr::Bold)),
             )
             // A field beside results, such as a picker's filter, takes the
             // element ground to set it apart from the rows. A field that has
@@ -327,6 +428,12 @@ impl Palette {
                     .fg(p.key)
                     .bg(p.selection_bg)
                     .attrs(AttrSet::new(Attr::Bold)),
+            )
+            // A value the owner cannot use reads red. Only the colour is set,
+            // so the field keeps the ground that its context gives it.
+            .style_all(
+                &["/input/invalid/text", "/input/focused/invalid/text"],
+                PartialStyle::new().fg(p.red),
             )
             // A search bar is a field beside what it searches: its ground and
             // what the search found match the field, and lighten with it while
@@ -368,6 +475,19 @@ impl Palette {
                     "/dialog/frame/title",
                 ],
                 PartialStyle::new().bg(p.panel_bg),
+            )
+            // A question that reports a failure pushes `error`, and its frame
+            // and title take the red of the palette.
+            .style_all(
+                &["/error/dialog/frame", "/error/dialog/frame/focused"],
+                PartialStyle::new().fg(p.red).bg(p.panel_bg),
+            )
+            .style(
+                "/error/dialog/frame/title",
+                PartialStyle::new()
+                    .fg(p.red)
+                    .bg(p.panel_bg)
+                    .attrs(AttrSet::new(Attr::Bold)),
             )
             // An answer keeps the panel ground and its key colour whether or
             // not it has focus, so every key stays visible. An unfocused answer
@@ -507,6 +627,8 @@ mod default {
     pub(super) const MAGENTA: Color = rgb!("#e58fd6");
     /// Cyan.
     pub(super) const CYAN: Color = rgb!("#56b6c2");
+    /// Teal: the box and ground of the pane with focus.
+    pub(super) const TEAL: Color = rgb!("#6cbcb4");
     /// Green.
     pub(super) const GREEN: Color = rgb!("#7fd88f");
     /// Yellow.
@@ -532,6 +654,7 @@ pub fn default_dark() -> Palette {
         frame_thumb: default::BORDER_ACTIVE,
         frame_title: default::TEXT,
         accent: default::ACCENT,
+        focus: default::TEAL,
         muted_fg: default::SUBTEXT,
         faint_fg: default::MUTED,
         panel_bg: default::PANEL,
@@ -590,6 +713,7 @@ pub fn dracula() -> Palette {
         frame_thumb: dracula::CYAN,
         frame_title: dracula::FOREGROUND,
         accent: dracula::PURPLE,
+        focus: dracula::CYAN,
         muted_fg: dracula::FOREGROUND,
         faint_fg: dracula::COMMENT,
         panel_bg: dracula::CURRENT_LINE,
@@ -654,6 +778,7 @@ pub fn gruvbox_dark() -> Palette {
         frame_thumb: gruvbox::LIGHT3,
         frame_title: gruvbox::LIGHT0,
         accent: gruvbox::BLUE,
+        focus: gruvbox::AQUA,
         muted_fg: gruvbox::LIGHT3,
         faint_fg: gruvbox::GRAY,
         panel_bg: gruvbox::DARK1,
@@ -720,6 +845,7 @@ pub fn solarized_dark() -> Palette {
         frame_thumb: solarized::BASE1,
         frame_title: solarized::BASE3,
         accent: solarized::BLUE,
+        focus: solarized::CYAN,
         muted_fg: solarized::BASE1,
         faint_fg: solarized::BASE01,
         panel_bg: solarized::BASE02,
@@ -748,6 +874,7 @@ pub fn solarized_light() -> Palette {
         frame_thumb: solarized::BASE01,
         frame_title: solarized::BASE03,
         accent: solarized::BLUE,
+        focus: solarized::CYAN,
         muted_fg: solarized::BASE01,
         faint_fg: solarized::BASE1,
         panel_bg: solarized::BASE2,

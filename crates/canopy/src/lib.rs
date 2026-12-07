@@ -19,6 +19,13 @@
 //! - [`render`] - The widget renderer, frame buffers, and backends
 //! - [`runtime`] - Turns, published frames, polls, wakes, and notices
 //! - [`script`] - Luau evaluation, automation, and fixtures
+//! - [`commands`] - Command definition, arguments, and dispatch
+//! - [`error`] - The error and result types
+//! - [`path`] - Node names and path matching
+//! - [`status`] - Status items that a widget exposes for a status line
+//! - [`style`] - Styles, palettes, themes, and effects
+//! - [`terminal`] - The Crossterm run loop
+//! - [`text`] - Text measurement, wrapping, and segmentation
 //! - [`geom`] - Geometry primitives (Rect, Point, Size, etc.)
 
 // Allow derive macros to reference `canopy::` from within this crate
@@ -37,11 +44,11 @@ pub(crate) use core::backend;
 pub use core::testing;
 // The app-author root: the application, widgets, contexts, and node handles.
 pub use core::{
-    Canopy, CanopyBuilder, ChangeOutcome, Context, ContextExt, NodeId, Register, Setup, TypedId,
-    ViewContext, ViewContextExt, path::NodeName,
+    Canopy, CanopyBuilder, ChangeOutcome, Context, ContextExt, Delivery, NodeId, Register, Setup,
+    TypedId, ViewContext, ViewContextExt, WidgetCall, WidgetStamp, path::NodeName,
 };
 // App-author modules used by widget implementations and derive output.
-pub use core::{commands, error, path, script, style, text};
+pub use core::{commands, error, path, script, status, style, text};
 
 // Internal module paths used across the crate.
 pub(crate) use crate::core::change::{ChangeSet, Invalidation};
@@ -61,6 +68,7 @@ pub mod input {
             KeyDispatchDivergence, KeyExpectation, KeyRouteExplanation, KeyRouteStep, RouteOutcome,
             RouteWinner, StepBinding,
         },
+        modal_session::ModalSession,
         world::modal::{ModalBindings, ModalOptions, ModalToken},
     };
 }
@@ -76,10 +84,16 @@ pub mod tree {
 /// The runtime: turns, published frames, polls and wakes, and notices.
 pub mod runtime {
     pub use crate::core::{
-        canopy::{FrameId, TurnInput, TurnOutcome},
-        notice::{Notice, NoticeSource},
+        canopy::{FrameId, TurnError, TurnInput, TurnOutcome},
+        notice::{
+            Failure, Notice, NoticeId, NoticeLevel, NoticeLog, NoticePost, NoticeSource,
+            TOAST_LIMIT,
+        },
+        slot::{CancelToken, Job, SlotClosed, SlotReceiver, SlotSender, request_slot},
         snapshot::{FrameSnapshot, NodeSnapshot, WidgetSemantics},
         wake::{NodeWakeHandle, PollLifetime, WakeOutcome, WakeSender, wake_channel},
+        watch::Watch,
+        worker::{Replies, WakeOnExit, Worker},
     };
 }
 
@@ -89,7 +103,7 @@ pub mod render {
     pub use crate::core::{
         canopy::MotionSettings,
         cursor,
-        render::{NopBackend, Render, RenderBackend},
+        render::{Glyphs, NopBackend, Render, RenderBackend},
         termbuf::{CaptureRun, CaptureStyle, Cell, RenderLimits, ScreenCapture, TermBuf},
     };
 }
@@ -104,5 +118,5 @@ pub mod terminal {
 
 // Re-export derive macros
 pub use canopy_derive::{CommandArg, CommandEnum, command, derive_commands};
-// Re-export widget trait and event outcome
-pub use widget::{EventOutcome, Widget};
+// Re-export the widget trait, its event outcome, and its mount
+pub use widget::{EventOutcome, Mount, Widget};

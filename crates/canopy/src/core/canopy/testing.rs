@@ -5,10 +5,10 @@ use std::sync::Arc;
 use futures::{Stream, StreamExt};
 
 use super::Canopy;
-#[cfg(test)]
-use crate::render::RenderBackend;
 use crate::{
+    core::node::Node,
     error::{Error, Result},
+    render::RenderBackend,
     testing::ManualClock,
 };
 
@@ -25,7 +25,7 @@ impl Canopy {
                 "cannot reload modules while evaluation is active".into(),
             ));
         }
-        let Some(source) = self.script.module_source.as_ref() else {
+        let Some(source) = self.script.module_source() else {
             return Ok(None);
         };
         let epoch = match root {
@@ -49,8 +49,7 @@ impl Canopy {
 
     /// Remove application bindings and callbacks from the current source epoch.
     fn clear_script_callbacks(&mut self) {
-        let removed = self.core.input_map.clear_application();
-        self.release_removed_bindings(removed);
+        self.clear_bindings();
         for hook in self.script.host.drain_on_start_hooks() {
             self.script.host.release_function(hook);
         }
@@ -63,7 +62,7 @@ impl Canopy {
     /// time base.
     pub fn set_clock_for_testing(&mut self, clock: Arc<ManualClock>) -> Result<()> {
         if self.frame.snapshot.is_some()
-            || self.core.nodes.values().any(|node| node.initialized)
+            || self.core.nodes.values().any(Node::is_polled)
             || self.script.host.is_eval_active()
             || self.next_deadline().is_some()
         {
@@ -76,14 +75,11 @@ impl Canopy {
         Ok(())
     }
 
-    /// Render the tree only if a render is pending.
-    #[cfg(test)]
-    pub(crate) fn render_if_pending<R: RenderBackend>(&mut self, be: &mut R) -> Result<bool> {
-        if !self.core.changes.is_pending() {
-            return Ok(false);
-        }
-        self.render(be)?;
-        Ok(true)
+    /// Emit the published frame to `be`, as the terminal adapter does after
+    /// a turn, diffing against the last emitted frame. Benchmarks use this to
+    /// time emission.
+    pub fn emit_for_testing<R: RenderBackend>(&mut self, be: &mut R) -> Result<()> {
+        self.emit_frame(be)
     }
 
     /// Bring layout up to date without painting, as frame preparation does
@@ -116,9 +112,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        Context, Widget,
+        Context, EventOutcome, ViewContext, Widget,
         error::ScriptErrorKind,
         geom::Size,
+        input::{Event, key::Key},
         runtime::{NodeWakeHandle, NoticeSource, PollLifetime, TurnInput, wake_channel},
     };
 
@@ -142,7 +139,7 @@ mod tests {
             self.count.set(self.count.get() + 1);
             match self.fail.get() {
                 Some(true) => Err(Error::Internal("poll broke".into())),
-                Some(false) => Err(Error::App("poll failed".into())),
+                Some(false) => Err(Error::app("poll failed")),
                 None => Ok(self.interval.get()),
             }
         }
@@ -212,6 +209,72 @@ mod tests {
         Ok(())
     }
 
+    /// A widget whose `a` key leaves work for its poll, and whose `b` key
+    /// records whether that work was done.
+    #[derive(Clone, Default)]
+    struct DeferredKeys {
+        wake: Rc<RefCell<Option<NodeWakeHandle>>>,
+        pending: Rc<Cell<bool>>,
+        seen_pending: Rc<RefCell<Vec<bool>>>,
+    }
+
+    impl Widget for DeferredKeys {
+        fn accept_focus(&self, _ctx: &dyn ViewContext) -> bool {
+            true
+        }
+
+        fn on_mount(&mut self, ctx: &mut dyn Context) -> Result<()> {
+            *self.wake.borrow_mut() = Some(ctx.wake_handle(PollLifetime::Node)?);
+            ctx.set_focus(ctx.node_id())?;
+            Ok(())
+        }
+
+        fn on_event(&mut self, event: &Event, _ctx: &mut dyn Context) -> Result<EventOutcome> {
+            let Event::Key(key) = event else {
+                return Ok(EventOutcome::Ignore);
+            };
+            if *key == 'a' {
+                self.pending.set(true);
+                self.wake.borrow().as_ref().expect("mounted wake").wake()?;
+            } else if *key == 'b' {
+                self.seen_pending.borrow_mut().push(self.pending.get());
+            }
+            Ok(EventOutcome::Handle)
+        }
+
+        fn key_outcome(&self, key: Key, _ctx: &dyn ViewContext) -> EventOutcome {
+            if key == 'a' || key == 'b' {
+                EventOutcome::Handle
+            } else {
+                EventOutcome::Ignore
+            }
+        }
+
+        fn poll(&mut self, _ctx: &mut dyn Context) -> Result<Option<Duration>> {
+            self.pending.set(false);
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn a_key_sees_the_work_an_earlier_key_in_its_batch_woke() -> Result<()> {
+        let widget = DeferredKeys::default();
+        let mut canopy = crate::CanopyBuilder::new().build()?;
+        canopy.replace_root(widget.clone())?;
+        canopy.set_screen_size(Size::new(10, 2))?;
+        canopy.turn(TurnInput::Prepare)?;
+        canopy.turn(TurnInput::Events(vec![
+            Event::Key(Key::from('a')),
+            Event::Key(Key::from('b')),
+        ]))?;
+        assert_eq!(
+            *widget.seen_pending.borrow(),
+            [false],
+            "the poll the first key woke runs before the second key"
+        );
+        Ok(())
+    }
+
     #[test]
     fn request_poll_polls_the_calling_widget() -> Result<()> {
         let (mut canopy, _clock, counter) = polling_app(Duration::from_secs(60))?;
@@ -233,10 +296,11 @@ mod tests {
             .notices()
             .last()
             .expect("the failed poll is a notice");
-        assert_eq!(notice.source, NoticeSource::Poll);
-        assert_eq!(notice.kind, ScriptErrorKind::App);
+        let failure = notice.failure.expect("a caught failure");
+        assert_eq!(failure.source, NoticeSource::Poll);
+        assert_eq!(failure.kind, ScriptErrorKind::App);
         assert_eq!(notice.message, "poll failed");
-        assert_eq!(notice.node, Some(canopy.root_id()));
+        assert_eq!(failure.node, Some(canopy.root_id()));
         assert_eq!(
             canopy.next_deadline(),
             Some(clock.now() + Duration::from_millis(10)),
@@ -246,7 +310,12 @@ mod tests {
         clock.advance(Duration::from_millis(10))?;
         canopy.turn(TurnInput::Wake)?;
         assert_eq!(counter.count.get(), 3);
-        assert_eq!(canopy.notices().len(), 2);
+        assert_eq!(
+            canopy.notices().len(),
+            1,
+            "the same failure joins its entry"
+        );
+        assert_eq!(canopy.notices()[0].repeats, 2);
 
         counter.fail.set(Some(true));
         clock.advance(Duration::from_millis(10))?;

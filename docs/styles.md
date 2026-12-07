@@ -73,9 +73,12 @@ time maps to the stops, and `AnimationStart` when the first run starts.
 a gradient whose ends match shows a crest that runs back and forth, which suits
 a busy indicator.
 
-Repeating motion holds at rest while the operator is idle or the terminal lacks
-focus. A busy indicator must move while the operator waits, so its animation or
-gradient takes `with_pause(Pause::Never)`.
+Repeating motion holds at rest while the terminal lacks focus, and after five
+minutes without input, so an application left open wakes for nothing. An
+operator who reads or thinks gives no input, so the idle pause is long. The
+primary cursor stops blinking and shows steady after ten seconds without input,
+as desktop cursors do. A busy indicator must move while the operator waits, so
+its animation or gradient takes `with_pause(Pause::Never)`.
 
 ```rust
 setup.widget_styles(|palette, rules| {
@@ -115,8 +118,7 @@ setup.widget_styles(|palette, rules| {
 
 The rules apply over the theme at once, and again after every
 `Setup::set_theme` or `Context::set_theme`, so a switch keeps them. Edits made
-through `Canopy::style_mut` or a map installed with `Context::set_style` do not
-survive a theme switch.
+through `Canopy::style_mut` do not survive a theme switch.
 
 A rule that puts one color on another can derive the pair from the palette and
 a contrast target, so it reads in every theme. `Color::contrast_ratio` gives
@@ -194,14 +196,25 @@ its foreground and the next as its background. A column that grows down swaps
 the two, because it draws the top of a cell with the lower block of the rest of
 the cell. Cells that no segment fills are blank on the ground: the background of
 the empty path beneath the layers. A gradient on a segment's style spans the
-whole bar, so its colour at a cell tells how far along the cell is.
+whole bar, so its colour at a cell tells how far along the cell is. A segment
+built `with_shade(Shade::Value)` takes one colour instead: the colour of that
+gradient at the segment's exact end. A gradient along the bar then maps values
+to colours finer than a cell, so a sparkline three rows high still shows each
+level in its own colour. `Paint::resolve_within` resolves a paint anywhere in a
+cell for such uses.
 
 - `Sparkline` pushes `sparkline`. Its bars paint `bar`, and a missing value
-  paints `·` in `gap` among them. Its braille line paints `line`, and a missing
-  value breaks the line.
+  paints `·` in `gap` among them. `Sparkline::with_shade` sets the shade of
+  the bars. Its braille line paints `line`, and a missing value breaks the
+  line.
 - `Meter` pushes `meter`. A single value paints `fill`, the rest of the bar
-  paints `track`, and the label paints `label`. Stacked values paint the style
-  paths they name.
+  paints `track`, and the label paints `label`. Stacked values and markers
+  paint the style paths they name, such as `marker`. The block look draws to
+  an eighth of a cell, and a gradient on `fill` spans the whole bar. The line
+  look, `MeterLook::Line`, draws a heavy line in whole cells over a line
+  track, and each run takes the paint of its own path.
+- `Spans` pushes `spans`. Each run paints the style path it names, and the
+  fill between the left and right runs paints its own path, such as `rule`.
 - `BigText` pushes `big_text`. A plain run paints `text`, and a run with its
   own path paints that path, so a value can dim its unit with a rule such as
   `big_text/unit`. The `text` part also paints the rest of the area, and a
@@ -214,8 +227,8 @@ whole bar, so its colour at a cell tells how far along the cell is.
   the two tones of each cell.
 
 The built-in themes paint bars, lines, and fills in the accent, tracks in a
-faint tone near the ground, gaps and labels quietly, and large text in the
-foreground. A column chart draws its axis in the frame colour, its reference
+faint tone near the ground, gaps, labels, and meter markers quietly, rules of
+spans in the frame colour, and large text in the foreground. A column chart draws its axis in the frame colour, its reference
 lines faint, and its cursor in the accent.
 
 ## Status bars
@@ -236,6 +249,17 @@ rebind updates the hint. `Root::register` installs that resync; an app without
 `Root` calls `KeyHint::register`. A hint whose action no key reaches draws
 nothing.
 
+A widget exposes status through `Widget::status`, which returns
+`canopy::status::StatusItem`s. An item is a group of `StatusSpan` runs, each a
+style path and its text, that gathers at the start or the end of a line, keeps
+its place by its priority, and may give a compact form. A `StatusLine` asks its
+source widgets for their items as it renders, so it follows their state with no
+update calls. When the items do not fit, it shortens the item of lowest priority
+that has a compact form, and otherwise hides it. Each run resolves its style
+path under the line's layer, so inside a `StatusBar` a run named `value`
+resolves `status_bar/value`. The built-in themes style the roles `label`,
+`value`, `unit`, `separator`, `warning`, and `badge`.
+
 ## Selectors and dropdowns
 
 `Selector` and `Dropdown` push their node names. The cursor row paints
@@ -246,32 +270,79 @@ paint `text`. The built-in themes define `selector/chosen` and
 ## Diffs
 
 `DiffView` pushes `diff_view` and paints `context`, `added`, `removed`,
-`header`, `gap`, `missing`, and `separator`. The built-in themes colour added
-rows green, removed rows red, headers with the accent, and gaps muted.
+`header`, `gap`, `missing`, `separator`, `message`, `text`, and `title`. The
+built-in themes colour added rows green, removed rows red, headers with the
+accent, and gaps muted. A view of several diffs names each with a `title`
+line, which the themes draw bold on a band across the view. Text in place of
+a diff, such as a commit message, takes the view's own colours.
 
 ## Notices
 
-`Root` shows the newest notice in one row at the bottom of the main pane,
-painted with `root/notice`. The built-in themes give it the red role on the
-panel ground, so a failure the application survived reads as an error without
-hiding what the row covers for long: the row goes at the next input.
+Every notice shows as a toast: a card that paints `root/toast/info`,
+`root/toast/warning`, or `root/toast/error`, and its edge at the left with
+the same path and `edge`, such as `root/toast/error/edge`. The built-in themes
+give the card the raised element ground, so it reads as floating over the
+application. The edge takes the level's color as its ground: the accent for
+info, the yellow role for a warning, and the red role for an error. Info text
+takes the foreground, warning text the yellow role, and error text the red
+role. A repeated notice's count, such as `×3`, paints `root/toast/count`,
+which the built-in themes give the accent so it reads apart from the message.
+
+The notice log panel pushes `notice_log` and paints `panel`, `age`,
+`placeholder`, `count`, and one role for each level: `info`, `warning`, and
+`error`. The built-in themes set the panel on the panel ground like help, mute
+the ages, color warnings yellow and errors red, and give a repeat's count the
+accent.
 
 ## Images
 
-`ImageView` keeps the alpha of its image. Each half of a cell lays the image
-over the ground of the `background` style, so a transparent image, such as a
-logo, shows the ground of whatever holds it, and so does the area around an
-image that does not fill its view. `ImageView::from_bytes` decodes an image an
-application embeds, and `with_focus(false)` keeps a decorative image out of
-keyboard traversal.
+`ImageView` draws its image in block mosaics. Each cell is an 8×8 matrix of the
+image, and the view matches it to the symbol and the two colors that reproduce
+it with the least error. The symbols come from the tier that the application's
+glyph setting allows (see Block mosaics), or from the view's own tier, set with
+`with_tier`.
+
+`ImageView` keeps the alpha of its image. The view lays the image over the
+ground of the `background` style, in linear light, so a transparent image, such
+as a logo, shows the ground of whatever holds it, and so does the area around
+an image that does not fill its view. The effect stack then acts on both colors
+of each cell alike, so an effect that dims the view dims the whole image, and
+the view does not match the image again for it. `ImageView::from_bytes`
+decodes an image an application embeds, and `with_focusable(false)` keeps a
+decorative image out of keyboard traversal.
+
+## Block mosaics
+
+Image views, font banners, and big text draw with block mosaic characters. The
+symbols form tiers, each holding the one before it:
+
+- `Halves`: the upper half block, two pixels to a cell.
+- `Quadrants`: the quadrants and the left and right halves.
+- `Blocks`: every block element of U+2580 to U+259F except the shades. Nearly
+  every terminal font has them.
+- `Full`: the block elements, plus the octants, sextants, one-eighth bars,
+  and smooth mosaics of Symbols for Legacy Computing. They draw finer edges,
+  and this is the default tier. Some fonts lack them.
+
+Canopy cannot detect which symbols a terminal draws well, so the application
+sets it with `Canopy::set_glyphs`, or `canopy.set_glyphs` in Luau: `full`,
+the default, or `blocks`, for a font that lacks the mosaics. A widget with a tier of its own ignores the setting,
+which lets a gym compare the tiers side by side. The image viewer gym,
+`cargo run -p gyms -- imgview IMAGE`, also draws a chart of the glyphs that
+each tier uses, where a glyph that the terminal draws at the wrong width breaks
+its row.
 
 ## Big text
 
-`BigText` draws text in bitmap faces with half blocks. The faces form a
-ladder: `BigFace::Compact`, Canopy's own numerals five pixels high with the
-letters of Tamzen 5×9, then the seven sizes of Tamzen, from 5×9 to 10×20. Each
-face draws at any integer scale, where one font pixel is that many columns by
-that many half rows. Every face and weight draws printable ASCII, the Latin-1
+`BigText` draws text in bitmap faces with half blocks, or with octants where
+the full glyphs allow them. The faces form a ladder: `BigFace::Compact`,
+Canopy's own numerals five pixels high with the letters of Tamzen 5×9, then the
+seven sizes of Tamzen, from 5×9 to 10×20. Each face draws at any integer scale,
+where one font pixel is that many columns by that many half rows. On the octant
+grid of `BigGrid::Octant`, one font pixel is that many half columns by that
+many quarter rows, so the ladder gains a step between each two half-block
+scales. At an even octant scale the text draws exactly as half blocks draw it,
+so a fit takes octants only where an odd scale gives larger capitals. Every face and weight draws printable ASCII, the Latin-1
 letters, the light box-drawing lines, and `× ÷ ≤ ≥ ° · — … ↑ ↓ ▲ ▼ ± µ €`.
 
 `BigSize` chooses the size:
@@ -281,7 +352,16 @@ letters, the light box-drawing lines, and `× ÷ ≤ ≥ ° · — … ↑ ↓ �
   takes the fewer rows, then the lower scale, then the narrower text, then the
   smaller face.
 - `MaxRows(n)` fits within at most `n` rows.
-- `Exact { face, scale }` takes one face at one scale.
+- `LineRows(n)` fits each line within at most `n` rows. Every line takes that
+  rendering, and the text takes the rows of all its lines.
+- `Exact { face, scale }` takes one face at one scale, on the half grid.
+
+A newline starts a line. With `with_wrap(true)`, a line also breaks at a space
+where it would pass the width of the area. A word wider than the area breaks
+between its characters. A fit then takes the largest capitals whose wrapped
+lines fit the area. The Markdown reader draws a first-level heading this way.
+It takes `LineRows(2)` where the octants allow it, so a long title wraps over
+lines of big text.
 
 A fit measures the text itself. A line box runs from the cap height down to the
 baseline and grows for the ascenders and descenders that the text has, so a
@@ -295,19 +375,21 @@ the default weight, and `BigWeight::Regular` draws one-pixel strokes. Lines
 align with `with_align`, and the block of lines with `with_vertical_align`, in
 half rows. The Tamzen sources and their converter are in
 `crates/canopy-widgets/assets/fonts/tamzen`. The big text gym,
-`cargo run -p gyms -- biggym`, draws custom text with every setting, and in
+`cargo run -p gyms -- big`, draws custom text with every setting, and in
 every face.
 
 ## Font banners
 
-`FontBanner` draws text from a font in quadrant blocks, scaled to its height,
-and shrinks the text to its width when the text is wider. `LayoutOptions`
-sets how the text draws:
+`FontBanner` draws text from a font in block mosaics, scaled to its height,
+and shrinks the text to its width when the text is wider. Each cell is an 8×8
+matrix of the text's coverage, matched to the symbol whose shape fits it best,
+so curves and diagonals take the octants and smooth mosaics of the full tier
+where the glyph setting allows them. `LayoutOptions` sets how the text draws:
 
 - `fit: Fit::Ink` fits the ink of the text to the height instead of the font's
   line box, so a short word fills its rows.
-- `crisp: true` draws each quadrant fully or not at all, so edges are hard and
-  there are no shades between the text and the ground.
+- `crisp: true` draws each pixel at full ink or bare ground, so edges are hard
+  and there are no shades between the text and the ground.
 - `tall_cells: true` keeps the glyphs in their proportions on cells twice as
   tall as wide. Without it a glyph draws at twice its height.
 
@@ -371,9 +453,16 @@ face, and its key keeps the key colour.
 
 `Confirm`, `Picker`, and the help overlay are dialogs. `Confirm` also pushes
 `confirm` around its dialog, and its question paints `message`, which resolves
-`confirm/message`. `Picker` pushes `picker` on its body, inside the dialog, so
-its list and filter keep the `picker/*` paths while its frame takes the shared
-dialog rules.
+`confirm/message`. Its answers are an `Answers` row: a centred row of buttons,
+which take the `dialog/button/...` paths. They are solid buttons, unless
+`Confirm::with_look` gives another look; the dialog then takes the rows of that
+look. A question in `Tone::Error` pushes
+`error` after `confirm`, so its frame resolves `error/dialog/frame`,
+`error/dialog/frame/focused`, and `error/dialog/frame/title`. The built-in
+themes give all three the red of the palette on the panel, and make the title
+bold. `Picker` pushes `picker` on its body, inside the dialog, so its list and
+filter keep the `picker/*` paths while its frame takes the shared dialog
+rules.
 
 ## Columns
 
@@ -383,6 +472,24 @@ is a track: the thumb uses `columns/thumb`, and `columns/thumb/active` while a
 drag holds it. Thumbs follow the same tint-toward-accent rule as frame thumbs.
 The trailing column after the last pane shows only a track. The built-in themes
 define all three paths.
+
+A framed row, built with `Columns::with_frame`, boxes each pane, and the
+dividers become the boxes' shared sides. The box of the marked pane uses
+`columns/divider/focused`. `Columns::marked_pane` names that pane: the pane on
+the focus path, or the home pane while focus is on the columns or above them.
+The built-in themes draw the box in the palette's `focus` colour on
+`Palette::focus_bg`.
+
+`Pane` paints the same ground inside the box. It pushes `pane`, and `focused`
+while it has the keys, and fills `background`. The built-in themes give
+`pane/focused/background` the focus ground, so the box and the pane read as
+one. Then the pane pushes its name, and `focused` again while it has the keys,
+so its descendants resolve under `<name>/focused`. A child that paints its own
+ground takes the focus ground through a rule such as
+`app_pane/focused/editor/text`. A pane has the keys by `PaneKeys`: `Marked`
+follows `Columns::marked_pane`, and `Within(node)` follows focus within a
+region. `pane_has_keys` gives the same answer to a widget that paints its own
+ground in place of a `Pane`.
 
 ## States and fallback
 

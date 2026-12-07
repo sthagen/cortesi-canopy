@@ -3,6 +3,7 @@ use std::mem;
 use std::{cmp::Ordering, collections::HashSet, fmt, hash::Hash};
 
 use crate::{
+    NodeId,
     commands::CommandCall,
     error::{Error, Result},
     input::{ModalBindings, key::Key, mouse::Mouse},
@@ -135,6 +136,42 @@ pub struct BindingOptions {
     /// callbacks then default to `after_widget`. An intent always runs
     /// before the widget, so an explicit `after_widget` on one is an error.
     pub phase: Option<BindingPhase>,
+}
+
+impl BindingOptions {
+    /// Options for a binding in `tier`, shown in help, with no path, phase,
+    /// or source.
+    pub fn new(tier: BindingTier, description: impl Into<String>) -> Self {
+        Self {
+            path: None,
+            tier,
+            description: description.into(),
+            show_in_help: true,
+            source: None,
+            phase: None,
+        }
+    }
+
+    /// Match only routes that `path` selects.
+    #[must_use]
+    pub fn with_path(mut self, path: PathFilter) -> Self {
+        self.path = Some(path);
+        self
+    }
+
+    /// Run in `phase` relative to the widget.
+    #[must_use]
+    pub fn with_phase(mut self, phase: BindingPhase) -> Self {
+        self.phase = Some(phase);
+        self
+    }
+
+    /// Leave the binding out of shortcut help. Routing is unaffected.
+    #[must_use]
+    pub fn hidden(mut self) -> Self {
+        self.show_in_help = false;
+        self
+    }
 }
 
 /// Action executed by a binding.
@@ -285,7 +322,7 @@ impl BindingPhase {
     }
 
     /// Parse a scripting label into a binding phase.
-    pub fn parse(value: &str) -> Option<Self> {
+    pub fn from_label(value: &str) -> Option<Self> {
         match value {
             "before_widget" => Some(Self::BeforeWidget),
             "after_widget" => Some(Self::AfterWidget),
@@ -456,13 +493,90 @@ impl fmt::Display for InputSpec {
     }
 }
 
-/// One entry on the mode stack.
+/// The active application modes, and the menu that waits for one key.
+///
+/// The menu is always the newest entry, above every mode.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModeStack {
+    /// Active modes in push order.
+    modes: Vec<String>,
+    /// Menu that waits for its key.
+    menu: Option<String>,
+}
+
+impl ModeStack {
+    /// Return the menu that waits for its key.
+    fn menu(&self) -> Option<&str> {
+        self.menu.as_deref()
+    }
+
+    /// Return whether `name` names an active mode, not counting the menu.
+    fn has_mode(&self, name: &str) -> bool {
+        self.modes.iter().any(|mode| mode == name)
+    }
+
+    /// Return whether `name` names an active mode or the menu.
+    fn contains(&self, name: &str) -> bool {
+        self.menu() == Some(name) || self.has_mode(name)
+    }
+
+    /// Return the newest entry: the menu, or else the newest mode.
+    fn newest(&self) -> Option<&str> {
+        self.menu()
+            .or_else(|| self.modes.last().map(String::as_str))
+    }
+
+    /// Return the entries in resolution order, newest first.
+    fn resolution_order(&self) -> impl Iterator<Item = &str> {
+        self.menu()
+            .into_iter()
+            .chain(self.modes.iter().rev().map(String::as_str))
+    }
+
+    /// Make `modes`, oldest first, the active modes. The menu stays newer.
+    /// Return whether the stack changed.
+    fn set_modes(&mut self, modes: Vec<String>) -> bool {
+        if self.modes == modes {
+            return false;
+        }
+        self.modes = modes;
+        true
+    }
+
+    /// Open `menu`, replacing any menu that waits.
+    fn open_menu(&mut self, menu: &str) {
+        self.menu = Some(menu.to_string());
+    }
+
+    /// Close the waiting menu. Return whether one waited.
+    fn close_menu(&mut self) -> bool {
+        self.menu.take().is_some()
+    }
+
+    /// Remove every mode and the menu.
+    fn clear(&mut self) {
+        self.modes.clear();
+        self.menu = None;
+    }
+}
+
+/// What holds a keymap mode: the root, which holds a mode everywhere, or a
+/// node, which holds it while it is on the focus path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModeHolder {
+    /// The root, for a script and for the root's own context.
+    Root,
+    /// A node below the root.
+    Node(NodeId),
+}
+
+/// One held mode and the holders that hold it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ActiveMode {
-    /// Mode name.
-    name: String,
-    /// Whether the mode takes only the next key.
-    transient: bool,
+struct ModeHold {
+    /// The mode.
+    mode: String,
+    /// Its holders, in the order they entered it.
+    holders: Vec<ModeHolder>,
 }
 
 /// Application-owned state restored after a failed startup script.
@@ -471,7 +585,9 @@ pub struct ApplicationBindingSnapshot {
     /// Application records captured at the start of an attempt.
     records: Vec<BindingRecord>,
     /// Application mode stack captured at the start of an attempt.
-    mode_stack: Vec<ActiveMode>,
+    mode_stack: ModeStack,
+    /// Held modes captured at the start of an attempt.
+    holds: Vec<ModeHold>,
 }
 
 /// Registry for application bindings, framework controls, and active modes.
@@ -481,14 +597,22 @@ pub struct InputMap {
     records: Vec<BindingRecord>,
     /// Bindable intents the application registered.
     intents: IntentCatalog,
-    /// Active application modes in push order.
-    mode_stack: Vec<ActiveMode>,
+    /// Active application modes and the waiting menu. The modes are the
+    /// held modes that have a live holder.
+    mode_stack: ModeStack,
+    /// Held modes, oldest first.
+    holds: Vec<ModeHold>,
+    /// The focus path, root first, which decides the live holders.
+    focus_path: Vec<NodeId>,
     /// Number of mode stack updates, so observers can tell when to resync.
     mode_generation: u64,
     /// Number of binding record updates, so observers can tell when to resync.
     binding_generation: u64,
     /// Admission imposed by the active modal.
     modal_bindings: Option<ModalBindings>,
+    /// Path enclosing the top modal's owner, which a scoped modal reads to
+    /// keep out bindings scoped to a region around the owner.
+    modal_enclosing: Option<Path>,
     /// Next binding identifier.
     next_id: u64,
     /// Next insertion-order identifier.
@@ -507,10 +631,13 @@ impl InputMap {
         Self {
             records: Vec::new(),
             intents: IntentCatalog::default(),
-            mode_stack: Vec::new(),
+            mode_stack: ModeStack::default(),
+            holds: Vec::new(),
+            focus_path: Vec::new(),
             mode_generation: 0,
             binding_generation: 0,
             modal_bindings: None,
+            modal_enclosing: None,
             next_id: 1,
             next_insertion_id: 1,
         }
@@ -579,6 +706,7 @@ impl InputMap {
                     && record.path_filter() == path_filter
             }) {
                 if existing.description == options.description
+                    && existing.show_in_help == options.show_in_help
                     && existing.phase == phase
                     && existing.source == options.source
                     && existing.action == target
@@ -592,7 +720,10 @@ impl InputMap {
         } else {
             validate_application_binding(&options, target.intent())?;
         }
-        let path_matcher = options.path.clone().unwrap_or(PathFilter::new("")?);
+        let path_matcher = match options.path {
+            Some(path) => path,
+            None => PathFilter::new("")?,
+        };
         // Identifiers are allocated before anything is replaced, so exhaustion
         // leaves the registry as it was.
         let id = self.allocate_binding_id()?;
@@ -663,6 +794,7 @@ impl InputMap {
     pub fn clear_application(&mut self) -> Vec<(BindingId, BindingAction)> {
         let removed = self.remove_application_records(|_| true);
         self.mode_stack.clear();
+        self.holds.clear();
         self.touch_modes();
         removed
     }
@@ -718,21 +850,55 @@ impl InputMap {
     /// insertion order rank the candidates. A transient mode ends the walk,
     /// so nothing older follows it, unless a framework group suspends it.
     pub(crate) fn candidates(&self, path: &Path, input: InputSpec) -> Vec<BindingCandidate<'_>> {
-        let input = input.normalize();
+        self.candidates_in(&self.mode_stack, path, input)
+    }
+
+    /// Return ranked binding candidates at one route node, as
+    /// [`Self::candidates`] does, with `stack` in place of the active modes.
+    pub(crate) fn candidates_in(
+        &self,
+        stack: &ModeStack,
+        path: &Path,
+        input: InputSpec,
+    ) -> Vec<BindingCandidate<'_>> {
+        let lookup = Lookup {
+            stack,
+            path,
+            input: input.normalize(),
+        };
+        let lookup = &lookup;
         let mut out = Vec::new();
         match &self.modal_bindings {
             Some(ModalBindings::Framework { groups, intents }) => {
                 for group in *groups {
-                    self.extend_framework_group(&mut out, path, input, *group);
+                    self.extend_tier(&mut out, lookup, |tier| {
+                        tier.framework_group() == Some(*group)
+                    });
                 }
                 if intents.is_empty() {
-                    self.extend_tier(&mut out, path, input, |tier| *tier == BindingTier::Global);
+                    self.extend_tier(&mut out, lookup, |tier| *tier == BindingTier::Global);
                 } else {
-                    self.extend_application_tiers(&mut out, path, input, false);
+                    self.extend_application_tiers(&mut out, lookup, false);
+                }
+            }
+            Some(ModalBindings::Scoped { groups }) => {
+                // A menu opened inside the modal takes its keys first, since
+                // the user opened it to choose from it.
+                let menu = stack.menu().is_some();
+                if menu {
+                    self.extend_application_tiers(&mut out, lookup, true);
+                }
+                for group in *groups {
+                    self.extend_tier(&mut out, lookup, |tier| {
+                        tier.framework_group() == Some(*group)
+                    });
+                }
+                if !menu {
+                    self.extend_application_tiers(&mut out, lookup, true);
                 }
             }
             Some(ModalBindings::Application) | None => {
-                self.extend_application_tiers(&mut out, path, input, true);
+                self.extend_application_tiers(&mut out, lookup, true);
             }
         }
         out
@@ -745,35 +911,22 @@ impl InputMap {
     fn extend_application_tiers<'a>(
         &'a self,
         out: &mut Vec<BindingCandidate<'a>>,
-        path: &Path,
-        input: InputSpec,
+        lookup: &Lookup<'_>,
         transient_ends: bool,
     ) {
-        self.extend_tier(out, path, input, |tier| *tier == BindingTier::Global);
-        for mode in self.mode_stack.iter().rev() {
-            self.extend_tier(out, path, input, |tier| {
-                tier.mode() == Some(mode.name.as_str())
-            });
-            if transient_ends && mode.transient {
+        self.extend_tier(out, lookup, |tier| *tier == BindingTier::Global);
+        if let Some(menu) = lookup.stack.menu() {
+            self.extend_tier(out, lookup, |tier| tier.mode() == Some(menu));
+            if transient_ends {
                 // A transient mode ends the walk, so older modes and the
                 // default tier stay out of reach.
                 return;
             }
         }
-        self.extend_tier(out, path, input, |tier| *tier == BindingTier::Default);
-    }
-
-    /// Append the candidates of one framework group, best first.
-    fn extend_framework_group<'a>(
-        &'a self,
-        out: &mut Vec<BindingCandidate<'a>>,
-        path: &Path,
-        input: InputSpec,
-        group: FrameworkBindingGroup,
-    ) {
-        self.extend_tier(out, path, input, |tier| {
-            tier.framework_group() == Some(group)
-        });
+        for mode in lookup.stack.modes.iter().rev() {
+            self.extend_tier(out, lookup, |tier| tier.mode() == Some(mode.as_str()));
+        }
+        self.extend_tier(out, lookup, |tier| *tier == BindingTier::Default);
     }
 
     /// Append the candidates of one tier, best first. `in_tier` selects the
@@ -784,20 +937,19 @@ impl InputMap {
     fn extend_tier<'a>(
         &'a self,
         out: &mut Vec<BindingCandidate<'a>>,
-        path: &Path,
-        input: InputSpec,
+        lookup: &Lookup<'_>,
         in_tier: impl Fn(&BindingTier) -> bool,
     ) {
         let start = out.len();
         out.extend(
             self.records
                 .iter()
-                .filter(|record| record.input == input && in_tier(&record.tier))
-                .filter(|record| self.admits_record(record))
+                .filter(|record| record.input == lookup.input && in_tier(&record.tier))
+                .filter(|record| self.admits_record_in(lookup.stack, record))
                 .filter_map(|record| {
                     record
                         .path_matcher
-                        .check_match(path)
+                        .check_match(lookup.path)
                         .map(|path_match| BindingCandidate { record, path_match })
                 }),
         );
@@ -807,12 +959,20 @@ impl InputMap {
     /// Return whether the active modal admission admits one record.
     ///
     /// A framework modal admits its groups, every global binding, and
-    /// application bindings to its listed intents. Global bindings reach
-    /// every modal, as they reach past a transient mode, so a key such as
-    /// help works everywhere. Admission ignores route position and widget
-    /// state. Route selection and
+    /// application bindings to its listed intents. A scoped modal admits its
+    /// groups, every global binding, the application bindings scoped to its
+    /// owner's subtree, and the bindings of a transient mode. Global bindings
+    /// reach every modal, as they reach past a transient mode, so a key
+    /// such as help works everywhere. Admission ignores route position and
+    /// widget state. Route selection and
     /// `candidate_keys` share this predicate.
     pub(crate) fn admits_record(&self, record: &BindingRecord) -> bool {
+        self.admits_record_in(&self.mode_stack, record)
+    }
+
+    /// Return whether the active modal admission admits one record, with
+    /// `stack` in place of the active modes.
+    fn admits_record_in(&self, stack: &ModeStack, record: &BindingRecord) -> bool {
         match &self.modal_bindings {
             Some(ModalBindings::Framework { groups, intents }) => match &record.tier {
                 BindingTier::Framework(record_group) => groups.contains(record_group),
@@ -821,6 +981,17 @@ impl InputMap {
                     .action
                     .intent()
                     .is_some_and(|name| intents.contains(&name.as_str())),
+            },
+            Some(ModalBindings::Scoped { groups }) => match &record.tier {
+                BindingTier::Framework(record_group) => groups.contains(record_group),
+                BindingTier::Global => true,
+                BindingTier::Mode(mode) if stack.menu() == Some(mode.as_str()) => true,
+                BindingTier::Mode(_) | BindingTier::Default => {
+                    !record.path_matcher.as_str().is_empty()
+                        && !self.modal_enclosing.as_ref().is_some_and(|enclosing| {
+                            record.path_matcher.check_match(enclosing).is_some()
+                        })
+                }
             },
             Some(ModalBindings::Application) | None => !record.tier.is_framework(),
         }
@@ -835,6 +1006,40 @@ impl InputMap {
             InputSpec::Key(key) => Some(key),
             InputSpec::Mouse(_) => None,
         })
+    }
+
+    /// Return the mode stack that opening `menu` now would make, or `None`
+    /// when the menu could not open.
+    ///
+    /// The probe replaces any menu that waits, as key routing closes one menu
+    /// before a binding opens the next. A modal that suspends menus admits no
+    /// menu, and a name that is also an active mode never opens as a menu.
+    pub(crate) fn menu_stack(&self, menu: &str) -> Option<ModeStack> {
+        if menu.is_empty() || self.modal_suspends_menus() || self.is_held(menu) {
+            return None;
+        }
+        let mut stack = self.mode_stack.clone();
+        stack.open_menu(menu);
+        Some(stack)
+    }
+
+    /// Return the distinct normalized keys that `menu`'s own records bind,
+    /// sorted by label.
+    ///
+    /// Only these keys can reach a binding of the menu, so menu discovery
+    /// probes them alone.
+    pub(crate) fn menu_keys(&self, menu: &str) -> Vec<Key> {
+        let mut keys = HashSet::new();
+        for record in &self.records {
+            if record.tier.mode() == Some(menu)
+                && let InputSpec::Key(key) = record.input.normalize()
+            {
+                keys.insert(key);
+            }
+        }
+        let mut keys = keys.into_iter().collect::<Vec<_>>();
+        keys.sort_by_key(ToString::to_string);
+        keys
     }
 
     /// Return normalized mouse inputs the active modal admission admits.
@@ -881,9 +1086,7 @@ impl InputMap {
                 BindingTier::Framework(group) => {
                     return RegistryStatus::InactiveFrameworkGroup(*group);
                 }
-                BindingTier::Mode(mode)
-                    if !self.mode_stack.iter().any(|active| active.name == *mode) =>
-                {
+                BindingTier::Mode(mode) if !self.mode_stack.contains(mode) => {
                     return RegistryStatus::InactiveMode(mode.clone());
                 }
                 BindingTier::Global | BindingTier::Mode(_) | BindingTier::Default => {}
@@ -936,58 +1139,120 @@ impl InputMap {
         self.modal_bindings = bindings;
     }
 
+    /// Set the path enclosing the top modal's owner.
+    pub(crate) fn set_modal_enclosing(&mut self, enclosing: Option<Path>) {
+        self.modal_enclosing = enclosing;
+    }
+
     /// Return the first framework group the top modal admits, which names
     /// the modal.
     pub fn active_framework_group(&self) -> Option<FrameworkBindingGroup> {
         match self.modal_bindings {
-            Some(ModalBindings::Framework { groups, .. }) => groups.first().copied(),
+            Some(ModalBindings::Framework { groups, .. } | ModalBindings::Scoped { groups }) => {
+                groups.first().copied()
+            }
             Some(ModalBindings::Application) | None => None,
         }
     }
 
-    /// Make `mode` the newest active mode. A mode that is already active
-    /// moves to the top.
+    /// Whether the open modal suspends transient modes. A framework-group
+    /// modal admits no menu's keys, while a scoped or application modal
+    /// admits the keys of a menu opened inside it.
+    pub(crate) fn modal_suspends_menus(&self) -> bool {
+        matches!(self.modal_bindings, Some(ModalBindings::Framework { .. }))
+    }
+
+    /// Hold `mode` for `holder`, and make it the newest held mode. A mode
+    /// that is already held moves to the top, and keeps its other holders.
+    /// The mode is active while one of its holders is live: the root, or a
+    /// node on the focus path.
     ///
-    /// An empty name is an error. So is entering a mode while a menu waits
-    /// for its key, because the mode would bury the menu. A failed call
-    /// changes nothing.
-    pub fn enter_mode(&mut self, mode: &str) -> Result<()> {
+    /// A menu that waits for its key stays the newest entry: the mode enters
+    /// under it, and is the newest mode once the menu takes its key. An empty
+    /// name is an error, and so is the name of the waiting menu, because one
+    /// name never names both a mode and a menu. A failed call changes nothing.
+    pub(crate) fn enter_mode(&mut self, mode: &str, holder: ModeHolder) -> Result<()> {
         check_mode_name(mode)?;
-        if let Some(menu) = self.transient_mode() {
+        if self.transient_mode() == Some(mode) {
             return Err(Error::Invalid(format!(
-                "mode {mode} cannot enter while menu {menu} waits for its key"
+                "mode {mode} cannot enter while menu {mode} waits for its key"
             )));
         }
-        if self.mode() == mode {
-            return Ok(());
+        let mut hold = match self.holds.iter().position(|hold| hold.mode == mode) {
+            Some(index) => self.holds.remove(index),
+            None => ModeHold {
+                mode: mode.to_string(),
+                holders: Vec::new(),
+            },
+        };
+        if !hold.holders.contains(&holder) {
+            hold.holders.push(holder);
         }
-        self.mode_stack.retain(|active| active.name != mode);
-        self.mode_stack.push(ActiveMode {
-            name: mode.to_string(),
-            transient: false,
-        });
-        self.touch_modes();
+        self.holds.push(hold);
+        self.derive_modes();
         Ok(())
     }
 
-    /// Remove `mode` from the active modes, wherever it is in the stack. A
-    /// mode that is not active stays that way, and the call changes nothing.
+    /// Drop the hold of `holder` on `mode`. The mode stays held while it has
+    /// another holder. Leaving a mode that `holder` does not hold changes
+    /// nothing.
     ///
     /// An empty name is an error, and so is the name of a menu that waits for
     /// its key: the menu closes when its key arrives.
-    pub fn leave_mode(&mut self, mode: &str) -> Result<()> {
+    pub(crate) fn leave_mode(&mut self, mode: &str, holder: ModeHolder) -> Result<()> {
         check_mode_name(mode)?;
         if self.transient_mode() == Some(mode) {
             return Err(Error::Invalid(format!(
                 "menu {mode} waits for its key, so it cannot be left"
             )));
         }
-        let before = self.mode_stack.len();
-        self.mode_stack.retain(|active| active.name != mode);
-        if self.mode_stack.len() != before {
+        if let Some(hold) = self.holds.iter_mut().find(|hold| hold.mode == mode) {
+            hold.holders.retain(|held| *held != holder);
+        }
+        self.holds.retain(|hold| !hold.holders.is_empty());
+        self.derive_modes();
+        Ok(())
+    }
+
+    /// Take `focus_path`, root first, as the path that decides the live
+    /// holders, and drop the holds of nodes that `exists` no longer finds.
+    pub(crate) fn sync_mode_holders(
+        &mut self,
+        focus_path: Vec<NodeId>,
+        exists: impl Fn(NodeId) -> bool,
+    ) {
+        for hold in &mut self.holds {
+            hold.holders.retain(|holder| match holder {
+                ModeHolder::Root => true,
+                ModeHolder::Node(node) => exists(*node),
+            });
+        }
+        self.holds.retain(|hold| !hold.holders.is_empty());
+        self.focus_path = focus_path;
+        self.derive_modes();
+    }
+
+    /// Return whether any holder holds `mode`, live or not.
+    fn is_held(&self, mode: &str) -> bool {
+        self.holds.iter().any(|hold| hold.mode == mode)
+    }
+
+    /// Make the held modes with a live holder the active modes.
+    fn derive_modes(&mut self) {
+        let modes = self
+            .holds
+            .iter()
+            .filter(|hold| {
+                hold.holders.iter().any(|holder| match holder {
+                    ModeHolder::Root => true,
+                    ModeHolder::Node(node) => self.focus_path.contains(node),
+                })
+            })
+            .map(|hold| hold.mode.clone())
+            .collect();
+        if self.mode_stack.set_modes(modes) {
             self.touch_modes();
         }
-        Ok(())
     }
 
     /// Open `mode` as a menu that waits for one key.
@@ -1003,49 +1268,36 @@ impl InputMap {
                 "menu {mode} cannot open while menu {menu} waits for its key"
             )));
         }
-        if self.mode_stack.iter().any(|active| active.name == mode) {
+        if self.is_held(mode) {
             return Err(Error::Invalid(format!(
-                "menu {mode} cannot open while {mode} is an active mode"
+                "menu {mode} cannot open while {mode} is a held mode"
             )));
         }
-        self.mode_stack.push(ActiveMode {
-            name: mode.to_string(),
-            transient: true,
-        });
+        self.mode_stack.open_menu(mode);
         self.touch_modes();
         Ok(())
     }
 
     /// Close the menu that waits for a key, if one does.
     pub(crate) fn close_menu(&mut self) {
-        if self.transient_mode().is_some() {
-            self.mode_stack.pop();
+        if self.mode_stack.close_menu() {
             self.touch_modes();
         }
     }
 
     /// Return the newest active mode.
     pub fn mode(&self) -> &str {
-        self.mode_stack
-            .last()
-            .map_or(DEFAULT_MODE, |mode| mode.name.as_str())
+        self.mode_stack.newest().unwrap_or(DEFAULT_MODE)
     }
 
     /// Return the newest active mode when it is transient.
     pub fn transient_mode(&self) -> Option<&str> {
-        self.mode_stack
-            .last()
-            .filter(|mode| mode.transient)
-            .map(|mode| mode.name.as_str())
+        self.mode_stack.menu()
     }
 
     /// Return active non-default modes in resolution order.
     pub fn active_modes(&self) -> Vec<&str> {
-        self.mode_stack
-            .iter()
-            .rev()
-            .map(|mode| mode.name.as_str())
-            .collect()
+        self.mode_stack.resolution_order().collect()
     }
 
     /// Return the number of mode stack updates so far.
@@ -1069,22 +1321,16 @@ impl InputMap {
     }
 
     /// Return the transient mode that keeps resolution from reaching `tier`.
+    ///
+    /// The menu is the newest entry, so it blocks the default tier and every
+    /// active mode, but not its own tier.
     fn transient_blocker(&self, tier: &BindingTier) -> Option<&str> {
-        let floor = match tier {
-            BindingTier::Default => 0,
-            BindingTier::Mode(mode) => {
-                self.mode_stack
-                    .iter()
-                    .rposition(|active| active.name == *mode)?
-                    + 1
-            }
-            BindingTier::Framework(_) | BindingTier::Global => return None,
-        };
-        self.mode_stack[floor..]
-            .iter()
-            .rev()
-            .find(|active| active.transient)
-            .map(|active| active.name.as_str())
+        let menu = self.mode_stack.menu()?;
+        match tier {
+            BindingTier::Default => Some(menu),
+            BindingTier::Mode(mode) if self.mode_stack.has_mode(mode) => Some(menu),
+            BindingTier::Mode(_) | BindingTier::Framework(_) | BindingTier::Global => None,
+        }
     }
 
     /// Snapshot only application-owned registry state.
@@ -1097,6 +1343,7 @@ impl InputMap {
                 .cloned()
                 .collect(),
             mode_stack: self.mode_stack.clone(),
+            holds: self.holds.clone(),
         }
     }
 
@@ -1106,6 +1353,8 @@ impl InputMap {
         self.records.extend(snapshot.records);
         self.records.sort_by_key(|record| record.insertion_id);
         self.mode_stack = snapshot.mode_stack;
+        self.holds = snapshot.holds;
+        self.derive_modes();
         self.touch_modes();
         self.touch_bindings();
     }
@@ -1155,6 +1404,17 @@ impl InputMap {
             .ok_or_else(|| Error::Invalid("binding insertion space exhausted".to_string()))?;
         Ok(id)
     }
+}
+
+/// What a candidate query asks: one normalized input at one route path,
+/// under one mode stack.
+struct Lookup<'q> {
+    /// Modes the query resolves under.
+    stack: &'q ModeStack,
+    /// Route path of the node.
+    path: &'q Path,
+    /// Normalized input.
+    input: InputSpec,
 }
 
 /// One ranked binding candidate at one route node.

@@ -9,7 +9,7 @@
 //! on the shared text buffer.
 
 /// Layout and wrapping cache.
-mod layout;
+pub(crate) mod layout;
 /// Search state and match helpers.
 mod search;
 /// Vi mode state helpers.
@@ -18,9 +18,11 @@ mod vi;
 pub(crate) mod widget;
 
 pub use vi::{ViMode, VisualMode};
-pub use widget::Editor;
+pub use widget::{MARK_STYLE, PreparedEditorView};
 
-pub use crate::text_buffer::{TextPosition, TextRange};
+pub use crate::text_buffer::{
+    Selection, TextPosition, TextRange, lines, offset_of_position, position_of_offset,
+};
 
 #[cfg(test)]
 mod tests;
@@ -35,6 +37,17 @@ pub enum WrapMode {
     /// at the end of the upper row. An editor that accepts focus keeps the
     /// last column of the view for the caret.
     Soft,
+    /// Soft wrapping as [`WrapMode::Soft`] wraps, but rows break only after
+    /// blanks, as prose readers break them: a hyphen or a slash keeps its
+    /// word whole.
+    Spaces,
+}
+
+impl WrapMode {
+    /// Return whether rows break at the view width.
+    pub fn wraps(self) -> bool {
+        self != Self::None
+    }
 }
 
 /// How an editor takes input.
@@ -67,19 +80,20 @@ impl Interaction {
 pub enum EditMode {
     /// Text entry mode with direct insertion.
     Text,
-    /// Vi-style modal editing.
+    /// Vi-style modal editing. Visual mode follows Neovim with its default
+    /// options, and selects as Vim does with 'selection' set to inclusive.
+    /// [`Editor::selection`] gives the selected range.
     Vi,
 }
 
 /// Line number rendering mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LineNumbers {
     /// Do not render line numbers.
+    #[default]
     None,
     /// Render absolute line numbers.
     Absolute,
-    /// Render relative line numbers (current line stays absolute).
-    Relative,
 }
 
 /// Configuration for the editor widget.

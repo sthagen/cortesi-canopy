@@ -3,19 +3,24 @@ name = "canopyctl"
 version = "0.1.0"
 authors.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file = "LICENSE.md"
+description = "Run, automate, and smoke-test Canopy applications"
 
 [dependencies]
 anyhow.workspace = true
 canopy.workspace = true
 canopy-mcp.workspace = true
-canopy-widgets = { workspace = true, features = ["graphics"] }
+canopy-mosaic.workspace = true
+canopy-term.workspace = true
 clap.workspace = true
+fontdue.workspace = true
+image = { workspace = true, features = ["png"] }
 ruau-script-api = { workspace = true, features = ["schema"] }
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tmcp.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "process", "net", "time", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "process", "net", "time", "sync", "io-util"] }
 toml = "1.1.6"
 
 [lints]
@@ -24,5 +29,6 @@ workspace = true
 [dev-dependencies]
 canopy = { workspace = true, features = ["testing"] }
 futures.workspace = true
+image = { workspace = true, features = ["jpeg"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "test-util"] }

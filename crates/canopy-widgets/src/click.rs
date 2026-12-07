@@ -17,51 +17,78 @@ struct ClickRecord {
     count: u8,
 }
 
-/// Counts same-location clicks that arrive within a threshold, up to 3.
-#[derive(Clone, Debug)]
+/// Counts same-location clicks that arrive within [`DEFAULT_THRESHOLD`] of
+/// each other, up to 3.
+#[derive(Clone, Debug, Default)]
 pub struct ClickTracker {
-    /// Maximum delay between clicks that still increment the count.
-    threshold: Duration,
     /// Previous click in the sequence, if any.
     last: Option<ClickRecord>,
 }
 
 impl ClickTracker {
-    /// Construct a tracker with the provided inter-click threshold.
-    pub(crate) fn new(threshold: Duration) -> Self {
-        Self {
-            threshold,
-            last: None,
-        }
-    }
-
-    /// Return the click count for `location`, saturating at 3.
-    pub(crate) fn count(&mut self, location: Point) -> u8 {
-        let now = Instant::now();
-        if let Some(state) = self.last.as_mut() {
-            if state.location == location && now.duration_since(state.last_click) <= self.threshold
+    /// Return the click count for a click at `location` at `now`, which the
+    /// caller reads from the driver clock, saturating at 3.
+    pub(crate) fn count(&mut self, location: Point, now: Instant) -> u8 {
+        let count = match &self.last {
+            Some(last)
+                if last.location == location
+                    && now.saturating_duration_since(last.last_click) <= DEFAULT_THRESHOLD =>
             {
-                state.count = state.count.saturating_add(1).min(3);
-                state.last_click = now;
-                return state.count;
+                (last.count + 1).min(3)
             }
-            state.location = location;
-            state.count = 1;
-            state.last_click = now;
-            return 1;
-        }
+            _ => 1,
+        };
         self.last = Some(ClickRecord {
             location,
             last_click: now,
-            count: 1,
+            count,
         });
-        1
+        count
     }
 }
 
-impl Default for ClickTracker {
-    /// Construct a tracker using [`DEFAULT_THRESHOLD`].
-    fn default() -> Self {
-        Self::new(DEFAULT_THRESHOLD)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A location for the clicks of a test.
+    const HERE: Point = Point { x: 3, y: 1 };
+
+    #[test]
+    fn clicks_within_the_threshold_count_up_to_three() {
+        let start = Instant::now();
+        let mut tracker = ClickTracker::default();
+        let step = DEFAULT_THRESHOLD / 2;
+        assert_eq!(tracker.count(HERE, start), 1);
+        assert_eq!(tracker.count(HERE, start + step), 2, "a double click");
+        assert_eq!(tracker.count(HERE, start + step * 2), 3, "a triple click");
+        assert_eq!(
+            tracker.count(HERE, start + step * 3),
+            3,
+            "the count saturates"
+        );
+    }
+
+    #[test]
+    fn a_click_after_the_threshold_starts_again() {
+        let start = Instant::now();
+        let mut tracker = ClickTracker::default();
+        assert_eq!(tracker.count(HERE, start), 1);
+        assert_eq!(
+            tracker.count(HERE, start + DEFAULT_THRESHOLD),
+            2,
+            "the threshold counts"
+        );
+        let late = start + DEFAULT_THRESHOLD * 2 + Duration::from_millis(1);
+        assert_eq!(tracker.count(HERE, late), 1);
+    }
+
+    #[test]
+    fn a_click_at_another_location_starts_again() {
+        let start = Instant::now();
+        let mut tracker = ClickTracker::default();
+        assert_eq!(tracker.count(HERE, start), 1);
+        assert_eq!(tracker.count(Point { x: 4, y: 1 }, start), 1);
+        assert_eq!(tracker.count(Point { x: 4, y: 1 }, start), 2);
     }
 }

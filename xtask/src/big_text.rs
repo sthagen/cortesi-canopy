@@ -46,28 +46,13 @@ const COMPACT_ROWS: usize = 5;
 /// Write the module, or with `check`, fail when the module on disk differs
 /// from what the sources give.
 pub fn run(workspace_root: &Path, check: bool) -> bool {
-    let result = generate(workspace_root).and_then(|module| {
-        let path = workspace_root.join(OUTPUT);
-        if check {
-            let current = fs::read_to_string(&path)
-                .map_err(|error| format!("cannot read {OUTPUT}: {error}"))?;
-            if current != module {
-                return Err(format!("{OUTPUT} is stale: run `cargo xtask big-text`"));
-            }
-            println!("{OUTPUT} is current");
-        } else {
-            fs::write(&path, module).map_err(|error| format!("cannot write {OUTPUT}: {error}"))?;
-            println!("wrote {OUTPUT}");
-        }
-        Ok(())
-    });
-    match result {
-        Ok(()) => true,
-        Err(error) => {
-            eprintln!("{error}");
-            false
-        }
-    }
+    crate::write_generated(
+        workspace_root,
+        OUTPUT,
+        generate(workspace_root),
+        check,
+        "cargo xtask big-text",
+    )
 }
 
 /// One glyph: a bitmap placed against the pen and the baseline.
@@ -178,6 +163,7 @@ type Glyphs = BTreeMap<char, Glyph>;
 fn generate(workspace_root: &Path) -> Result<String, String> {
     let fonts = workspace_root.join(FONTS);
     let mut faces: Vec<(String, Glyphs)> = Vec::new();
+    let mut sources = Vec::new();
     for size in SIZES {
         let mut pair = Vec::new();
         for (suffix, weight) in WEIGHTS {
@@ -187,6 +173,7 @@ fn generate(workspace_root: &Path) -> Result<String, String> {
             let glyphs = parse_bdf(&text).map_err(|error| format!("{file}: {error}"))?;
             let name = format!("TAMZEN_{}_{weight}", size.to_uppercase());
             pair.push((name, glyphs));
+            sources.push((file, text));
         }
         repair(&mut pair);
         faces.extend(pair);
@@ -208,15 +195,8 @@ fn generate(workspace_root: &Path) -> Result<String, String> {
     let compact_text = fs::read_to_string(fonts.join("compact.txt"))
         .map_err(|error| format!("cannot read {FONTS}/compact.txt: {error}"))?;
     let compact = parse_compact(&compact_text).map_err(|error| format!("compact.txt: {error}"))?;
-    let mut sources = vec![("compact.txt".to_owned(), compact_text)];
-    for size in SIZES {
-        for (suffix, _) in WEIGHTS {
-            let file = format!("tamzen/Tamzen{size}{suffix}.bdf");
-            let text = fs::read_to_string(fonts.join(&file))
-                .map_err(|error| format!("cannot read {FONTS}/{file}: {error}"))?;
-            sources.push((file, text));
-        }
-    }
+    // The module lists the compact font first.
+    sources.insert(0, ("compact.txt".to_owned(), compact_text));
     Ok(module(&sources, &compact, &faces))
 }
 

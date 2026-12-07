@@ -1,16 +1,21 @@
 //! Modal input admission and the stack of open modals.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    borrow::Cow,
+    mem,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-use super::{Core, focus::is_focus_candidate};
+use super::{Core, completion::CompletionRequest, focus::is_focus_candidate};
 use crate::{
-    Invalidation, NodeId,
+    Invalidation, NodeId, WidgetStamp,
     error::{Error, Result},
     input::FrameworkBindingGroup,
     path::Path,
+    runtime::NodeWakeHandle,
     style::{effects, effects::Effect},
 };
 
@@ -32,6 +37,20 @@ pub enum ModalBindings {
         groups: &'static [FrameworkBindingGroup],
         /// Exact intent names the modal admits from application bindings.
         intents: &'static [&'static str],
+    },
+    /// Admit these framework groups first, then every global binding, the
+    /// application bindings scoped to the owner's subtree, and the bindings
+    /// of a transient mode, on the bounded modal route.
+    ///
+    /// A binding is scoped to the owner's subtree when it names a path that
+    /// does not also match the path enclosing the owner. A host's menu keys
+    /// scoped to the owner reach the modal, and so do the keys of a menu they
+    /// open, while bindings with no path, or with a path that names a region
+    /// around the owner, stay out. A modal that takes ordinary keys, such as
+    /// a table's arrows and letters, uses this to keep a host's menus.
+    Scoped {
+        /// Framework groups the modal admits, the owner's first.
+        groups: &'static [FrameworkBindingGroup],
     },
     /// Admit ordinary application bindings on the bounded modal route.
     Application,
@@ -76,32 +95,25 @@ impl Iterator for Route<'_> {
     }
 }
 
-/// Node identity that cannot silently refer to a replacement widget.
-#[derive(Clone, Copy)]
-struct Identity {
-    /// Arena identity.
-    node: NodeId,
-    /// Widget generation.
-    incarnation: u64,
-}
-
 /// Owned state retained until a scope is closed or structurally retired.
 #[derive(Clone)]
 struct ModalScope {
     /// Stable public handle.
     token: ModalToken,
-    /// Declared input and visual behavior.
-    options: ModalOptions,
+    /// Binding ownership admitted by this scope.
+    bindings: ModalBindings,
     /// Owning widget lifetime.
-    owner: Identity,
+    owner: WidgetStamp,
     /// Modal widget lifetime.
-    modal: Identity,
+    modal: WidgetStamp,
     /// Dimming target lifetime, independent from its ordinary effects.
-    dim: Option<Identity>,
+    dim: Option<WidgetStamp>,
     /// The dimming effect, kept for the scope's life so its fade runs once.
     dim_effect: Effect,
     /// Exact prior focus followed by its nearest ancestors.
-    focus_ancestry: Vec<Identity>,
+    focus_ancestry: Vec<WidgetStamp>,
+    /// Handles woken once when the scope ends.
+    close_wakes: Vec<NodeWakeHandle>,
     /// Whether the modal sits in the overlay layer rather than inside its
     /// owner, so its route ends at the modal itself.
     overlay: bool,
@@ -112,24 +124,21 @@ struct ModalScope {
 pub(super) struct ModalStack {
     /// Last scope is the sole normal input region.
     scopes: Vec<ModalScope>,
+    /// Close handles of scopes that ended inside an open tree edit, woken
+    /// when it commits. A rollback restores the list with the scopes.
+    ended_wakes: Vec<NodeWakeHandle>,
 }
 
 impl Core {
     /// Capture a live node's widget identity.
-    fn modal_identity(&self, node: NodeId) -> Result<Identity> {
+    fn modal_identity(&self, node: NodeId) -> Result<WidgetStamp> {
         self.validate_attached_node(node)?;
-        Ok(Identity {
-            node,
-            incarnation: self.nodes[node].incarnation,
-        })
+        self.widget_stamp(node)
     }
 
     /// Whether a saved identity still belongs to the active tree.
-    fn modal_identity_live(&self, identity: Identity) -> bool {
-        self.nodes
-            .get(identity.node)
-            .is_some_and(|entry| entry.incarnation == identity.incarnation)
-            && self.is_attached_to_root(identity.node)
+    fn modal_identity_live(&self, identity: WidgetStamp) -> bool {
+        self.is_incarnation(identity) && self.is_attached_to_root(identity.node())
     }
 
     /// Whether `node` sits in the overlay layer: a child of the root.
@@ -137,34 +146,135 @@ impl Core {
         self.nodes.get(node).and_then(|entry| entry.parent) == Some(self.root)
     }
 
-    /// Whether a token still owns a scope, including a close awaiting
-    /// completion.
+    /// The children of `node` in paint order, bottom first.
+    ///
+    /// Open modals in the overlay layer trade places among themselves, so
+    /// the most recently opened paints on top, whatever order they mounted
+    /// in. Every other child keeps its place.
+    pub(crate) fn paint_order(&self, node: NodeId) -> Cow<'_, [NodeId]> {
+        let children = &self.nodes[node].children;
+        if node != self.root {
+            return Cow::Borrowed(children);
+        }
+        let opened = self
+            .modals
+            .scopes
+            .iter()
+            .map(|scope| scope.modal.node())
+            .filter(|modal| children.contains(modal))
+            .collect::<Vec<_>>();
+        if opened.len() < 2 {
+            return Cow::Borrowed(children);
+        }
+        let mut order = children.clone();
+        let slots = order
+            .iter_mut()
+            .filter(|child| opened.contains(child))
+            .collect::<Vec<_>>();
+        for (slot, modal) in slots.into_iter().zip(opened) {
+            *slot = modal;
+        }
+        Cow::Owned(order)
+    }
+
+    /// Return the stack position of the scope that `token` owns.
+    fn modal_index(&self, token: ModalToken) -> Option<usize> {
+        self.modals
+            .scopes
+            .iter()
+            .position(|scope| scope.token == token)
+    }
+
+    /// Return the stack position of the oldest scope that a queued close
+    /// ends. The close also ends every younger scope.
+    ///
+    /// Closing is read from the queue, not stored, so each path that
+    /// discards a queued close gives back an open modal.
+    fn closing_from(&self) -> Option<usize> {
+        self.completion
+            .requests
+            .iter()
+            .filter_map(|request| match request {
+                CompletionRequest::CloseModal(token) => self.modal_index(*token),
+                CompletionRequest::Post(_)
+                | CompletionRequest::Remove(_)
+                | CompletionRequest::Notify(_) => None,
+            })
+            .min()
+    }
+
+    /// Whether a token owns a scope that no queued close ends.
     pub(crate) fn modal_is_open(&self, token: ModalToken) -> bool {
-        self.modals.scopes.iter().any(|scope| scope.token == token)
+        self.modal_index(token)
+            .is_some_and(|index| self.closing_from().is_none_or(|closing| index < closing))
+    }
+
+    /// Whether the scope of a token is gone: closed, retired with an older
+    /// scope, or retired with its owner. A closing scope is not gone yet.
+    pub(crate) fn modal_retired(&self, token: ModalToken) -> bool {
+        self.modal_index(token).is_none()
+    }
+
+    /// Wake `handle` once when the scope of `token` ends, for any reason. A
+    /// scope that is already gone wakes it at once.
+    ///
+    /// The wake follows the commit of the scope's removal, so a close that a
+    /// failure discards wakes nothing.
+    pub(crate) fn wake_on_modal_close(
+        &mut self,
+        token: ModalToken,
+        handle: NodeWakeHandle,
+    ) -> Result<()> {
+        match self.modal_index(token) {
+            Some(index) => {
+                self.modals.scopes[index].close_wakes.push(handle);
+                Ok(())
+            }
+            None => handle.wake().map(drop),
+        }
+    }
+
+    /// Wake the close handles of scopes that ended, unless a tree edit is
+    /// open: its commit wakes them, and its rollback restores them with
+    /// their scopes.
+    pub(crate) fn wake_ended_modals(&mut self) -> Result<()> {
+        if self.tree_edit.is_some() {
+            return Ok(());
+        }
+        for handle in mem::take(&mut self.modals.ended_wakes) {
+            handle.wake()?;
+        }
+        Ok(())
     }
 
     /// Return the top normal-input subtree, if any.
     pub(crate) fn modal_region(&self) -> Option<NodeId> {
-        self.modals.scopes.last().map(|scope| scope.options.modal)
+        self.modals.scopes.last().map(|scope| scope.modal.node())
     }
 
     /// Return the last ancestor eligible for modal binding routing.
     pub(crate) fn modal_owner(&self) -> Option<NodeId> {
-        self.modals.scopes.last().map(|scope| scope.options.owner)
+        self.modals.scopes.last().map(|scope| scope.owner.node())
     }
 
     /// Whether normal input, focus, and capture may target this node.
     pub(crate) fn modal_admits(&self, node: NodeId) -> bool {
-        self.modal_region()
-            .is_none_or(|modal| self.is_ancestor_or_self(modal, node))
+        self.region_admits(self.modal_region(), node)
+    }
+
+    /// Whether the normal-input subtree `region` admits `node`; no region
+    /// admits every node.
+    fn region_admits(&self, region: Option<NodeId>, node: NodeId) -> bool {
+        region.is_none_or(|modal| self.is_ancestor_or_self(modal, node))
     }
 
     /// Return the transient mode that takes the next key.
     ///
     /// A framework-group modal suspends transient modes, so none is in effect
-    /// while one is open. An application modal leaves the mode in effect.
+    /// while one is open. A scoped or application modal leaves the mode in
+    /// effect.
     pub(crate) fn effective_transient_mode(&self) -> Option<&str> {
-        if self.input_map.active_framework_group().is_some() {
+        if self.input_map.modal_suspends_menus() {
             return None;
         }
         self.input_map.transient_mode()
@@ -197,7 +307,7 @@ impl Core {
         // modal rather than climbing through the root.
         if let Some(scope) = self.modals.scopes.last()
             && scope.overlay
-            && scope.options.modal == node
+            && scope.modal.node() == node
         {
             return None;
         }
@@ -211,7 +321,7 @@ impl Core {
             .iter()
             .filter(|scope| {
                 scope.dim.is_some_and(|identity| {
-                    identity.node == node && self.modal_identity_live(identity)
+                    identity.node() == node && self.modal_identity_live(identity)
                 })
             })
             .map(|scope| Arc::clone(&scope.dim_effect))
@@ -219,13 +329,22 @@ impl Core {
     }
 
     /// Synchronize the binding map with the top scope after a stack change.
+    ///
+    /// The map also learns the path that encloses the owner, which a scoped
+    /// modal uses to tell bindings scoped to its owner from bindings scoped
+    /// to a region around it.
     pub(crate) fn sync_modal_bindings(&mut self) {
-        self.input_map.set_modal_bindings(
-            self.modals
-                .scopes
-                .last()
-                .map(|scope| scope.options.bindings),
-        );
+        let top = self.modals.scopes.last();
+        let enclosing = top.map(|scope| {
+            let parent = self
+                .nodes
+                .get(scope.owner.node())
+                .and_then(|node| node.parent);
+            parent.map_or_else(Path::empty, |parent| self.path_of(self.root, parent))
+        });
+        self.input_map
+            .set_modal_bindings(top.map(|scope| scope.bindings));
+        self.input_map.set_modal_enclosing(enclosing);
     }
 
     /// Open one modal transaction, preserving prior interaction on failure.
@@ -243,16 +362,36 @@ impl Core {
         // only its owner must be admitted.
         let overlay = self.is_overlay(options.modal)
             && !self.is_ancestor_or_self(options.owner, options.modal);
-        if !(overlay || self.is_ancestor_or_self(options.owner, options.modal))
-            || !self.is_ancestor_or_self(options.modal, options.initial_focus)
-            || !(overlay || self.modal_admits(options.modal))
-            || !self.modal_admits(options.owner)
-            || self
-                .modals
-                .scopes
-                .iter()
-                .any(|scope| scope.options.modal == options.modal)
-        {
+        let formed = (overlay || self.is_ancestor_or_self(options.owner, options.modal))
+            && self.is_ancestor_or_self(options.modal, options.initial_focus);
+        let admitted_in = |region| {
+            (overlay || self.region_admits(region, options.modal))
+                && self.region_admits(region, options.owner)
+        };
+        let admitted = admitted_in(self.modal_region());
+        let duplicate = self
+            .modals
+            .scopes
+            .iter()
+            .position(|scope| scope.modal.node() == options.modal);
+        if !formed || !admitted || duplicate.is_some() {
+            // A scope whose close is queued still holds its subtree and its
+            // region until the close commits. The open waits for that close
+            // only when the region the stack has after it admits the modal.
+            let closing = self.closing_from();
+            let region_after = |closing: usize| {
+                closing
+                    .checked_sub(1)
+                    .map(|below| self.modals.scopes[below].modal.node())
+            };
+            let held_by_closing = duplicate
+                .is_some_and(|index| closing.is_some_and(|closing| closing <= index))
+                || (duplicate.is_none()
+                    && !admitted
+                    && closing.is_some_and(|closing| admitted_in(region_after(closing))));
+            if formed && held_by_closing {
+                return Err(Error::ModalClosing);
+            }
             return Err(Error::Invalid(
                 "modal owner, subtree, and focus must form an admitted route".into(),
             ));
@@ -276,12 +415,13 @@ impl Core {
         self.mouse_capture = None;
         self.modals.scopes.push(ModalScope {
             token,
-            options,
+            bindings: options.bindings,
             owner,
             modal,
             dim,
             dim_effect: effects::modal_dim(),
             focus_ancestry,
+            close_wakes: Vec::new(),
             overlay,
         });
         self.sync_modal_bindings();
@@ -297,6 +437,7 @@ impl Core {
             self.sync_modal_bindings();
             self.nodes[options.modal].hidden = hidden;
             self.focus = focus;
+            self.sync_mode_holders();
             self.mouse_capture = capture;
             return Err(error);
         }
@@ -306,52 +447,42 @@ impl Core {
 
     /// Close the requested scope and all younger scopes after callbacks return.
     pub(crate) fn close_modal_now(&mut self, token: ModalToken) -> Result<()> {
-        let Some(index) = self
-            .modals
-            .scopes
-            .iter()
-            .position(|scope| scope.token == token)
-        else {
+        let Some(index) = self.modal_index(token) else {
             return Ok(());
         };
         let retired: Vec<_> = self.modals.scopes.drain(index..).collect();
+        for scope in &retired {
+            self.modals
+                .ended_wakes
+                .extend(scope.close_wakes.iter().cloned());
+        }
         self.sync_modal_bindings();
         self.mouse_capture = None;
         for scope in retired.iter().rev() {
             if self.modal_identity_live(scope.modal) {
-                self.nodes[scope.modal.node].hidden = true;
+                self.nodes[scope.modal.node()].hidden = true;
             }
         }
         self.invalidate(Invalidation::Layout);
-        let ancestry = &retired[0].focus_ancestry;
-        let exact = ancestry
-            .first()
-            .filter(|identity| {
-                self.modal_identity_live(**identity)
-                    && self.modal_admits(identity.node)
-                    && is_focus_candidate(self, identity.node, false)
-            })
-            .map(|identity| identity.node);
-        let fallback = || {
-            ancestry
-                .iter()
-                .filter(|identity| self.modal_identity_live(**identity))
-                .find_map(|identity| {
-                    self.subtree_pre_order(identity.node)
-                        .into_iter()
-                        .find(|node| {
-                            self.modal_admits(*node) && is_focus_candidate(self, *node, false)
-                        })
-                })
-        };
-        let focus = exact.or_else(fallback).or_else(|| {
-            let root = self.modal_region().unwrap_or(self.root);
+        // The first focus candidate of a subtree, which is its root when the
+        // root can take focus. A candidate is one that the modals admit.
+        let first_in = |root: NodeId| {
             self.subtree_pre_order(root)
                 .into_iter()
                 .find(|node| is_focus_candidate(self, *node, false))
-        });
-        self.transition_focus(focus)?;
-        Ok(())
+        };
+        // Focus returns to where it was, or else to the first candidate
+        // under the nearest ancestor of that node that still lives and has
+        // one, or else to the first candidate of the region left open.
+        let focus = retired[0]
+            .focus_ancestry
+            .iter()
+            .filter(|identity| self.modal_identity_live(**identity))
+            .find_map(|identity| first_in(identity.node()))
+            .or_else(|| first_in(self.modal_region().unwrap_or(self.root)));
+        let focused = self.transition_focus(focus).map(drop);
+        let woken = self.wake_ended_modals();
+        focused.and(woken)
     }
 
     /// Retire scopes invalidated by a successful structural commit.
@@ -365,11 +496,11 @@ impl Core {
                 !self.modal_identity_live(scope.owner)
                     || !self.modal_identity_live(scope.modal)
                     || !(scope.overlay
-                        || self.is_ancestor_or_self(scope.options.owner, scope.options.modal))
+                        || self.is_ancestor_or_self(scope.owner.node(), scope.modal.node()))
                     || (index > 0
                         && !self.is_ancestor_or_self(
-                            self.modals.scopes[index - 1].options.modal,
-                            scope.options.owner,
+                            self.modals.scopes[index - 1].modal.node(),
+                            scope.owner.node(),
                         ))
             });
         if let Some(index) = invalid {
@@ -386,7 +517,9 @@ mod tests {
     use super::*;
     use crate::{
         Context, ViewContext, Widget,
+        core::world::CoreOwner,
         input::{Event, key, mouse},
+        runtime::PollLifetime,
         testing::ttree::{Bb, TestTree, get_state, reset_state, run_ttree},
         widget::EventOutcome,
     };
@@ -600,15 +733,15 @@ mod tests {
                 dim_target: Some(tree.a),
                 bindings: ModalBindings::Application,
             })?;
-            let checkpoint = core.begin_dispatch();
-            core.close_modal_after_dispatch(token)?;
+            let mut scope = core.enter_dispatch();
+            scope.close_modal_after_dispatch(token)?;
+            assert_eq!(scope.modal_region(), Some(tree.b));
+            scope.finish(false)?;
             assert_eq!(core.modal_region(), Some(tree.b));
-            core.finish_dispatch(checkpoint, false)?;
-            assert_eq!(core.modal_region(), Some(tree.b));
-            let checkpoint = core.begin_dispatch();
-            core.close_modal_after_dispatch(token)?;
-            assert!(!core.nodes[tree.b].hidden);
-            core.finish_dispatch(checkpoint, true)?;
+            let mut scope = core.enter_dispatch();
+            scope.close_modal_after_dispatch(token)?;
+            assert!(!scope.nodes[tree.b].hidden);
+            scope.finish(true)?;
             assert!(core.nodes[tree.b].hidden);
             let _token = core.open_modal(ModalOptions {
                 owner: tree.root,
@@ -691,5 +824,180 @@ mod tests {
         core.dispatch_event(nodes[3], &Event::Paste("text".into()))?;
         assert_eq!(*log.borrow(), ["leaf", "modal", "owner"]);
         Ok(())
+    }
+
+    /// Options for a modal at `modal`, owned by `owner`, focused at `focus`.
+    fn modal_at(owner: NodeId, modal: NodeId, focus: NodeId) -> ModalOptions {
+        ModalOptions {
+            owner,
+            modal,
+            initial_focus: focus,
+            dim_target: None,
+            bindings: ModalBindings::Application,
+        }
+    }
+
+    /// Return a wake handle on `node`.
+    fn wake_probe(core: &Core, node: NodeId) -> Result<NodeWakeHandle> {
+        core.wake_handle(node, PollLifetime::Node)
+    }
+
+    /// Return whether the registry woke `node` since the last drain, and
+    /// drain it.
+    fn woke(core: &Core, node: NodeId) -> Result<bool> {
+        Ok(core
+            .wake_registry
+            .drain()?
+            .iter()
+            .any(|owner| owner.node == node))
+    }
+
+    #[test]
+    fn regression_a_closing_modal_reads_closed_and_refuses_a_reopen() -> Result<()> {
+        run_ttree(|canopy, _, tree| {
+            let core = &mut canopy.core;
+            core.set_focus(tree.a_a)?;
+            let token = core.open_modal(modal_at(tree.root, tree.b, tree.b_a))?;
+            let mut scope = core.enter_dispatch();
+            scope.close_modal_after_dispatch(token)?;
+            scope.close_modal_after_dispatch(token)?;
+            assert!(!scope.modal_is_open(token), "a closing modal reads closed");
+            assert!(!scope.modal_retired(token), "its scope is not gone yet");
+            assert!(matches!(
+                scope.open_modal(modal_at(tree.root, tree.b, tree.b_a)),
+                Err(Error::ModalClosing)
+            ));
+            scope.finish(true)?;
+            assert!(core.modal_retired(token));
+            assert!(!core.modal_is_open(token));
+            let reopened = core.open_modal(modal_at(tree.root, tree.b, tree.b_a))?;
+            assert!(core.modal_is_open(reopened));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn regression_an_open_outside_the_region_left_by_a_close_is_invalid() -> Result<()> {
+        run_ttree(|canopy, _, tree| {
+            let core = &mut canopy.core;
+            core.set_focus(tree.a_a)?;
+            core.open_modal(modal_at(tree.root, tree.a, tree.a_a))?;
+            let inner = core.open_modal(modal_at(tree.a, tree.a_a, tree.a_a))?;
+            let mut scope = core.enter_dispatch();
+            scope.close_modal_after_dispatch(inner)?;
+            // After the close, A's region still refuses B.
+            assert!(matches!(
+                scope.open_modal(modal_at(tree.root, tree.b, tree.b_a)),
+                Err(Error::Invalid(_))
+            ));
+            // A modal inside A waits for the close.
+            assert!(matches!(
+                scope.open_modal(modal_at(tree.a, tree.a_b, tree.a_b)),
+                Err(Error::ModalClosing)
+            ));
+            scope.finish(true)
+        })
+    }
+
+    #[test]
+    fn regression_a_discarded_close_gives_back_an_open_modal() -> Result<()> {
+        run_ttree(|canopy, _, tree| {
+            let core = &mut canopy.core;
+            core.set_focus(tree.a_a)?;
+            let token = core.open_modal(modal_at(tree.root, tree.b, tree.b_a))?;
+            let probe = wake_probe(core, tree.a)?;
+            core.wake_on_modal_close(token, probe)?;
+
+            // A failed dispatch.
+            let mut scope = core.enter_dispatch();
+            scope.close_modal_after_dispatch(token)?;
+            assert!(!scope.modal_is_open(token));
+            scope.finish(false)?;
+            assert!(core.modal_is_open(token));
+
+            // A nested dispatch that fails.
+            let mut outer = core.enter_dispatch();
+            let mut nested = outer.enter_dispatch();
+            nested.close_modal_after_dispatch(token)?;
+            assert!(!nested.modal_is_open(token));
+            nested.finish(false)?;
+            assert!(outer.modal_is_open(token));
+            outer.finish(true)?;
+            assert!(core.modal_is_open(token));
+
+            // A tree edit that rolls back.
+            let mut scope = core.enter_dispatch();
+            let failed: Result<()> = scope.with_tree_edit("failed edit", |core| {
+                core.close_modal_after_dispatch(token)?;
+                assert!(!core.modal_is_open(token));
+                Err(Error::Invalid("abort edit".into()))
+            });
+            assert!(failed.is_err());
+            assert!(scope.modal_is_open(token));
+            scope.finish(true)?;
+            assert!(core.modal_is_open(token));
+
+            // An earlier posted call that fails before the queued close.
+            let stamp = core.widget_stamp(tree.b_a)?;
+            let mut scope = core.enter_dispatch();
+            let ran = scope.with_widget_ctx(tree.b_a, |_widget, ctx| -> Result<()> {
+                ctx.with_widget_dyn_mut_or_post(
+                    stamp,
+                    Box::new(|_, _| Err(Error::Invalid("posted call failed".into()))),
+                )?;
+                ctx.close_modal(token)?;
+                assert!(!ctx.modal_is_open(token));
+                Ok(())
+            })?;
+            ran?;
+            assert!(
+                scope.finish(true).is_err(),
+                "the posted call stops the drain"
+            );
+            assert!(core.modal_is_open(token));
+            assert!(!woke(core, tree.a)?, "a discarded close wakes nothing");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn closing_an_older_modal_closes_and_wakes_the_younger() -> Result<()> {
+        run_ttree(|canopy, _, tree| {
+            let core = &mut canopy.core;
+            core.set_focus(tree.a_a)?;
+            let outer = core.open_modal(modal_at(tree.root, tree.b, tree.b_a))?;
+            let inner = core.open_modal(modal_at(tree.b, tree.b_b, tree.b_b))?;
+            core.wake_on_modal_close(inner, wake_probe(core, tree.a)?)?;
+            core.wake_on_modal_close(outer, wake_probe(core, tree.a_b)?)?;
+            let mut scope = core.enter_dispatch();
+            scope.close_modal_after_dispatch(outer)?;
+            assert!(!scope.modal_is_open(inner), "the younger modal closes too");
+            assert!(!woke(&scope, tree.a)?, "no wake before the close commits");
+            scope.finish(true)?;
+            assert!(core.modal_retired(inner));
+            let woken = core.wake_registry.drain()?;
+            assert!(woken.iter().any(|owner| owner.node == tree.a));
+            assert!(woken.iter().any(|owner| owner.node == tree.a_b));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn removing_a_modal_owner_wakes_its_close_handle_once() -> Result<()> {
+        run_ttree(|canopy, _, tree| {
+            let core = &mut canopy.core;
+            core.set_focus(tree.a_a)?;
+            let token = core.open_modal(modal_at(tree.b, tree.b_b, tree.b_b))?;
+            core.wake_on_modal_close(token, wake_probe(core, tree.a)?)?;
+            core.replace_subtree(tree.b, Bb::new())?;
+            assert!(core.modal_retired(token));
+            assert!(woke(core, tree.a)?);
+            core.remove_subtree(tree.a_b)?;
+            assert!(!woke(core, tree.a)?, "the handle wakes once");
+            // A handle registered after the scope is gone wakes at once.
+            core.wake_on_modal_close(token, wake_probe(core, tree.a)?)?;
+            assert!(woke(core, tree.a)?);
+            Ok(())
+        })
     }
 }

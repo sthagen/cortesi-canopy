@@ -1,12 +1,18 @@
 //! MCP client sessions and the manager shared by the CLI and the proxy server.
 
-use std::{path::Path, time::Instant};
+use std::{
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use canopy_mcp::{
     ApplyFixtureRequest, ApplyFixtureResponse, BootstrapRequest, BootstrapResponse, EvalReport,
-    ScriptEvalRequest,
+    ScreenSize, ScriptEvalRequest,
 };
+use canopy_term::TermHost;
 use ruau_script_api::ScriptApiQuery;
 use tmcp::{
     Client,
@@ -15,10 +21,14 @@ use tmcp::{
 use tokio::{
     net::UnixStream,
     process::Child,
-    sync::{MappedMutexGuard, Mutex, MutexGuard},
+    sync::{MappedMutexGuard, Mutex, MutexGuard, Notify},
+    time::{Instant, sleep_until},
 };
 
-use crate::config::{LoadedConfig, ResolvedCommand};
+use crate::{
+    config::{LoadedConfig, ResolvedCommand},
+    term::{self, Read},
+};
 
 /// MCP client name reported to spawned or connected servers.
 const CLIENT_NAME: &str = "canopyctl";
@@ -27,14 +37,24 @@ const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Active headless or live MCP client session.
 pub struct Session {
-    /// Connected MCP client.
-    client: Client<()>,
-    /// Managed headless child process, when applicable.
-    child: Option<Child>,
-    /// Session kind.
-    kind: SessionKind,
-    /// Default fixture applied to future headless evals.
-    default_fixture: Option<String>,
+    /// Connected MCP client, which a hosted app's terminal also uses.
+    client: Arc<Client<()>>,
+    /// What the client talks to, and the data that only it has.
+    transport: Transport,
+}
+
+/// What a session's client talks to.
+enum Transport {
+    /// A headless stdio MCP server, which builds a fresh app for each eval.
+    Headless {
+        /// The server's process; `None` for an in-process test peer that
+        /// speaks the headless protocol without a process.
+        child: Option<Box<Child>>,
+        /// Default fixture applied to future evals.
+        default_fixture: Option<String>,
+    },
+    /// A live app's UDS MCP server.
+    Live,
 }
 
 /// Session mode tracked by `canopyctl`.
@@ -55,29 +75,63 @@ impl Session {
         let (reader, writer) = stream.into_split();
         let mut client = Client::new(CLIENT_NAME, CLIENT_VERSION);
         client.connect_stream(reader, writer).await?;
-        Ok(Self {
+        Ok(Self::share_live(Arc::new(client)))
+    }
+
+    /// Use a live client that another owner connected, such as the terminal
+    /// hosting an app.
+    pub fn share_live(client: Arc<Client<()>>) -> Self {
+        Self {
             client,
-            child: None,
-            kind: SessionKind::Live,
-            default_fixture: None,
-        })
+            transport: Transport::Live,
+        }
     }
 
     /// Spawn a headless stdio MCP server and connect to it.
     pub async fn spawn_headless(command: &ResolvedCommand) -> Result<Self> {
         let mut client = Client::new(CLIENT_NAME, CLIENT_VERSION);
-        let spawned = client.connect_process(command.to_command()).await?;
+        let mut process = command.to_command();
+        // A session that drops without shutdown() still ends its server.
+        process.kill_on_drop(true);
+        let spawned = client.connect_process(process).await?;
         Ok(Self {
-            client,
-            child: Some(spawned.process),
-            kind: SessionKind::Headless,
-            default_fixture: None,
+            client: Arc::new(client),
+            transport: Transport::Headless {
+                child: Some(Box::new(spawned.process)),
+                default_fixture: None,
+            },
         })
     }
 
+    /// Take the default fixture of a headless session, which a later
+    /// headless session can carry on with.
+    fn take_default_fixture(&mut self) -> Option<String> {
+        match &mut self.transport {
+            Transport::Headless {
+                default_fixture, ..
+            } => default_fixture.take(),
+            Transport::Live => None,
+        }
+    }
+
+    /// Give a headless session the default fixture `fixture`.
+    fn with_default_fixture(mut self, fixture: Option<String>) -> Self {
+        if let Transport::Headless {
+            default_fixture, ..
+        } = &mut self.transport
+        {
+            *default_fixture = fixture;
+        }
+        self
+    }
+
     /// Shut down the session and any managed child process.
-    pub async fn shutdown(mut self) {
-        if let Some(mut child) = self.child.take() {
+    pub async fn shutdown(self) {
+        if let Transport::Headless {
+            child: Some(mut child),
+            ..
+        } = self.transport
+        {
             let _ignored = child.kill().await;
             let _ignored = child.wait().await;
         }
@@ -85,8 +139,12 @@ impl Session {
 
     /// Evaluate one Luau script through the session.
     pub async fn eval(&self, mut request: ScriptEvalRequest) -> Result<EvalReport> {
-        if self.kind == SessionKind::Headless && request.fixture.is_none() {
-            request.fixture = self.default_fixture.clone();
+        if let Transport::Headless {
+            default_fixture, ..
+        } = &self.transport
+            && request.fixture.is_none()
+        {
+            request.fixture.clone_from(default_fixture);
         }
         let result = self.client.call_tool("script_eval", request).await?;
         result
@@ -101,7 +159,10 @@ impl Session {
 
     /// Return the explicitly selected transport mode.
     pub fn kind(&self) -> SessionKind {
-        self.kind
+        match self.transport {
+            Transport::Headless { .. } => SessionKind::Headless,
+            Transport::Live => SessionKind::Live,
+        }
     }
 
     /// Request bootstrap information at an optional headless screen.
@@ -114,8 +175,8 @@ impl Session {
 
     /// Apply or remember a fixture for the session.
     pub async fn apply_fixture(&mut self, name: String) -> Result<()> {
-        match self.kind {
-            SessionKind::Live => {
+        match &mut self.transport {
+            Transport::Live => {
                 let result = self
                     .client
                     .call_tool("apply_fixture", ApplyFixtureRequest { name })
@@ -132,11 +193,153 @@ impl Session {
                     .extract_as(ToolResultMode::Structured)
                     .context("decode structured apply_fixture response")?;
             }
-            SessionKind::Headless => {
-                self.default_fixture = Some(name);
+            Transport::Headless {
+                default_fixture, ..
+            } => {
+                *default_fixture = Some(name);
             }
         }
         Ok(())
+    }
+}
+
+/// The connection a session manager holds, with where it came from.
+enum Current {
+    /// A headless app that the manager started.
+    Headless(Session),
+    /// A live app that canopyctl did not start.
+    Live {
+        /// The session on the app's socket.
+        session: Session,
+        /// The socket it connected to.
+        socket: PathBuf,
+    },
+    /// An app canopyctl hosts in a terminal, and a session that shares the
+    /// host's live client.
+    Hosted {
+        /// The terminal hosting the app.
+        host: TermHost,
+        /// The session that shares the host's client.
+        session: Session,
+        /// The command that started the app.
+        command: ResolvedCommand,
+    },
+    /// The manager released its connection after it sat idle.
+    Released {
+        /// What it released.
+        was: Released,
+    },
+}
+
+/// What an idle release ended, so the next call can follow it.
+enum Released {
+    /// A headless app: the next call starts another, with the same default
+    /// fixture.
+    Headless {
+        /// The default fixture of the released session.
+        default_fixture: Option<String>,
+    },
+    /// A live app's session: the next call connects to its socket again.
+    Live(PathBuf),
+    /// An app hosted in a terminal, stopped with its host: the next call
+    /// fails until `launch` starts it again.
+    Hosted {
+        /// The command that started the app.
+        command: ResolvedCommand,
+    },
+}
+
+impl Released {
+    /// The error of a call that needs a hosted app that an idle release
+    /// stopped.
+    fn hosted_error(command: &ResolvedCommand) -> anyhow::Error {
+        anyhow::anyhow!(
+            "the app `{command}` that `launch` started was stopped after it sat idle; \
+             call `launch` to start it again, or `disconnect` to use a headless app"
+        )
+    }
+}
+
+/// How busy the tools are, for the idle watchdog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Activity {
+    /// This many tool calls are running.
+    Busy(NonZeroUsize),
+    /// No tool call has run since this instant.
+    Idle(Instant),
+}
+
+/// The tools' activity, and a signal for the watchdog when they go idle.
+struct ActivityState {
+    /// The current activity.
+    activity: StdMutex<Activity>,
+    /// Notified when the last running call ends.
+    idle: Notify,
+}
+
+impl ActivityState {
+    /// Activity that is idle from now.
+    fn new() -> Self {
+        Self {
+            activity: StdMutex::new(Activity::Idle(Instant::now())),
+            idle: Notify::new(),
+        }
+    }
+
+    /// Lock the activity. Its transitions cannot panic, so a poisoned lock
+    /// still holds a valid value.
+    fn lock(&self) -> StdMutexGuard<'_, Activity> {
+        self.activity.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Return the current activity.
+    fn get(&self) -> Activity {
+        *self.lock()
+    }
+
+    /// Return whether no call has run for `limit`.
+    fn idle_for(&self, limit: Duration) -> bool {
+        matches!(self.get(), Activity::Idle(since) if since.elapsed() >= limit)
+    }
+
+    /// Record that a call started.
+    fn start(&self) {
+        let mut activity = self.lock();
+        *activity = Activity::Busy(match *activity {
+            Activity::Busy(running) => running.saturating_add(1),
+            Activity::Idle(_) => NonZeroUsize::MIN,
+        });
+    }
+
+    /// Record that a call ended, and signal the watchdog if it was the last.
+    fn end(&self) {
+        let mut activity = self.lock();
+        let Activity::Busy(running) = *activity else {
+            return;
+        };
+        match NonZeroUsize::new(running.get() - 1) {
+            Some(running) => *activity = Activity::Busy(running),
+            None => {
+                *activity = Activity::Idle(Instant::now());
+                drop(activity);
+                // One watchdog waits, so a stored permit is never lost.
+                self.idle.notify_one();
+            }
+        }
+    }
+}
+
+/// Marks a tool call as running while it is held, from the start of the
+/// call to its result. Dropping it, as when the call is cancelled, ends the
+/// call.
+pub struct BusyGuard<'a> {
+    /// The activity that the call counts in.
+    activity: &'a ActivityState,
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.activity.end();
     }
 }
 
@@ -144,10 +347,14 @@ impl Session {
 pub struct SessionManager {
     /// Loaded CLI configuration.
     config: LoadedConfig,
-    /// Current session, if any.
-    state: Mutex<Option<Session>>,
-    /// Last observed tool activity time.
-    pub(crate) last_activity: Mutex<Instant>,
+    /// Current connection, if any.
+    state: Mutex<Option<Current>>,
+    /// Whether tool calls are running, for the idle watchdog.
+    activity: ActivityState,
+    /// A session that the next headless start takes instead of starting a
+    /// process.
+    #[cfg(test)]
+    next_headless: StdMutex<Option<Session>>,
 }
 
 impl SessionManager {
@@ -156,52 +363,220 @@ impl SessionManager {
         Self {
             config,
             state: Mutex::new(None),
-            last_activity: Mutex::new(Instant::now()),
+            activity: ActivityState::new(),
+            #[cfg(test)]
+            next_headless: StdMutex::new(None),
+        }
+    }
+
+    /// Return whether a tool call is running.
+    #[cfg(test)]
+    pub fn is_busy(&self) -> bool {
+        matches!(self.activity.get(), Activity::Busy(_))
+    }
+
+    /// Start the configured headless app, with `default_fixture`.
+    async fn spawn_headless(&self, default_fixture: Option<String>) -> Result<Session> {
+        #[cfg(test)]
+        if let Some(session) = self
+            .next_headless
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            return Ok(session.with_default_fixture(default_fixture));
+        }
+        let command = self.config.headless_command(&[])?;
+        let session = Session::spawn_headless(&command).await?;
+        Ok(session.with_default_fixture(default_fixture))
+    }
+
+    /// Return the loaded configuration.
+    pub fn config(&self) -> &LoadedConfig {
+        &self.config
+    }
+
+    /// Mark a tool call as running until the guard drops. Each MCP tool
+    /// holds one for its whole length, so the watchdog does not release an
+    /// app that a call still uses.
+    pub fn busy(&self) -> BusyGuard<'_> {
+        self.activity.start();
+        BusyGuard {
+            activity: &self.activity,
         }
     }
 
     /// Connect to a live UDS session, replacing any existing session.
     pub async fn connect_live(&self, socket: &Path) -> Result<()> {
-        *self.last_activity.lock().await = Instant::now();
         let mut state = self.state.lock().await;
-        let previous = state.take();
-        if let Some(previous) = previous {
-            previous.shutdown().await;
-        }
+        self.release(&mut state).await?;
         let session = Session::connect_live(socket).await?;
-        *state = Some(session);
+        *state = Some(Current::Live {
+            session,
+            socket: socket.to_owned(),
+        });
         Ok(())
     }
 
-    /// Drop and shut down the current session, if any.
+    /// Launch an app in a terminal that canopyctl owns, serving automation at
+    /// `socket`, and make it the current session, replacing any existing one.
+    pub async fn launch(
+        &self,
+        command: &ResolvedCommand,
+        socket: PathBuf,
+        size: ScreenSize,
+        ready: Duration,
+    ) -> Result<()> {
+        let mut state = self.state.lock().await;
+        self.release(&mut state).await?;
+        let host = TermHost::launch(command.to_term_command(), socket, size, ready).await?;
+        let session = Session::share_live(host.client());
+        *state = Some(Current::Hosted {
+            host,
+            session,
+            command: command.clone(),
+        });
+        Ok(())
+    }
+
+    /// Press `keys` in the terminal hosting the current app, then return the
+    /// screen if `read` asks for it.
+    pub async fn terminal(&self, keys: &[String], read: &Read) -> Result<Option<Vec<String>>> {
+        // The host acknowledges input through the app's session, which the
+        // state lock also guards from script tools.
+        let mut state = self.state.lock().await;
+        match state.as_mut() {
+            Some(Current::Hosted { host, .. }) => term::drive(host, keys, read).await,
+            Some(Current::Released {
+                was: Released::Hosted { command },
+            }) => Err(Released::hosted_error(command)),
+            _ => bail!("no app is hosted in a terminal; launch one first"),
+        }
+    }
+
+    /// Drop and shut down the current session and any app canopyctl hosts.
+    /// The next call starts a headless app.
     pub async fn disconnect(&self) -> Result<()> {
-        *self.last_activity.lock().await = Instant::now();
         let mut state = self.state.lock().await;
-        if let Some(session) = state.take() {
-            session.shutdown().await;
+        self.release(&mut state).await
+    }
+
+    /// Release the app whenever no tool has run for `limit`, and keep
+    /// watching. The server keeps serving its client.
+    pub async fn watch_idle(self: Arc<Self>, limit: Duration) {
+        loop {
+            match self.activity.get() {
+                Activity::Busy(_) => self.activity.idle.notified().await,
+                Activity::Idle(since) => {
+                    sleep_until(since + limit).await;
+                    if self.release_if_idle(limit).await {
+                        // Nothing changes until a call ends.
+                        self.activity.idle.notified().await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Release the connection, remembering what it was, if no tool has run
+    /// for `limit`. Return whether the tools were idle that long.
+    async fn release_if_idle(&self, limit: Duration) -> bool {
+        if !self.activity.idle_for(limit) {
+            return false;
+        }
+        let mut state = self.state.lock().await;
+        // A call that started while this waited for the lock keeps its
+        // session.
+        if !self.activity.idle_for(limit) {
+            return false;
+        }
+        let was = match state.take() {
+            None => None,
+            Some(Current::Released { was }) => Some(was),
+            Some(Current::Headless(mut session)) => {
+                let default_fixture = session.take_default_fixture();
+                session.shutdown().await;
+                Some(Released::Headless { default_fixture })
+            }
+            Some(Current::Live { session, socket }) => {
+                session.shutdown().await;
+                Some(Released::Live(socket))
+            }
+            Some(Current::Hosted { host, command, .. }) => {
+                if let Err(error) = host.stop().await {
+                    eprintln!("stop the idle app `{command}`: {error:#}");
+                }
+                Some(Released::Hosted { command })
+            }
+        };
+        *state = was.map(|was| Current::Released { was });
+        true
+    }
+
+    /// Shut down the connection in `state`, and the app if canopyctl hosts
+    /// it, and leave nothing to follow. The caller holds the state lock, so
+    /// no operation sees a half-released connection.
+    async fn release(&self, state: &mut Option<Current>) -> Result<()> {
+        match state.take() {
+            Some(Current::Headless(session) | Current::Live { session, .. }) => {
+                session.shutdown().await;
+            }
+            Some(Current::Hosted { host, .. }) => host.stop().await?,
+            Some(Current::Released { .. }) | None => {}
         }
         Ok(())
     }
 
-    /// Lock the active session, spawning a headless one when none is connected.
+    /// Lock the active session. With none connected, start a headless one,
+    /// or follow what an idle release ended: connect to a released live app
+    /// again, or fail for a released hosted app.
     pub async fn session(&self) -> Result<MappedMutexGuard<'_, Session>> {
-        *self.last_activity.lock().await = Instant::now();
         let mut state = self.state.lock().await;
-        if state.is_none() {
-            let command = self.config.headless_command(&[])?;
-            *state = Some(Session::spawn_headless(&command).await?);
+        match state.as_ref() {
+            None => *state = Some(Current::Headless(self.spawn_headless(None).await?)),
+            Some(Current::Released {
+                was: Released::Headless { default_fixture },
+            }) => {
+                let session = self.spawn_headless(default_fixture.clone()).await?;
+                *state = Some(Current::Headless(session));
+            }
+            Some(Current::Released {
+                was: Released::Live(socket),
+            }) => {
+                let session = Session::connect_live(socket).await.with_context(|| {
+                    format!(
+                        "reconnect to the live app at {}, released after it sat idle",
+                        socket.display()
+                    )
+                })?;
+                let socket = socket.clone();
+                *state = Some(Current::Live { session, socket });
+            }
+            Some(Current::Released {
+                was: Released::Hosted { command },
+            }) => return Err(Released::hosted_error(command)),
+            Some(Current::Headless(_) | Current::Live { .. } | Current::Hosted { .. }) => {}
         }
-        Ok(MutexGuard::map(state, |state| {
-            state.as_mut().expect("session installed above")
-        }))
+        MutexGuard::try_map(state, |state| match state.as_mut() {
+            Some(
+                Current::Headless(session)
+                | Current::Live { session, .. }
+                | Current::Hosted { session, .. },
+            ) => Some(session),
+            Some(Current::Released { .. }) | None => None,
+        })
+        .map_err(|_| anyhow::anyhow!("no session is connected"))
     }
 }
 
 #[cfg(test)]
 pub mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+    use std::{
+        fs, future,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
     };
 
     use canopy::testing::contracts;
@@ -215,7 +590,8 @@ pub mod tests {
         io::{duplex, split},
         net::UnixListener,
         sync::oneshot,
-        task::{JoinHandle, block_in_place},
+        task::{self, JoinHandle, block_in_place},
+        time::sleep,
     };
 
     use super::*;
@@ -272,10 +648,11 @@ pub mod tests {
         client.connect_stream(reader, writer).await?;
         Ok((
             Session {
-                client,
-                child: None,
-                kind: SessionKind::Headless,
-                default_fixture: None,
+                client: Arc::new(client),
+                transport: Transport::Headless {
+                    child: None,
+                    default_fixture: None,
+                },
             },
             calls,
             task,
@@ -301,30 +678,19 @@ pub mod tests {
                 }
                 _ => {}
             }
+            if request.source == "block" {
+                future::pending::<()>().await;
+            }
             let state = match request.source.as_str() {
                 "failure" => ScriptTaskState::Failed,
                 "timeout" => ScriptTaskState::TimedOut,
                 _ => ScriptTaskState::Completed,
             };
-            let success = state == ScriptTaskState::Completed;
-            let outcome = EvalReport {
-                metadata: ExecutionMetadata {
-                    app: "test".into(),
-                    execution: ExecutionMode::LiveSession,
-                    instance_id: "test-session".into(),
-                    screen: Some(ScreenSize::default()),
-                    reset: ResetPolicy::External,
-                    fixture: None,
-                    api_digest: Some("test-digest".into()),
-                },
-                success,
-                state,
-                value: Some(request.fixture.map_or(Value::Null, Value::String)),
-                logs: Vec::new(),
-                assertions: Vec::new(),
-                diagnostics: Vec::new(),
-                timing: ScriptTiming::default(),
-                error: (!success).then(|| ScriptErrorInfo {
+            let outcome = match state {
+                ScriptTaskState::Completed => {
+                    Ok(request.fixture.map_or(Value::Null, Value::String))
+                }
+                _ => Err(ScriptErrorInfo {
                     error_type: if state == ScriptTaskState::TimedOut {
                         ScriptErrorType::Timeout
                     } else {
@@ -335,6 +701,22 @@ pub mod tests {
                     owner: None,
                     message: "script rejected".to_owned(),
                 }),
+            };
+            let outcome = EvalReport {
+                metadata: ExecutionMetadata {
+                    app: "test".into(),
+                    execution: ExecutionMode::LiveSession,
+                    instance_id: "test-session".into(),
+                    screen: Some(ScreenSize::default()),
+                    reset: ResetPolicy::External,
+                    fixture: None,
+                    api_digest: Some("test-digest".into()),
+                },
+                outcome,
+                logs: Vec::new(),
+                assertions: Vec::new(),
+                diagnostics: Vec::new(),
+                timing: ScriptTiming::default(),
             };
             Ok(outcome.to_tool_result())
         }
@@ -368,25 +750,270 @@ pub mod tests {
         let (reader, writer) = split(client_stream);
         let mut client = Client::new(CLIENT_NAME, CLIENT_VERSION);
         client.connect_stream(reader, writer).await?;
-        Ok((
-            Session {
-                client,
-                child: None,
-                kind: SessionKind::Live,
-                default_fixture: None,
-            },
-            calls,
-            task,
-        ))
+        Ok((Session::share_live(Arc::new(client)), calls, task))
+    }
+
+    /// Connect to a stateful peer as a headless session, which keeps a
+    /// default fixture.
+    async fn headless_peer_session() -> Result<(Session, JoinHandle<()>)> {
+        let (mut session, _, peer) = peer_session().await?;
+        session.transport = Transport::Headless {
+            child: None,
+            default_fixture: None,
+        };
+        Ok((session, peer))
     }
 
     pub fn request(script: &str) -> ScriptEvalRequest {
         ScriptEvalRequest::new(script.to_owned())
     }
 
+    /// Return whether the manager holds a live session.
+    async fn is_live(manager: &SessionManager) -> bool {
+        matches!(*manager.state.lock().await, Some(Current::Live { .. }))
+    }
+
+    /// Return whether the manager released a live session at `at`.
+    async fn released_live(manager: &SessionManager, at: &Path) -> bool {
+        matches!(
+            &*manager.state.lock().await,
+            Some(Current::Released { was: Released::Live(socket) }) if socket == at
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn regression_a_call_longer_than_the_idle_limit_keeps_its_session() -> Result<()> {
+        let limit = Duration::from_secs(10);
+        let (session, _, peer) = peer_session().await?;
+        let manager = manager_with_session(session).await?;
+        let watchdog = tokio::spawn(manager.clone().watch_idle(limit));
+        {
+            let _busy = manager.busy();
+            drop(manager.session().await?);
+            // Only the busy guard holds the session: the watchdog can take
+            // the state lock throughout.
+            sleep(limit * 3).await;
+            assert!(is_live(&manager).await);
+        }
+        // The next call follows at once.
+        task::yield_now().await;
+        assert!(is_live(&manager).await);
+        // The release comes one limit after the call ends.
+        sleep(limit - Duration::from_secs(1)).await;
+        assert!(is_live(&manager).await);
+        sleep(Duration::from_secs(2)).await;
+        assert!(matches!(
+            *manager.state.lock().await,
+            Some(Current::Released { .. })
+        ));
+        watchdog.abort();
+        peer.abort();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_starts_while_the_watchdog_waits_for_the_lock_keeps_its_session()
+    -> Result<()> {
+        let limit = Duration::from_secs(10);
+        let (session, _, peer) = peer_session().await?;
+        let manager = manager_with_session(session).await?;
+        let watchdog = tokio::spawn(manager.clone().watch_idle(limit));
+        // Holding the lock stops the watchdog between its check and its lock.
+        let state = manager.state.lock().await;
+        sleep(limit * 2).await;
+        let busy = manager.busy();
+        drop(state);
+        task::yield_now().await;
+        assert!(is_live(&manager).await);
+        drop(busy);
+        sleep(limit + Duration::from_secs(1)).await;
+        assert!(!is_live(&manager).await);
+        watchdog.abort();
+        peer.abort();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_call_ends_its_busy_guard() -> Result<()> {
+        let manager = Arc::new(SessionManager::new(LoadedConfig::load()?));
+        let calling = manager.clone();
+        let (started_tx, started_rx) = oneshot::channel();
+        let call = tokio::spawn(async move {
+            let _busy = calling.busy();
+            started_tx.send(()).expect("the test waits");
+            future::pending::<()>().await;
+        });
+        started_rx.await?;
+        assert!(matches!(manager.activity.get(), Activity::Busy(n) if n.get() == 1));
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        assert!(matches!(manager.activity.get(), Activity::Idle(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn activity_counts_overlapping_calls() {
+        let activity = ActivityState::new();
+        activity.start();
+        activity.start();
+        activity.end();
+        assert!(matches!(activity.get(), Activity::Busy(n) if n.get() == 1));
+        activity.end();
+        assert!(matches!(activity.get(), Activity::Idle(_)));
+        // An unmatched end leaves the tools idle.
+        activity.end();
+        assert!(matches!(activity.get(), Activity::Idle(_)));
+    }
+
+    /// Serve a stateful peer on `socket`, one connection after another.
+    fn serve_peer(listener: UnixListener, peer: Peer) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let peer = peer.clone();
+                tokio::spawn(async move {
+                    let (reader, writer) = stream.into_split();
+                    drop(
+                        Server::new(move || peer.clone())
+                            .serve_stream(reader, writer)
+                            .await,
+                    );
+                });
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn regression_an_idle_release_of_a_live_app_reconnects_to_it() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let socket = directory.path().join("live.sock");
+        let peer = Peer::default();
+        let calls = peer.calls.clone();
+        let server = serve_peer(UnixListener::bind(&socket)?, peer);
+        let manager = Arc::new(SessionManager::new(LoadedConfig::load()?));
+        manager.connect_live(&socket).await?;
+        manager.session().await?.eval(request("first")).await?;
+        assert!(manager.release_if_idle(Duration::ZERO).await);
+        assert!(released_live(&manager, &socket).await);
+        let session = manager.session().await?;
+        assert_eq!(session.kind(), SessionKind::Live);
+        session.eval(request("second")).await?;
+        drop(session);
+        assert_eq!(*calls.lock().await, ["first", "second"]);
+        assert!(is_live(&manager).await);
+        manager.disconnect().await?;
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_released_live_app_that_is_gone_fails_and_keeps_its_socket() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let socket = directory.path().join("live.sock");
+        let peer = Peer::default();
+        let calls = peer.calls.clone();
+        let server = serve_peer(UnixListener::bind(&socket)?, peer.clone());
+        let manager = Arc::new(SessionManager::new(LoadedConfig::load()?));
+        manager.connect_live(&socket).await?;
+        assert!(manager.release_if_idle(Duration::ZERO).await);
+        server.abort();
+        drop(server.await);
+        fs::remove_file(&socket)?;
+        let error = manager.session().await.err().context("a gone app fails")?;
+        assert!(format!("{error:#}").contains("released after it sat idle"));
+        assert!(released_live(&manager, &socket).await);
+        // The app comes back at the same socket, and a retry reaches it.
+        let server = serve_peer(UnixListener::bind(&socket)?, peer);
+        manager.session().await?.eval(request("again")).await?;
+        assert_eq!(*calls.lock().await, ["again"]);
+        manager.disconnect().await?;
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn regression_an_idle_release_of_a_headless_app_keeps_its_default_fixture() -> Result<()>
+    {
+        let (session, peer) = headless_peer_session().await?;
+        let manager = manager_with_session(session).await?;
+        manager
+            .session()
+            .await?
+            .apply_fixture("seed".to_owned())
+            .await?;
+        assert!(manager.release_if_idle(Duration::ZERO).await);
+        let (next, next_peer) = headless_peer_session().await?;
+        *manager
+            .next_headless
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(next);
+        let report = manager.session().await?.eval(request("success")).await?;
+        assert_eq!(report.value(), Some(&json!("seed")));
+        manager.disconnect().await?;
+        peer.abort();
+        next_peer.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_released_hosted_app_fails_with_a_launch_hint_until_a_disconnect() -> Result<()> {
+        let manager = Arc::new(SessionManager::new(LoadedConfig::load()?));
+        let command = ResolvedCommand::new(
+            vec!["todo".into(), "--live".into()],
+            PathBuf::from("."),
+            Default::default(),
+        )?;
+        *manager.state.lock().await = Some(Current::Released {
+            was: Released::Hosted { command },
+        });
+        for error in [
+            manager.session().await.err(),
+            manager.terminal(&[], &Read::Now).await.err(),
+        ] {
+            let error = error.context("a released hosted app fails")?.to_string();
+            assert!(error.contains("`todo --live`"), "{error}");
+            assert!(error.contains("`launch`"), "{error}");
+        }
+        assert!(matches!(
+            *manager.state.lock().await,
+            Some(Current::Released {
+                was: Released::Hosted { .. }
+            })
+        ));
+        // An explicit disconnect leaves nothing, so the next call starts
+        // headless.
+        manager.disconnect().await?;
+        assert!(manager.state.lock().await.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_explicit_disconnect_forgets_a_live_app() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let socket = directory.path().join("live.sock");
+        let server = serve_peer(UnixListener::bind(&socket)?, Peer::default());
+        let manager = Arc::new(SessionManager::new(LoadedConfig::load()?));
+        manager.connect_live(&socket).await?;
+        manager.disconnect().await?;
+        assert!(manager.state.lock().await.is_none());
+        manager.connect_live(&socket).await?;
+        assert!(manager.release_if_idle(Duration::ZERO).await);
+        manager.disconnect().await?;
+        assert!(manager.state.lock().await.is_none());
+        server.abort();
+        Ok(())
+    }
+
     pub async fn manager_with_session(session: Session) -> Result<Arc<SessionManager>> {
         let manager = Arc::new(SessionManager::new(LoadedConfig::load()?));
-        *manager.state.lock().await = Some(session);
+        let current = match session.kind() {
+            SessionKind::Headless => Current::Headless(session),
+            // A test peer has no socket to reconnect to.
+            SessionKind::Live => Current::Live {
+                session,
+                socket: PathBuf::from("/nonexistent/peer.sock"),
+            },
+        };
+        *manager.state.lock().await = Some(current);
         Ok(manager)
     }
 
@@ -399,8 +1026,8 @@ pub mod tests {
             ("timeout", ScriptTaskState::TimedOut),
         ] {
             let outcome = session.eval(request(script)).await?;
-            assert_eq!(outcome.state, state);
-            assert_eq!(outcome.success, state == ScriptTaskState::Completed);
+            assert_eq!(outcome.state(), state);
+            assert_eq!(outcome.success(), state == ScriptTaskState::Completed);
         }
         for script in ["missing", "malformed"] {
             let error = session.eval(request(script)).await.unwrap_err();
@@ -426,15 +1053,21 @@ pub mod tests {
                 .to_string()
                 .contains("fixture rejected")
         );
-        session.kind = SessionKind::Headless;
+        session.transport = Transport::Headless {
+            child: None,
+            default_fixture: None,
+        };
         session.apply_fixture("default".to_owned()).await?;
         assert_eq!(
-            session.eval(request("success")).await?.value,
-            Some(json!("default"))
+            session.eval(request("success")).await?.value(),
+            Some(&json!("default"))
         );
         let mut explicit = request("success");
         explicit.fixture = Some("explicit".to_owned());
-        assert_eq!(session.eval(explicit).await?.value, Some(json!("explicit")));
+        assert_eq!(
+            session.eval(explicit).await?.value(),
+            Some(&json!("explicit"))
+        );
         peer.abort();
         Ok(())
     }
@@ -497,7 +1130,7 @@ pub mod tests {
                             .await?
                             .eval(request("success"))
                             .await?
-                            .success
+                            .success()
                     );
                 }
                 operation_finished.store(true, Ordering::SeqCst);

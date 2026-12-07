@@ -10,7 +10,8 @@ use canopy::{
     testing::harness::Harness,
 };
 use canopy_widgets::{
-    editor::{EditMode, Editor, EditorConfig, Interaction, LineNumbers, WrapMode},
+    Editor,
+    editor::{EditMode, EditorConfig, Interaction, LineNumbers, WrapMode},
     highlight::{Highlighter, SyntectHighlighter},
 };
 use criterion::{Criterion, criterion_group, criterion_main};
@@ -42,7 +43,7 @@ impl Widget for BenchmarkEditorWrapper {
             .with_mode(EditMode::Text)
             .with_wrap(WrapMode::Soft)
             .with_line_numbers(LineNumbers::Absolute);
-        let mut editor = Editor::with_config(self.text.clone(), config);
+        let mut editor = Editor::new(self.text.clone(), config);
         if let Some(syntax) = self.syntax {
             editor.set_highlighter(Some(Box::new(SyntectHighlighter::new(syntax))));
         }

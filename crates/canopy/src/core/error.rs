@@ -1,4 +1,4 @@
-use std::{error::Error as StdError, fmt, io, result::Result as StdResult, sync::mpsc};
+use std::{error::Error as StdError, fmt, io, result::Result as StdResult};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -97,7 +97,7 @@ macro_rules! script_error_kinds {
 
         impl ScriptErrorKind {
             /// Return the stable protocol label for this category.
-            pub const fn as_str(self) -> &'static str {
+            pub const fn label(self) -> &'static str {
                 match self {
                     $( Self::$variant => $label, )*
                 }
@@ -161,7 +161,7 @@ script_error_kinds! {
 
 impl fmt::Display for ScriptErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(self.label())
     }
 }
 
@@ -246,6 +246,10 @@ pub enum Error {
          a widget notifies its host with Context::post"
     )]
     WidgetRunning(NodeId),
+    /// A modal opened on the subtree or region of a modal whose close is
+    /// queued. The close commits when the dispatch that queued it ends.
+    #[error("the modal is closing: open it again after the dispatch that closes it")]
+    ModalClosing,
     /// Node-bound widget operation failure with its original source.
     #[error("{kind} {operation} for node {node:?} at {path}: {source}")]
     NodeOperation {
@@ -261,10 +265,14 @@ pub enum Error {
         #[source]
         source: Box<Self>,
     },
-    /// Invalid input or operation.
+    /// Invalid input or operation. This is a fatal runtime error: a poll or
+    /// a handler that returns it ends the run. An application's own failure
+    /// is [`Error::app`], which the runtime reports as a notice.
     #[error("invalid: {0}")]
     Invalid(String),
-    /// Requested item was not found.
+    /// Requested item was not found. This is a fatal runtime error: a poll or
+    /// a handler that returns it ends the run. An application's own failure
+    /// is [`Error::app`], which the runtime reports as a notice.
     #[error("not found: {0}")]
     NotFound(String),
     /// A live node stores a different widget type than requested.
@@ -319,8 +327,8 @@ pub enum Error {
     #[error("checked key dispatch diverged from the analyzed route")]
     KeyDispatchDivergence(Box<KeyDispatchDivergence>),
 
-    #[error("parse error: {0}")]
     /// Parsing failure.
+    #[error("parse error: {0}")]
     Parse(#[from] ParseError),
 
     /// Script execution failure with stable host category fields.
@@ -359,6 +367,13 @@ pub enum Error {
 }
 
 impl Error {
+    /// Wrap an application's own failure, as [`Self::App`].
+    ///
+    /// A caller converts a foreign error with `.map_err(Error::app)`.
+    pub fn app(error: impl Into<Box<dyn StdError + Send + Sync>>) -> Self {
+        Self::App(error.into())
+    }
+
     /// Return the stable script-visible category of this error.
     ///
     /// Luau error payloads and automation reports both classify through this
@@ -391,6 +406,7 @@ impl Error {
             | Self::Internal(_)
             | Self::ReentrantWidgetBorrow(_)
             | Self::WidgetRunning(_)
+            | Self::ModalClosing
             | Self::MultipleMatches
             | Self::DuplicateSlot(_)
             | Self::DuplicateChild { .. }
@@ -437,6 +453,7 @@ impl Error {
             | Self::Internal(_)
             | Self::ReentrantWidgetBorrow(_)
             | Self::WidgetRunning(_)
+            | Self::ModalClosing
             | Self::Invalid(_)
             | Self::NotFound(_)
             | Self::NodeTypeMismatch { .. }
@@ -478,12 +495,6 @@ impl Error {
     }
 }
 
-impl From<mpsc::RecvError> for Error {
-    fn from(e: mpsc::RecvError) -> Self {
-        Self::Driver(e.to_string())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,7 +502,7 @@ mod tests {
 
     #[test]
     fn notices_are_an_operations_own_failures() {
-        let app = Error::App("disk full".into());
+        let app = Error::app("disk full");
         assert!(app.is_notice());
         assert_eq!(app.script_kind(), ScriptErrorKind::App);
         assert_eq!(app.to_string(), "disk full");
@@ -503,7 +514,7 @@ mod tests {
                 operation: "event",
                 node: testing_node_id(),
                 path: "/root".into(),
-                source: Box::new(Error::App("handler failed".into())),
+                source: Box::new(Error::app("handler failed")),
             }
             .is_notice(),
             "a widget operation failure takes its source's class"

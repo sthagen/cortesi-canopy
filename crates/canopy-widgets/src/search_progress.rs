@@ -1,6 +1,6 @@
 //! One row under search results that says what the search found.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use canopy::{
     Context, NodeName, ViewContext, Widget,
@@ -12,7 +12,7 @@ use canopy::{
     style::roles,
 };
 
-use crate::Spinner;
+use crate::{Spinner, spinner::SpinnerRun};
 
 /// Narrowest width that the row asks for, so that it never widens the pane
 /// that holds it.
@@ -34,10 +34,8 @@ pub struct SearchProgress {
     name: NodeName,
     /// What the search found.
     text: String,
-    /// Whether the search runs.
-    running: bool,
-    /// When the spinner started to turn, after the first poll of a run.
-    since: Option<Instant>,
+    /// Whether the search runs, and when its spinner started.
+    run: SpinnerRun,
     /// Wake handle that starts the polls of a run, after the row mounts.
     wake: Option<NodeWakeHandle>,
 }
@@ -54,8 +52,7 @@ impl SearchProgress {
         Self {
             name: NodeName::convert("search_progress"),
             text: String::new(),
-            running: false,
-            since: None,
+            run: SpinnerRun::Idle,
             wake: None,
         }
     }
@@ -72,15 +69,13 @@ impl SearchProgress {
     /// search runs.
     pub fn set(&mut self, text: impl Into<String>, running: bool) {
         self.text = text.into();
-        if running && !self.running {
-            self.since = None;
-            if let Some(wake) = &self.wake {
-                // An expired handle means that the row left the tree, and its
-                // next mount takes a new one.
-                let _outcome = wake.wake();
-            }
+        if self.run.set(running)
+            && let Some(wake) = &self.wake
+        {
+            // An expired handle means that the row left the tree, and its
+            // next mount takes a new one.
+            let _outcome = wake.wake();
         }
-        self.running = running;
     }
 
     /// Return the text, without the spinner.
@@ -90,18 +85,18 @@ impl SearchProgress {
 
     /// Return whether the search runs.
     pub fn running(&self) -> bool {
-        self.running
+        self.run.running()
     }
 
     /// Return the glyph before the text: a spinner frame while the search
     /// runs, and a blank otherwise.
     fn lead(&self, ctx: &dyn ViewContext) -> char {
-        match self.since {
-            _ if !self.running => ' ',
-            Some(since) if ctx.motion_active() => {
+        match self.run {
+            SpinnerRun::Idle => ' ',
+            SpinnerRun::Running { since: Some(since) } if ctx.motion_active() => {
                 Spinner::DOTS.frame(ctx.now().saturating_duration_since(since))
             }
-            _ => Spinner::DOTS.step(0),
+            SpinnerRun::Running { .. } => Spinner::DOTS.step(0),
         }
     }
 }
@@ -131,10 +126,9 @@ impl Widget for SearchProgress {
     }
 
     fn poll(&mut self, ctx: &mut dyn Context) -> Result<Option<Duration>> {
-        if !self.running || !ctx.motion_active() {
+        if !ctx.motion_active() || !self.run.turn(ctx.now()) {
             return Ok(None);
         }
-        self.since.get_or_insert(ctx.now());
         Ok(Some(Spinner::DOTS.period()))
     }
 

@@ -1,8 +1,10 @@
-use std::collections::HashMap;
+use std::mem;
+
+use foldhash::HashMap;
 
 use super::*;
 use crate::{
-    core::view::View,
+    core::{context::CoreViewContext, view::View, widget_access::WidgetReadGuard},
     geom::{Point, PointI32, Rect, RectI32, Size},
     layout::{
         Align, CanvasChild, CanvasContext, Constraint, Direction as LayoutDirection, Layout,
@@ -24,6 +26,15 @@ impl Core {
             screen_size,
         );
         pass.update_views(root, screen_view)?;
+        drop(pass);
+
+        // A node with a floor reads the floor's published view. A changed
+        // inset moves only the node's own content, so one more pass settles.
+        if self.settle_floors()? {
+            let mut pass = LayoutPass::new(self);
+            pass.layout_node(root, screen_size, Overflow::none(), Some(screen_size.w))?;
+            pass.update_views(root, screen_view)?;
+        }
 
         // Focus recovery reads the published views. Reveals then run against
         // the settled geometry, including the reveal of a recovered focus, and
@@ -32,15 +43,53 @@ impl Core {
         if self.apply_reveals()? {
             LayoutPass::new(self).update_views(root, screen_view)?;
         }
-        self.validate_invariants()?;
+        // The full check walks every node's ancestors, so release builds
+        // leave it to the tests.
+        if cfg!(debug_assertions) {
+            self.validate_invariants()?;
+        }
 
         Ok(())
+    }
+
+    /// Set the floor inset of each node with a floor from the published
+    /// views: the rows from the top of the floor to the bottom of the node,
+    /// or none while the floor is detached, hidden, or empty. Returns whether
+    /// an inset changed.
+    fn settle_floors(&mut self) -> Result<bool> {
+        let floors = self
+            .nodes
+            .iter()
+            .filter_map(|(node_id, node)| node.floor.map(|floor| (node_id, floor)))
+            .collect::<Vec<_>>();
+        let mut changed = false;
+        for (node_id, floor) in floors {
+            let shown = self
+                .nodes
+                .get(floor)
+                .filter(|_| self.is_attached_to_root(floor))
+                .map(|floor| floor.view.outer)
+                .filter(|outer| outer.w > 0 && outer.h > 0);
+            let node = &self.nodes[node_id];
+            let inset = shown.map_or(0, |floor| {
+                let bottom = i64::from(node.view.outer.tl.y) + i64::from(node.view.outer.h);
+                let rows = bottom - i64::from(floor.tl.y);
+                u32::try_from(rows.clamp(0, i64::from(node.view.outer.h))).unwrap_or(0)
+            });
+            if inset != node.floor_inset {
+                let node = &mut self.nodes[node_id];
+                node.floor_inset = inset;
+                node.layout = node.effective_layout(node.base_layout)?;
+                changed = true;
+            }
+        }
+        Ok(changed)
     }
 
     /// Locate the deepest node under a screen-space point.
     pub fn locate_node(&self, root: impl Into<NodeId>, point: Point) -> Result<Option<NodeId>> {
         let root = root.into();
-        let root_view = self.nodes.get(root).ok_or(Error::NodeNotFound(root))?.view;
+        let root_view = self.nodes.require(root)?.view;
         let clip = root_view
             .outer
             .intersect_rect(Rect::new(0, 0, root_view.outer.w, root_view.outer.h))
@@ -64,7 +113,7 @@ pub(super) fn refresh_layouts(core: &mut Core) -> Result<()> {
         )?;
         layout.validate()?;
         if let Some(node) = core.nodes.get_mut(node_id) {
-            let effective = node.layout_override.apply(layout)?;
+            let effective = node.effective_layout(layout)?;
             node.base_layout = layout;
             node.layout = effective;
             node.layout_dirty = false;
@@ -73,9 +122,12 @@ pub(super) fn refresh_layouts(core: &mut Core) -> Result<()> {
     Ok(())
 }
 
+/// Measurements of one layout pass.
+pub(super) type MeasureCache = HashMap<MeasureKey, Measurement>;
+
 #[derive(Hash, PartialEq, Eq)]
 /// Cache key for per-pass measurements.
-struct MeasureKey {
+pub(super) struct MeasureKey {
     /// Node being measured.
     node: NodeId,
     /// Constraints used for the measurement.
@@ -87,7 +139,14 @@ struct LayoutPass<'a> {
     /// Core state being updated.
     core: &'a mut Core,
     /// Cached measurements for this pass.
-    measure_cache: HashMap<MeasureKey, Measurement>,
+    measure_cache: MeasureCache,
+}
+
+impl Drop for LayoutPass<'_> {
+    fn drop(&mut self) {
+        self.measure_cache.clear();
+        self.core.measure_cache = mem::take(&mut self.measure_cache);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -118,11 +177,12 @@ impl Overflow {
 }
 
 impl<'a> LayoutPass<'a> {
-    /// Create a new layout pass with a fresh measurement cache.
+    /// Create a new layout pass with an empty measurement cache.
     fn new(core: &'a mut Core) -> Self {
+        let measure_cache = mem::take(&mut core.measure_cache);
         Self {
             core,
-            measure_cache: HashMap::new(),
+            measure_cache,
         }
     }
 
@@ -153,11 +213,7 @@ impl<'a> LayoutPass<'a> {
         let content_size = Size::new(outer.w.saturating_sub(pad_x), outer.h.saturating_sub(pad_y));
 
         {
-            let node = self
-                .core
-                .nodes
-                .get_mut(node_id)
-                .ok_or(Error::NodeNotFound(node_id))?;
+            let node = self.core.nodes.require_mut(node_id)?;
             node.rect = Rect::new(0, 0, outer.w, outer.h);
             node.content_size = content_size;
         }
@@ -172,11 +228,7 @@ impl<'a> LayoutPass<'a> {
 
     /// Update view rectangles for a subtree based on parent view data.
     fn update_views(&mut self, node_id: NodeId, parent_view: View) -> Result<()> {
-        let node = self
-            .core
-            .nodes
-            .get_mut(node_id)
-            .ok_or(Error::NodeNotFound(node_id))?;
+        let node = self.core.nodes.require_mut(node_id)?;
 
         if node.hidden {
             return self.clear_layout(node_id);
@@ -202,9 +254,9 @@ impl<'a> LayoutPass<'a> {
 
         let view = View::new(outer, content, node.scroll, node.canvas);
         node.view = view;
-        let children = node.children.clone();
-
-        for child in children {
+        // Views change no children, so the list is read again by index.
+        for index in 0..node.children.len() {
+            let child = self.core.nodes[node_id].children[index];
             self.update_views(child, view)?;
         }
 
@@ -241,6 +293,7 @@ impl<'a> LayoutPass<'a> {
                 pad_y,
                 layout.overflow_y == MeasureOverflow::Unbounded,
             ),
+            glyphs: self.core.glyphs,
         };
 
         let did_measure =
@@ -279,7 +332,7 @@ impl<'a> LayoutPass<'a> {
             if content.w != width_seen {
                 let c1 = MeasureConstraints {
                     width: Constraint::Exact(content.w),
-                    height: c0.height,
+                    ..c0
                 };
                 let content1 = self.measure_content(
                     node_id,
@@ -300,6 +353,7 @@ impl<'a> LayoutPass<'a> {
             let c_final = MeasureConstraints {
                 width: Constraint::Exact(content.w),
                 height: Constraint::Exact(content.h),
+                ..c0
             };
             self.measure_cached(node_id, c_final)?;
         }
@@ -343,73 +397,45 @@ impl<'a> LayoutPass<'a> {
             return self.measure_wrap_content_stack(layout, constraints, &children, available);
         }
 
-        let main = constraints.main(layout.direction);
-        let cross = constraints.cross(layout.direction);
-        let main_fixed = main.is_exact();
-        let cross_fixed = cross.is_exact();
+        let main_fixed = constraints.main(layout.direction).is_exact();
         // Retain the viewport bound so an explicitly bounded descendant can
         // stop inherited overflow. Unbounded descendants ignore this bound.
         let bounded = constraints.clamp_size(available);
         let avail_main = layout.direction.main_size(bounded);
         let avail_cross = layout.direction.cross_size(bounded);
-        let avail = layout
-            .direction
-            .size_from_main_cross(avail_main, avail_cross);
 
         let budget = measured_width_budget(layout, constraints, children.len());
         let mut fixed_main_total = 0u32;
-        let mut flex_children: Vec<(usize, u32)> = Vec::new();
+        let mut flex_children: Vec<(usize, FlexItem, Layout)> = Vec::new();
         let mut child_sizes = vec![Size::ZERO; children.len()];
 
         for (i, child) in children.iter().enumerate() {
             let child_layout = self.node_layout_snapshot(*child)?.0;
-            let mut effective = bound_width(child_layout, budget);
+            let effective = measured_child_layout(child_layout, layout, constraints, budget);
 
-            let child_main = main_sizing(child_layout, layout.direction);
-            if !main_fixed && matches!(child_main, Sizing::Flex(_)) {
-                set_main_sizing(&mut effective, layout.direction, Sizing::Measure);
-            }
-
-            let child_cross = cross_sizing(child_layout, layout.direction);
-            if !cross_fixed && matches!(child_cross, Sizing::Flex(_)) {
-                set_cross_sizing(&mut effective, layout.direction, Sizing::Measure);
-            }
-
-            effective.inherit_overflow(layout.overflow_x, layout.overflow_y);
-
-            let eff_main = main_sizing(effective, layout.direction);
-            if let Sizing::Flex(w) = eff_main {
-                flex_children.push((i, w));
+            if let Some(item) = FlexItem::of(effective, layout.direction) {
+                flex_children.push((i, item, effective));
                 continue;
             }
 
-            let size = self.resolve_outer_size_with_layout(*child, effective, avail)?;
+            let size = self.resolve_outer_size_with_layout(*child, effective, bounded)?;
             child_sizes[i] = size;
             fixed_main_total = fixed_main_total.saturating_add(layout.direction.main_size(size));
         }
 
-        let gap_total = layout
-            .gap
-            .saturating_mul(children.len().saturating_sub(1) as u32);
+        let gap_total = gap_total(layout, children.len());
         let remaining = avail_main.saturating_sub(fixed_main_total.saturating_add(gap_total));
 
         if main_fixed && !flex_children.is_empty() {
-            let weights: Vec<u32> = flex_children.iter().map(|(_, w)| *w).collect();
-            let shares = allocate_flex_shares(remaining, &weights);
-            for (idx, (child_index, _)) in flex_children.iter().enumerate() {
-                let child_layout = self.node_layout_snapshot(children[*child_index])?.0;
-                let mut effective = bound_width(child_layout, budget);
-                let child_cross = cross_sizing(child_layout, layout.direction);
-                if !cross_fixed && matches!(child_cross, Sizing::Flex(_)) {
-                    set_cross_sizing(&mut effective, layout.direction, Sizing::Measure);
-                }
-                effective.inherit_overflow(layout.overflow_x, layout.overflow_y);
+            let items: Vec<FlexItem> = flex_children.iter().map(|(_, item, _)| *item).collect();
+            let shares = allocate_flex(remaining, &items);
+            for (idx, (child_index, _, effective)) in flex_children.iter().enumerate() {
                 let child_available = layout
                     .direction
                     .size_from_main_cross(shares[idx], avail_cross);
                 let size = self.resolve_outer_size_with_layout(
                     children[*child_index],
-                    effective,
+                    *effective,
                     child_available,
                 )?;
                 child_sizes[*child_index] = size;
@@ -444,21 +470,7 @@ impl<'a> LayoutPass<'a> {
 
         for child in children {
             let child_layout = self.node_layout_snapshot(*child)?.0;
-            let mut effective = bound_width(child_layout, budget);
-
-            // Treat flex as measure when parent is not exact
-            if !matches!(constraints.width, Constraint::Exact(_))
-                && matches!(child_layout.width, Sizing::Flex(_))
-            {
-                effective.width = Sizing::Measure;
-            }
-            if !matches!(constraints.height, Constraint::Exact(_))
-                && matches!(child_layout.height, Sizing::Flex(_))
-            {
-                effective.height = Sizing::Measure;
-            }
-
-            effective.inherit_overflow(layout.overflow_x, layout.overflow_y);
+            let effective = measured_child_layout(child_layout, layout, constraints, budget);
 
             let size = self.resolve_outer_size_with_layout(*child, effective, avail)?;
             max_w = max_w.max(size.w);
@@ -482,14 +494,23 @@ impl<'a> LayoutPass<'a> {
                 // Stack: all children get full content area, positioned
                 // according to alignment
                 for child in &children {
+                    // A child that centers its natural width starts at its
+                    // offset and takes the rest of the width.
+                    let natural = if layout.center_natural {
+                        Some(self.natural_offset(*child, content)?)
+                    } else {
+                        None
+                    };
+                    let available = Size::new(content.w - natural.unwrap_or(0), content.h);
                     // First, layout the child to determine its size
                     let child_size =
-                        self.layout_node(*child, content, parent_overflow, Some(content.w))?;
+                        self.layout_node(*child, available, parent_overflow, Some(content.w))?;
 
                     // Then apply alignment to position the child within content
                     // area
-                    let offset_x = align_offset(child_size.w, content.w, layout.align_horizontal);
-                    let offset_y = align_offset(child_size.h, content.h, layout.align_vertical);
+                    let offset_x = natural
+                        .unwrap_or_else(|| layout.align_horizontal.offset(child_size.w, content.w));
+                    let offset_y = layout.align_vertical.offset(child_size.h, content.h);
                     self.set_node_position(
                         *child,
                         Point {
@@ -518,55 +539,50 @@ impl<'a> LayoutPass<'a> {
         // so a child's reduced share never shrinks its fraction bound again.
         let budget = Some(width_budget(layout, content.w, children.len()));
         let mut fixed_main_total = 0u32;
-        let mut flex_weights: Vec<u32> = Vec::new();
-        let mut pre_sizes = vec![Size::ZERO; children.len()];
+        let mut flex_items: Vec<FlexItem> = Vec::new();
+        // The main size of each measured child, or `None` for a flex child.
+        let mut measured_main = vec![None; children.len()];
 
         for (i, child) in children.iter().enumerate() {
             let child_layout = self.node_layout_snapshot(*child)?.0;
-            let main = main_sizing(child_layout, layout.direction);
-            if let Sizing::Flex(w) = main {
-                flex_weights.push(w);
+            let mut effective = bound_width(child_layout, budget);
+            if let Some(item) = FlexItem::of(effective, layout.direction) {
+                flex_items.push(item);
                 continue;
             }
-
-            let mut effective = bound_width(child_layout, budget);
             effective.inherit_overflow(parent_overflow.x, parent_overflow.y);
 
-            let child_available = content;
-            let size = self.resolve_outer_size_with_layout(*child, effective, child_available)?;
-            pre_sizes[i] = size;
-            fixed_main_total = fixed_main_total.saturating_add(layout.direction.main_size(size));
+            let size = self.resolve_outer_size_with_layout(*child, effective, content)?;
+            let main = layout.direction.main_size(size);
+            measured_main[i] = Some(main);
+            fixed_main_total = fixed_main_total.saturating_add(main);
         }
 
-        let gap_total = layout
-            .gap
-            .saturating_mul(children.len().saturating_sub(1) as u32);
+        let gap_total = gap_total(layout, children.len());
         let remaining = layout
             .direction
             .main_size(content)
             .saturating_sub(fixed_main_total.saturating_add(gap_total));
 
-        let shares = allocate_flex_shares(remaining, &flex_weights);
-
-        let mut flex_idx = 0usize;
+        let mut shares = allocate_flex(remaining, &flex_items).into_iter();
         let mut actual_sizes = Vec::with_capacity(children.len());
-        for (i, child) in children.iter().enumerate() {
-            let child_layout = self.node_layout_snapshot(*child)?.0;
-
-            let main = match main_sizing(child_layout, layout.direction) {
-                Sizing::Flex(_) => {
-                    let share = shares[flex_idx];
-                    flex_idx += 1;
-                    share
-                }
-                Sizing::Measure => layout.direction.main_size(pre_sizes[i]),
-            };
-
-            let child_available = layout
+        let mut natural_offsets = Vec::with_capacity(children.len());
+        for (child, measured) in children.iter().zip(measured_main) {
+            let main = measured.or_else(|| shares.next()).unwrap_or_default();
+            let mut child_available = layout
                 .direction
                 .size_from_main_cross(main, layout.direction.cross_size(content));
+            // Only a column centers natural widths, across its cross axis.
+            let natural = if layout.center_natural {
+                let offset = self.natural_offset(*child, child_available)?;
+                child_available.w -= offset;
+                Some(offset)
+            } else {
+                None
+            };
             let actual = self.layout_node(*child, child_available, parent_overflow, budget)?;
             actual_sizes.push(actual);
+            natural_offsets.push(natural);
         }
 
         let children_main = actual_sizes.iter().fold(0u32, |total, size| {
@@ -575,14 +591,12 @@ impl<'a> LayoutPass<'a> {
         let group_main = children_main.saturating_add(gap_total);
         let available_main = layout.direction.main_size(content);
         let available_cross = layout.direction.cross_size(content);
-        let mut pos_main = align_offset(group_main, available_main, main_alignment(layout));
+        let mut pos_main = main_alignment(layout).offset(group_main, available_main);
 
-        for (child, actual) in children.iter().zip(actual_sizes) {
-            let cross = align_offset(
-                layout.direction.cross_size(actual),
-                available_cross,
-                cross_alignment(layout),
-            );
+        for ((child, actual), natural) in children.iter().zip(actual_sizes).zip(natural_offsets) {
+            let cross = natural.unwrap_or_else(|| {
+                cross_alignment(layout).offset(layout.direction.cross_size(actual), available_cross)
+            });
             let position = match layout.direction {
                 LayoutDirection::Row => Point {
                     x: pos_main,
@@ -602,13 +616,28 @@ impl<'a> LayoutPass<'a> {
         Ok(())
     }
 
+    /// Return the offset that centers `child`'s natural width in `available`.
+    ///
+    /// The natural width is the child's outer width under an unbounded width
+    /// and the available height. A child that measures zero, or at least the
+    /// available width, takes no offset.
+    fn natural_offset(&mut self, child: NodeId, available: Size) -> Result<u32> {
+        let layout = self.node_layout_snapshot(child)?.0;
+        let constraints = MeasureConstraints::new(
+            Constraint::Unbounded,
+            Constraint::Exact(available.h.saturating_sub(layout.padding.vertical())),
+        );
+        let content = self.measure_content(child, layout, constraints, available)?;
+        if content.w == 0 {
+            return Ok(0);
+        }
+        let natural = content.w.saturating_add(layout.padding.horizontal());
+        Ok(Align::Center.offset(natural, available.w))
+    }
+
     /// Set a node's position within its parent's content area.
     fn set_node_position(&mut self, node_id: NodeId, position: Point) -> Result<()> {
-        let node = self
-            .core
-            .nodes
-            .get_mut(node_id)
-            .ok_or(Error::NodeNotFound(node_id))?;
+        let node = self.core.nodes.require_mut(node_id)?;
         node.rect.tl = position;
         Ok(())
     }
@@ -621,22 +650,14 @@ impl<'a> LayoutPass<'a> {
         })?;
         let mut canvas_children = Vec::with_capacity(children.len());
         for child in children {
-            let node = self
-                .core
-                .nodes
-                .get(child)
-                .ok_or(Error::NodeNotFound(child))
-                .map_err(|error| {
-                    self.core.widget_operation_error(
-                        WidgetOperation::layout("canvas"),
-                        node_id,
-                        error,
-                    )
-                })?;
+            let node = self.core.nodes.require(child).map_err(|error| {
+                self.core
+                    .widget_operation_error(WidgetOperation::layout("canvas"), node_id, error)
+            })?;
             let child_canvas: Size = node.canvas;
             canvas_children.push(CanvasChild::new(node.rect, child_canvas));
         }
-        let ctx = CanvasContext::new(&canvas_children);
+        let ctx = CanvasContext::new(&canvas_children, self.core.glyphs);
         let canvas = self.core.with_widget(
             node_id,
             WidgetOperation::layout("canvas"),
@@ -652,34 +673,25 @@ impl<'a> LayoutPass<'a> {
     /// offset.
     fn update_canvas(&mut self, node_id: NodeId, view_size: Size, canvas: Size) {
         if let Some(node) = self.core.nodes.get_mut(node_id) {
-            clamp_scroll(&mut node.scroll, view_size, canvas);
+            let mut scroll = node.scroll;
+            clamp_scroll(&mut scroll, view_size, canvas);
+            node.set_scroll(scroll);
             node.canvas = canvas;
         }
     }
 
     /// Snapshot a node's layout and hidden state.
     fn node_layout_snapshot(&self, node_id: NodeId) -> Result<(Layout, bool)> {
-        self.core
-            .nodes
-            .get(node_id)
-            .map(|node| (node.layout, node.hidden))
-            .ok_or(Error::NodeNotFound(node_id))
+        let node = self.core.nodes.require(node_id)?;
+        Ok((node.layout, node.hidden))
     }
 
     /// Collect visible child nodes in tree order.
     fn visible_children(&self, node_id: NodeId) -> Result<Vec<NodeId>> {
-        let node = self
-            .core
-            .nodes
-            .get(node_id)
-            .ok_or(Error::NodeNotFound(node_id))?;
+        let node = self.core.nodes.require(node_id)?;
         let mut visible = Vec::new();
         for child in &node.children {
-            let child_node = self
-                .core
-                .nodes
-                .get(*child)
-                .ok_or(Error::NodeNotFound(*child))?;
+            let child_node = self.core.nodes.require(*child)?;
             if !child_node.hidden {
                 visible.push(*child);
             }
@@ -711,15 +723,11 @@ impl<'a> LayoutPass<'a> {
 
     /// Reset layout data for a hidden subtree.
     fn clear_layout(&mut self, node_id: NodeId) -> Result<()> {
-        let node = self
-            .core
-            .nodes
-            .get_mut(node_id)
-            .ok_or(Error::NodeNotFound(node_id))?;
+        let node = self.core.nodes.require_mut(node_id)?;
         node.rect = Rect::ZERO;
         node.content_size = Size::default();
         node.canvas = Size::default();
-        node.scroll = Point::ZERO;
+        node.set_scroll(Point::ZERO);
         node.view = View::default();
         let children = node.children.clone();
         for child in children {
@@ -735,8 +743,13 @@ fn width_budget(layout: Layout, content_width: u32, children: usize) -> u32 {
     if layout.direction != LayoutDirection::Row {
         return content_width;
     }
+    content_width.saturating_sub(gap_total(layout, children))
+}
+
+/// Return the room that the gaps between `children` displayed children take.
+fn gap_total(layout: Layout, children: usize) -> u32 {
     let gaps = u32::try_from(children.saturating_sub(1)).unwrap_or(u32::MAX);
-    content_width.saturating_sub(layout.gap.saturating_mul(gaps))
+    layout.gap.saturating_mul(gaps)
 }
 
 /// Return the width budget for children measured under `constraints`, or
@@ -746,12 +759,10 @@ fn measured_width_budget(
     constraints: MeasureConstraints,
     children: usize,
 ) -> Option<u32> {
-    match constraints.width {
-        Constraint::Exact(width) | Constraint::AtMost(width) => {
-            Some(width_budget(layout, width, children))
-        }
-        Constraint::Unbounded => None,
-    }
+    constraints
+        .width
+        .limit()
+        .map(|width| width_budget(layout, width, children))
 }
 
 /// Resolve a width fraction against a parent's width budget into `max_width`.
@@ -855,8 +866,89 @@ pub fn clamp_scroll(scroll: &mut Point, view: Size, canvas: Size) {
     scroll.y = scroll.y.min(max_y);
 }
 
-/// Allocate remaining space proportionally across flex weights.
-fn allocate_flex_shares(remaining: u32, weights: &[u32]) -> Vec<u32> {
+/// One flex child of a row or column: its weight, and the bounds of its
+/// effective layout on the main axis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FlexItem {
+    /// Flex weight.
+    weight: u32,
+    /// Minimum outer size on the main axis.
+    min: Option<u32>,
+    /// Maximum outer size on the main axis.
+    max: Option<u32>,
+}
+
+impl FlexItem {
+    /// Return the flex item of `layout` along `direction`, or `None` when that
+    /// axis is measured.
+    fn of(layout: Layout, direction: LayoutDirection) -> Option<Self> {
+        let Sizing::Flex(weight) = main_sizing(layout, direction) else {
+            return None;
+        };
+        let (min, max) = match direction {
+            LayoutDirection::Row => (layout.min_width, layout.max_width),
+            LayoutDirection::Column | LayoutDirection::Stack => {
+                (layout.min_height, layout.max_height)
+            }
+        };
+        Some(Self { weight, min, max })
+    }
+
+    /// Clamp `share` to the bounds of this item.
+    fn clamp(self, share: u32) -> u32 {
+        clamp_axis(share, self.min, self.max)
+    }
+}
+
+/// Share `remaining` among flex items by weight, within the bounds of each
+/// item.
+///
+/// Each item takes its weighted share, clamped to its bounds. When the clamps
+/// take more space than the shares, the items that a minimum raised keep their
+/// minimum. When the clamps free space, the items that a maximum lowered keep
+/// their maximum. The other items share what is left by weight again, until no
+/// share changes. When the minimums alone exceed `remaining`, each item takes
+/// its minimum and the total overflows.
+fn allocate_flex(remaining: u32, items: &[FlexItem]) -> Vec<u32> {
+    let mut frozen: Vec<Option<u32>> = vec![None; items.len()];
+    loop {
+        let open: Vec<usize> = (0..items.len()).filter(|i| frozen[*i].is_none()).collect();
+        let used = frozen
+            .iter()
+            .flatten()
+            .fold(0u32, |sum, n| sum.saturating_add(*n));
+        let weights: Vec<u32> = open.iter().map(|i| items[*i].weight).collect();
+        let shares = weighted_shares(remaining.saturating_sub(used), &weights);
+
+        let clamped: Vec<u32> = open
+            .iter()
+            .zip(&shares)
+            .map(|(index, share)| items[*index].clamp(*share))
+            .collect();
+        let violation: i64 = clamped
+            .iter()
+            .zip(&shares)
+            .map(|(clamped, share)| i64::from(*clamped) - i64::from(*share))
+            .sum();
+        for ((index, clamped), share) in open.iter().zip(clamped).zip(shares) {
+            let freeze = match violation {
+                0 => true,
+                1.. => clamped > share,
+                _ => clamped < share,
+            };
+            if freeze {
+                frozen[*index] = Some(clamped);
+            }
+        }
+        if violation == 0 {
+            return frozen.into_iter().map(Option::unwrap_or_default).collect();
+        }
+    }
+}
+
+/// Split `remaining` across `weights` in proportion, giving every cell to some
+/// weight.
+fn weighted_shares(remaining: u32, weights: &[u32]) -> Vec<u32> {
     if remaining == 0 || weights.is_empty() {
         return vec![0; weights.len()];
     }
@@ -899,37 +991,24 @@ fn main_sizing(layout: Layout, direction: LayoutDirection) -> Sizing {
     }
 }
 
-/// Extract the cross-axis sizing from a layout.
-fn cross_sizing(layout: Layout, direction: LayoutDirection) -> Sizing {
-    match direction {
-        LayoutDirection::Row => layout.height,
-        LayoutDirection::Column | LayoutDirection::Stack => layout.width,
+/// Return the layout that a child is measured with under `constraints`: its
+/// width bound to `budget`, each flex axis measured where the parent's
+/// constraint is not exact, and the parent's overflow inherited.
+fn measured_child_layout(
+    child: Layout,
+    parent: Layout,
+    constraints: MeasureConstraints,
+    budget: Option<u32>,
+) -> Layout {
+    let mut effective = bound_width(child, budget);
+    if !constraints.width.is_exact() && matches!(child.width, Sizing::Flex(_)) {
+        effective.width = Sizing::Measure;
     }
-}
-
-/// Set the main-axis sizing on a layout.
-fn set_main_sizing(layout: &mut Layout, direction: LayoutDirection, sizing: Sizing) {
-    match direction {
-        LayoutDirection::Row => layout.width = sizing,
-        LayoutDirection::Column | LayoutDirection::Stack => layout.height = sizing,
+    if !constraints.height.is_exact() && matches!(child.height, Sizing::Flex(_)) {
+        effective.height = Sizing::Measure;
     }
-}
-
-/// Set the cross-axis sizing on a layout.
-fn set_cross_sizing(layout: &mut Layout, direction: LayoutDirection, sizing: Sizing) {
-    match direction {
-        LayoutDirection::Row => layout.height = sizing,
-        LayoutDirection::Column | LayoutDirection::Stack => layout.width = sizing,
-    }
-}
-
-/// Calculate the offset for aligning a child within available space.
-fn align_offset(child_size: u32, available: u32, align: Align) -> u32 {
-    match align {
-        Align::Start => 0,
-        Align::Center => available.saturating_sub(child_size) / 2,
-        Align::End => available.saturating_sub(child_size),
-    }
+    effective.inherit_overflow(parent.overflow_x, parent.overflow_y);
+    effective
 }
 
 /// Return the alignment controlling a sequential layout's child group.
@@ -957,10 +1036,7 @@ fn locate_recursive(
     point: Point,
     parent_clip: Rect,
 ) -> Result<Option<NodeId>> {
-    let node = core
-        .nodes
-        .get(node_id)
-        .ok_or(Error::NodeNotFound(node_id))?;
+    let node = core.nodes.require(node_id)?;
 
     if node.hidden {
         return Ok(None);
@@ -973,18 +1049,36 @@ fn locate_recursive(
         return Ok(None);
     }
 
+    let own = || pointer_acceptance(core, node_id).then_some(node_id);
     let Some(child_clip) = node.view.content.intersect_rect(parent_clip) else {
-        return Ok(Some(node_id));
+        return Ok(own());
     };
-    for child in node.children.iter().rev() {
+    for child in core.paint_order(node_id).iter().rev() {
         if let Some(hit) = locate_recursive(core, *child, point, child_clip)? {
             return Ok(Some(hit));
         }
     }
 
-    Ok(Some(node_id))
+    Ok(own())
 }
 
+/// Ask a widget whether a pointer event stops at it. A widget whose cell a
+/// callback holds counts as a target, as every widget did before the hook.
+fn pointer_acceptance(core: &Core, node_id: NodeId) -> bool {
+    let Some(node) = core.nodes.get(node_id) else {
+        return true;
+    };
+    let Ok(widget) = WidgetReadGuard::borrow(node_id, node) else {
+        return true;
+    };
+    widget
+        .widget()
+        .accept_pointer(&CoreViewContext::new(core, node_id))
+}
+
+/// Bounded flex allocation tests.
+#[cfg(test)]
+mod flex_tests;
 /// Width fraction layout tests.
 #[cfg(test)]
 mod fraction_tests;

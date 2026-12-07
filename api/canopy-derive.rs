@@ -37,16 +37,23 @@ pub fn command(
 ///
 /// Each command gets a `spec_*` accessor for its `CommandSpec` and a `call_*`
 /// builder with typed user parameters. Both have the method's visibility.
-/// Builders omit context and injected parameters.
+/// Builders omit context and injected parameters. A context parameter is
+/// `&dyn canopy::Context`, `&mut dyn canopy::Context`, or, for a read,
+/// `&dyn canopy::ViewContext`.
 /// `#[command(enabled = "method")]` adds a read-only eligibility hook. The
-/// method takes `&self` and `&dyn canopy::ViewContext` and returns
-/// `canopy::error::Result<canopy::commands::CommandStatus>`.
+/// method takes `&self` and `&dyn canopy::ViewContext`, then either nothing or
+/// every user parameter of the command in order, and returns
+/// `canopy::error::Result<canopy::commands::CommandStatus>`. A hook that takes
+/// the parameters judges each call by its arguments; arguments that do not
+/// decode disable the call.
 /// `#[command(ignore_result)]` declares that a non-unit return value is
 /// intentionally discarded instead of published in command metadata.
 ///
 /// Method documentation may use `@param name text` lines to document user
-/// parameters and `@return text` to document the returned value. These tagged
-/// lines are removed from the command's main documentation.
+/// parameters and `@return text` to document the returned value. A tag goes
+/// on in the lines after it, up to a blank line or another tag, so a wrapped
+/// tag keeps its text. These tagged lines are removed from the command's main
+/// documentation.
 #[proc_macro_attribute]
 pub fn derive_commands(
     attr: proc_macro::TokenStream,

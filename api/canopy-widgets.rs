@@ -3,9 +3,8 @@
 // Package: canopy-widgets
 // Publish: crates.io
 // Declared features: default, devtools, graphics, syntax, terminal-widget
-// Workspace dependencies: canopy
-// Workspace dependents: canopyctl, gyms, hello, todo
-// Unnameable: crate::image_view::ZoomDirection
+// Workspace dependencies: canopy, canopy-mosaic, canopy-xmark (optional)
+// Workspace dependents: canopy-markdown, canopy-options, gyms, hello, todo
 
 //! Built-in widgets for canopy applications.
 //!
@@ -14,28 +13,34 @@
 
 use std::{
     borrow::Cow,
-    fmt::Debug,
+    fmt::{Debug, Display},
     hash::Hash,
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
 use canopy::{
-    Canopy, Context, EventOutcome, Line, NodeId, Point, Rect, Register, Setup, Size, TypedId,
-    ViewContext, Widget,
-    commands::{CommandCall, CommandNode, CommandSpec, ToArgValue},
-    input::{FrameworkBindingGroup, IntentName, ModalToken, mouse::MouseEvent},
-    layout::{Align, Edges, Layout, ScrollAxis, ScrollDirection},
-    render::{Render, ScreenCapture},
-    style::Style,
-    text::Truncate,
+    Canopy, ChangeOutcome, Context, EventOutcome, Line, NodeId, Point, Rect, Register, Setup, Size,
+    TypedId, ViewContext, Widget,
+    commands::{CommandCall, CommandNode, CommandSpec, CommandType, FromArgValue, ToArgValue},
+    input::{FrameworkBindingGroup, IntentName, ModalToken, NavIntent, mouse::MouseEvent},
+    layout::{
+        Align, Edges, Layout, RevealAlign, ScrollAxis, ScrollDirection, ScrollMark, ScrollOp,
+    },
+    render::{Glyphs, Render},
+    runtime::NodeWakeHandle,
+    status::{StatusItem, StatusSpan},
+    style::{Style, StyleRules, themes::Palette},
+    text::{Truncate, WrapOptions},
     tree::FocusDirection,
 };
-use grep_regex::{error::Error, matcher::RegexMatcher};
+/// The image types that image views draw, so a caller needs no `image`
+/// dependency of its own.
+pub use image;
 use image::RgbaImage;
 use syntect::{SyntaxReference, SyntaxSet};
-
 /// Intent that clears the focused field, or resets what the focused widget
 /// shows.
 ///
@@ -46,6 +51,15 @@ pub const CLEAR_INTENT: &str = "canopy.clear";
 
 /// An item that renders as one line of text.
 pub trait ItemLabel {
+    /// Return the heading of the group the item belongs to, or `None` for an
+    /// item in no group.
+    ///
+    /// A list that groups its items shows one heading above each run of
+    /// adjacent items in the same group, and indents those items under it.
+    /// Only the items take the selection, so the host orders the items to
+    /// keep each group together.
+    fn group(&self) -> Option<&str> {}
+
     /// Return the display label for this item.
     fn label(&self) -> &str;
 
@@ -61,6 +75,14 @@ pub trait ItemLabel {
     /// A role without a rule of its own takes the style of the row, so a
     /// muted or selected row reads as one unless a theme says otherwise.
     fn runs(&self) -> Option<Vec<(&str, &str)>> {}
+
+    /// Return the text a filter searches for this item. The default is the
+    /// label. An item can return more text, such as names or tags that its
+    /// label leaves out.
+    fn search_text(&self) -> &str {}
+
+    /// Return when a list shows the item. The default shows it always.
+    fn visibility(&self) -> ItemVisibility {}
 }
 
 impl ItemLabel for &str {}
@@ -83,15 +105,117 @@ pub trait Selectable: Widget {
     fn set_selected(&mut self, selected: bool);
 }
 
-/// One of the two answers a question takes.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Answer {
-    /// Agree to the question.
-    Yes,
-    /// Decline it, which is where a dialog opens unless a host says otherwise.
-    #[default]
-    No,
+/// One answer of a row: a label, the key that gives it, and the call it posts.
+#[derive(Clone, Debug)]
+pub struct Answer {/* private fields */}
+
+impl Answer {
+    /// Return the call that the answer posts.
+    pub fn call(&self) -> &CommandCall;
+
+    /// Return the key that gives the answer, in ASCII lower case.
+    pub fn key(&self) -> Option<char>;
+
+    /// Return the label of the button.
+    pub fn label(&self) -> &str;
+
+    /// An answer whose key is the first character of `label`, in ASCII lower
+    /// case. A label that is empty, or that starts with a character that is
+    /// not ASCII alphanumeric, gives no key.
+    pub fn new(label: impl Into<String>, call: CommandCall) -> Self;
+
+    /// Replace the key, or remove it with `None`. The key is stored in ASCII
+    /// lower case.
+    #[must_use]
+    pub fn with_key(self, key: Option<char>) -> Self;
 }
+
+/// A centred row of buttons, one for each answer.
+///
+/// Each button posts [`Answers::give`] with its index, aimed at the row, and
+/// the row posts the call of the answer. The key of each answer gives it too:
+/// the row takes a plain character that names an answer. These keys depend on
+/// the labels, so they are not bindings, and help does not list them. Each
+/// button marks its key in its label.
+///
+/// [`Answers::arm_after`] makes the row ignore every answer for a while, so a
+/// key pressed for the view below does not answer a question that has just
+/// opened. Until then the buttons show as disabled, and the row takes a key
+/// that names an answer and does nothing with it.
+///
+/// The row measures to the width of its buttons and the height of one button,
+/// and fills the width it is given, with the buttons centred as a group.
+#[derive(Default)]
+pub struct Answers {/* private fields */}
+
+impl Answers {
+    /// Build a positional call with typed user arguments.
+    pub fn call_focus(direction: FocusDirection) -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_give(index: usize) -> CommandCall;
+
+    /// Return the command spec for this command.
+    pub fn spec_focus() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_give() -> &'static CommandSpec;
+}
+
+impl Answers {
+    /// The framework group of a row of answers: Enter, Space, and a click give
+    /// the focused answer, and the arrows move between answers. A dialog
+    /// admits it beside its own group.
+    pub const BINDINGS: FrameworkBindingGroup = _;
+    /// Ignore every answer for `delay` from now. `ctx` is the context of the
+    /// row. The buttons show as disabled until then.
+    pub fn arm_after(
+        &mut self,
+        ctx: &mut dyn Context,
+        delay: Duration,
+    ) -> canopy::error::Result<()>;
+
+    /// Return the button of the answer at `index`.
+    pub fn button(&self, index: usize) -> Option<NodeId>;
+
+    /// Move focus among the answers.
+    ///
+    /// The scope is the row, so focus never leaves it.
+    /// @param direction Which way to move.
+    pub fn focus(
+        &self,
+        ctx: &mut dyn Context,
+        direction: FocusDirection,
+    ) -> canopy::error::Result<()>;
+
+    /// Give the answer at `index`: post its call, when the row is armed and
+    /// the call is enabled.
+    /// @param index Position of the answer, from the left.
+    pub fn give(&mut self, ctx: &mut dyn Context, index: usize) -> canopy::error::Result<()>;
+
+    /// Build an empty row of solid buttons.
+    pub fn new() -> Self;
+
+    /// Show `answers`, left to right, in place of the current ones. `ctx` is
+    /// the context of the row. The row is armed until
+    /// [`Answers::arm_after`] says otherwise.
+    ///
+    /// Two answers with the same key are refused, and the row keeps its
+    /// current answers. The old buttons go and the new ones come in one tree
+    /// edit, so a failure keeps the current answers too.
+    pub fn set(&mut self, ctx: &mut dyn Context, answers: Vec<Answer>)
+    -> canopy::error::Result<()>;
+
+    /// Draw each button in `look`.
+    #[must_use]
+    pub fn with_look(self, look: ButtonLook) -> Self;
+}
+
+impl CommandNode for Answers {}
+
+impl Register for Answers {}
+
+impl Widget for Answers {}
 
 /// A face of the big text ladder, smallest first.
 ///
@@ -126,6 +250,22 @@ impl BigFace {
     pub fn cap_height(self) -> u32;
 }
 
+/// The grid of a cell: how many font pixels it holds, at scale 1.
+///
+/// On the half grid, a cell holds one pixel above another, drawn with half
+/// blocks. On the octant grid, a cell holds two pixels across and four down,
+/// drawn with octants. A pixel is square on a 1:2 cell in both, and an octant
+/// pixel is half the size of a half-block pixel.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum BigGrid {
+    /// Two pixels in each cell, drawn with half blocks.
+    #[default]
+    Half,
+    /// Eight pixels in each cell, drawn with octants. It needs the octants of
+    /// Symbols for Legacy Computing Supplement.
+    Octant,
+}
+
 /// How big text chooses its size.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum BigSize {
@@ -138,6 +278,10 @@ pub enum BigSize {
     /// The rendering that [`BigSize::Fit`] would choose in an area of at most
     /// this many rows.
     MaxRows(u32),
+    /// The rendering that [`BigSize::Fit`] would choose for one line in at
+    /// most this many rows. Every line takes that face and scale, and the
+    /// text takes the rows that its lines need, as wrapped text does.
+    LineRows(u32),
     /// One face at one integer scale. A scale of 0 draws at scale 1.
     Exact {
         /// The face.
@@ -147,14 +291,20 @@ pub enum BigSize {
     },
 }
 
-/// Large text in bitmap faces, drawn with half blocks.
+/// Large text in bitmap faces, drawn with half blocks or octants.
 ///
 /// The faces form a ladder: [`BigFace::Compact`], with Canopy's own numerals
 /// five pixels high, then the seven sizes of Tamzen. Each draws at any
 /// integer scale, where one font pixel is that many columns by that many half
-/// rows. [`BigSize::Fit`], the default, takes the face and scale that draw
-/// the largest capitals in the area; [`BigSize::MaxRows`] caps the rows, and
-/// [`BigSize::Exact`] takes one face at one scale. The fit measures the text
+/// rows. With the full mosaic glyphs, each face also draws on the octant
+/// grid, where one font pixel is that many half columns by that many quarter
+/// rows, and the ladder gains a step between each two half-block scales.
+/// The glyphs come from the terminal, as the application set them, unless
+/// the text has a tier of its own, set with [`BigText::with_tier`].
+/// [`BigSize::Fit`], the default, takes the face and scale that draw
+/// the largest capitals in the area; [`BigSize::MaxRows`] caps the rows,
+/// [`BigSize::LineRows`] caps the rows of each line, and [`BigSize::Exact`]
+/// takes one face at one scale. The fit measures the text
 /// itself: a line box runs from the cap height down to the baseline, and
 /// grows for the ascenders and descenders that the text has. A strut, set
 /// with [`BigText::with_strut`], grows the line box for more glyphs, so texts
@@ -162,9 +312,13 @@ pub enum BigSize {
 /// smallest rendering and is cut at the right and bottom edges.
 /// [`BigWeight::Bold`] is the default weight.
 ///
-/// A newline starts a new line, one blank row below the last. Each line
-/// aligns on its own with [`BigText::with_align`], and the block of lines
-/// aligns with [`BigText::with_vertical_align`], in half rows.
+/// A newline starts a new line, one blank row below the last. With
+/// [`BigText::with_wrap`], a line also breaks at a space where it would pass
+/// the width of the area, and a word wider than the area breaks between its
+/// characters. A fit then takes the largest capitals whose wrapped lines fit
+/// the area. Each line aligns on its own with [`BigText::with_align`], and
+/// the block of lines aligns with [`BigText::with_vertical_align`], in half
+/// rows.
 ///
 /// The text is a list of runs, each with the style path that paints it, so
 /// one value can show a number and a dimmer unit. `BigText` pushes the
@@ -184,15 +338,20 @@ pub enum BigSize {
 pub struct BigText {/* private fields */}
 
 impl BigText {
-    /// Returns the face and scale that draw the text in an area of `area`.
+    /// Returns the face and the scale on its grid that draw the text in an
+    /// area of `area`, in its own tier.
     pub fn face_in(&self, area: Size) -> (BigFace, u32);
+
+    /// Returns the grid that draws the text in an area of `area`, in its own
+    /// tier.
+    pub fn grid_in(&self, area: Size) -> BigGrid;
 
     /// Constructs big text of one run in the `text` part. It fits its area,
     /// in bold, at the start of the area.
     pub fn new(text: impl Into<String>) -> Self;
 
     /// Returns the cell rows that draw the text in an area of `area`, placed
-    /// at the start of the area, without trailing spaces.
+    /// at the start of the area, without trailing spaces, in its own tier.
     pub fn rows_in(&self, area: Size) -> Vec<String>;
 
     /// Places each line at the start, the center, or the end of the area.
@@ -213,6 +372,10 @@ impl BigText {
     /// Replaces the text with one run in the `text` part.
     pub fn set_text(&mut self, text: impl Into<String>);
 
+    /// Draws with the symbols of `tier`, or with none, the symbols that the
+    /// terminal's glyphs allow.
+    pub fn set_tier(&mut self, tier: Option<Tier>);
+
     /// Places the block of lines at the top, the middle, or the bottom of the
     /// area.
     pub fn set_vertical_align(&mut self, align: Align);
@@ -220,11 +383,19 @@ impl BigText {
     /// Sets the weight.
     pub fn set_weight(&mut self, weight: BigWeight);
 
-    /// Returns the size in cells that the text takes in an area of `area`.
+    /// Breaks lines at spaces to fit the width of the area, or keeps each
+    /// line whole.
+    pub fn set_wrap(&mut self, wrap: bool);
+
+    /// Returns the size in cells that the text takes in an area of `area`,
+    /// in its own tier.
     pub fn size_in(&self, area: Size) -> Size;
 
     /// Returns the text of all runs.
     pub fn text(&self) -> String;
+
+    /// Returns the text's own mosaic tier, if it has one.
+    pub fn tier(&self) -> Option<Tier>;
 
     /// Places each line at the start, the center, or the end of the area.
     #[must_use]
@@ -248,6 +419,11 @@ impl BigText {
     #[must_use]
     pub fn with_strut(self, strut: impl Into<String>) -> Self;
 
+    /// Draws with the symbols of `tier`, whatever glyphs the terminal has.
+    /// The full tier adds the octant grid to the ladder.
+    #[must_use]
+    pub fn with_tier(self, tier: Tier) -> Self;
+
     /// Places the block of lines at the top, the middle, or the bottom of the
     /// area. A middle that falls between two half rows takes the upper one.
     #[must_use]
@@ -256,6 +432,11 @@ impl BigText {
     /// Sets the weight.
     #[must_use]
     pub fn with_weight(self, weight: BigWeight) -> Self;
+
+    /// Breaks lines at spaces to fit the width of the area, or keeps each
+    /// line whole, as without a call.
+    #[must_use]
+    pub fn with_wrap(self, wrap: bool) -> Self;
 }
 
 impl Widget for BigText {}
@@ -370,6 +551,10 @@ impl Button {
     /// answer does, so the action arrives after construction.
     pub fn set_command(&mut self, command: CommandCall);
 
+    /// Replace the label, so a button can show the state of what it
+    /// changes. A label of another width takes effect at the next layout.
+    pub fn set_label(&mut self, label: impl Into<String>);
+
     /// Return the size that the button takes: its label with padding, in the
     /// rows of its look.
     pub fn size(&self) -> Size;
@@ -441,6 +626,17 @@ pub enum CanvasWidth {
     Fixed(u32),
 }
 
+/// Who closes the dialog when an answer is given.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Closing {
+    /// The call of the answer closes the dialog. A call that fails leaves the
+    /// question open.
+    #[default]
+    ByCall,
+    /// The dialog closes, then posts the call of the answer.
+    BeforeCall,
+}
+
 /// Stacked columns above and below one axis.
 ///
 /// Each [`Column`] has a stack that grows up from the axis on the upper scale
@@ -467,7 +663,7 @@ pub enum CanvasWidth {
 /// [`ColumnChart::set_columns`], and a change of the fit clear it too. The
 /// wheel moves the cursor. Moving the cursor to the newest column turns on
 /// following: after [`ColumnChart::set_columns`], the cursor stays on the
-/// newest column. [`ColumnChart::with_command`] sets a call that runs after
+/// newest column. [`ColumnChart::with_on_change`] sets a call that runs after
 /// each change of the cursor or the hover by input or by a cursor command.
 ///
 /// `ColumnChart` pushes the `column_chart` layer. It paints the `axis`,
@@ -581,12 +777,6 @@ impl ColumnChart {
     /// Shows or hides the scale in the gutter.
     pub fn set_scale_labels(&mut self, shown: bool);
 
-    /// Sets a call that runs after each change of the cursor or the hover by
-    /// input or by a cursor command. The setters do not post it. The chart
-    /// posts the call, so it runs once the handler of the chart returns.
-    #[must_use]
-    pub fn with_command(self, call: CommandCall) -> Self;
-
     /// Sets the text of the values in the gutter.
     #[must_use]
     pub fn with_format(self, format: impl 'static + Fn(f64) -> String) -> Self;
@@ -594,6 +784,12 @@ impl ColumnChart {
     /// Sets the rows below the axis. Zero rows leave only the upper stacks.
     #[must_use]
     pub fn with_lower_rows(self, rows: u32) -> Self;
+
+    /// Sets a call that runs after each change of the cursor or the hover by
+    /// input or by a cursor command. The setters do not post it. The chart
+    /// posts the call, so it runs once the handler of the chart returns.
+    #[must_use]
+    pub fn with_on_change(self, call: CommandCall) -> Self;
 
     /// Shows or hides the scale in the gutter.
     #[must_use]
@@ -620,6 +816,17 @@ impl !Sync for ColumnChart {}
 /// trailing column stays blank while the last pane fits. Horizontal overflow
 /// scrolls through wheel input without a track.
 ///
+/// A framed row also draws a rule above and below the panes and a border
+/// left of the first, so each pane sits in a box that shares its sides with
+/// its neighbours. The box of the [marked pane](Columns::marked_pane) draws
+/// with its own glyphs and `columns/divider/focused`. A [`Pane`](crate::Pane)
+/// paints the same ground inside it.
+///
+/// A framed row can also [label](Columns::set_label) a pane: a short text at
+/// the right end of the rule above it, such as a mark that the pane holds
+/// unsaved changes. A [title](Columns::set_title) takes the rule's left end,
+/// and shortens to the room that the label leaves.
+///
 /// `Columns` owns the scrollbars of its panes, so an enclosing frame draws none
 /// for them. Dividers use `columns/divider`, thumbs `columns/thumb`, and a
 /// thumb a drag holds `columns/thumb/active`.
@@ -644,8 +851,69 @@ impl Columns {
     /// @param delta Panes to move; negative values move left.
     pub fn focus_column(&mut self, c: &mut dyn Context, delta: i32) -> canopy::error::Result<()>;
 
+    /// Return the label text of `pane`, or none.
+    #[must_use]
+    pub fn label(&self, pane: NodeId) -> Option<&str>;
+
+    /// Return the pane that the columns at `columns` mark, as their frame
+    /// does: the displayed pane on the focus path, or the first displayed home
+    /// pane while focus is on the columns or an ancestor.
+    ///
+    /// Return `None` when no pane is marked, or when `columns` is not a
+    /// `Columns`.
+    pub fn marked_pane(ctx: &dyn ViewContext, columns: NodeId) -> Option<NodeId>;
+
     /// Construct columns with no panes.
     pub fn new() -> Self;
+
+    /// Set the panes that stand for focus held by the columns or an
+    /// ancestor.
+    ///
+    /// A host that keeps focus above its panes while one of them takes its
+    /// keys names that pane here. While focus is on this widget or an
+    /// ancestor, the frame marks the first displayed pane of `panes`.
+    pub fn set_home(&mut self, panes: Vec<NodeId>);
+
+    /// Label `pane` with `text` in `style`, at the right end of the frame's
+    /// rule above it, or take its label away with an empty `text`.
+    ///
+    /// The label draws with a space on each side, and a cell of the rule
+    /// between it and the corner. A label too wide for the rule, and the
+    /// label of a row without a frame, do not draw.
+    pub fn set_label(&mut self, pane: NodeId, style: impl Into<String>, text: impl Into<String>);
+
+    /// Title `pane` with `text` in `style`, at the left end of the frame's
+    /// rule above it, or take its title away with an empty `text`.
+    ///
+    /// The title draws with a space on each side, after a cell of the rule.
+    /// It takes the room up to a cell of the rule before the pane's label,
+    /// or before the corner, and `truncate` cuts it to that room: a path
+    /// keeps its tail with [`Truncate::Start`]. A title without room for a
+    /// character beside the truncation marker does not draw, nor does one in
+    /// a row without a frame.
+    pub fn set_title(
+        &mut self,
+        pane: NodeId,
+        style: impl Into<String>,
+        text: impl Into<String>,
+        truncate: Truncate,
+    );
+
+    /// Return the title text of `pane`, as it stands before truncation, or
+    /// none.
+    #[must_use]
+    pub fn title(&self, pane: NodeId) -> Option<&str>;
+
+    /// Build columns that box each pane in `light` and the pane with focus
+    /// in `focused`.
+    ///
+    /// The frame takes a row above and below the panes and a column left of
+    /// the first. The dividers become the boxes' shared sides, and the
+    /// trailing column the last box's right side. Where two light boxes meet,
+    /// the rules join in a tee; beside the focused box, the junction takes
+    /// that box's corner.
+    #[must_use]
+    pub fn with_frame(self, light: BoxGlyphs, focused: BoxGlyphs) -> Self;
 
     /// Build columns with replaced scrollbar glyphs.
     ///
@@ -657,109 +925,94 @@ impl Columns {
 
 impl CommandNode for Columns {}
 
+impl Register for Columns {}
+
 impl Widget for Columns {}
 
-/// A centred modal asking a yes or no question.
+/// A centred modal that asks a question and offers labelled answers.
 ///
 /// The dialog centres a titled frame over whatever it covers, states its
-/// question, and offers it as two buttons. It holds no answer: a host supplies
-/// the command each button runs, and keeps whatever agreeing to it does,
-/// including closing the dialog.
+/// question, and offers its answers as a row of [`Answers`]. The key of each
+/// answer gives it, Esc gives the declining answer, and the declining answer
+/// has focus when the dialog opens. A host opens it with [`Confirm::open`].
 ///
-/// Open it inside a modal with [`Confirm::initial_focus`] as the initial
-/// focus, and the scope dims what the dialog covers and gives it the keyboard.
+/// Each answer posts its call. Under [`Closing::ByCall`] that call closes the
+/// dialog; under [`Closing::BeforeCall`] the dialog closes first.
 #[derive(Default)]
 pub struct Confirm {/* private fields */}
 
 impl Confirm {
     /// Build a positional call with typed user arguments.
+    pub fn call_answer(index: usize) -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_decline() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
     pub fn call_focus(direction: FocusDirection) -> CommandCall;
 
-    /// Build a positional call with typed user arguments.
-    pub fn call_no() -> CommandCall;
+    /// Return the command spec for this command.
+    pub fn spec_answer() -> &'static CommandSpec;
 
-    /// Build a positional call with typed user arguments.
-    pub fn call_yes() -> CommandCall;
+    /// Return the command spec for this command.
+    pub fn spec_decline() -> &'static CommandSpec;
 
     /// Return the command spec for this command.
     pub fn spec_focus() -> &'static CommandSpec;
-
-    /// Return the command spec for this command.
-    pub fn spec_no() -> &'static CommandSpec;
-
-    /// Return the command spec for this command.
-    pub fn spec_yes() -> &'static CommandSpec;
 }
 
 impl Confirm {
-    /// The framework group a question admits while it is open.
-    ///
-    /// `y` and `n` answer whichever button holds focus, because an accelerator
-    /// names an answer rather than a focus, and Esc declines. Enter, Space, and
-    /// a click give the focused answer, and the arrows and tabs move between
-    /// the answers inside the dialog alone.
+    /// The framework group of the dialog: Esc gives the declining answer, and
+    /// Tab and Shift-Tab move focus inside the dialog. [`Confirm::open`]
+    /// admits it with [`Answers::BINDINGS`].
     pub const BINDINGS: FrameworkBindingGroup = _;
-    /// Ask `message` under `title`.
-    pub fn ask(
-        &mut self,
-        context: &mut dyn Context,
-        title: &str,
-        message: &str,
-    ) -> canopy::error::Result<()>;
+    /// Give the answer at `index`, as the request's `closing` says. A dialog
+    /// that is not open gives nothing.
+    /// @param index Position of the answer, from the left.
+    pub fn answer(&mut self, ctx: &mut dyn Context, index: usize) -> canopy::error::Result<()>;
 
-    /// Move focus between the answers.
+    /// Give the declining answer, through the same check as every other
+    /// answer.
+    pub fn decline(&mut self, ctx: &mut dyn Context) -> canopy::error::Result<()>;
+
+    /// Move focus inside the dialog.
     ///
     /// The scope is the dialog, so focus never leaves it for the application
     /// the dialog covers.
     /// @param direction Which way to move.
     pub fn focus(
-        &mut self,
-        context: &mut dyn Context,
+        &self,
+        ctx: &mut dyn Context,
         direction: FocusDirection,
     ) -> canopy::error::Result<()>;
 
-    /// Return the answer that takes the keyboard when the dialog opens, or an
-    /// error before it mounts.
-    pub fn initial_focus(&self) -> canopy::error::Result<NodeId>;
+    /// Return whether the dialog is open. A dialog that a call closed reads as
+    /// closed.
+    pub fn is_open(&self, ctx: &dyn ViewContext) -> bool;
 
     /// Build an empty dialog.
     pub fn new() -> Self;
 
-    /// Give the negative answer, whichever answer holds focus.
-    pub fn no(&mut self, context: &mut dyn Context) -> canopy::error::Result<()>;
-
-    /// Ask `request` in `confirm` as a modal owned by the calling node, and
-    /// return its token.
+    /// Open `request` in `confirm`, as a modal of `owner`, and return its
+    /// token. A host that asks over another modal names that modal's node as
+    /// the owner.
     ///
-    /// The modal admits [`Confirm::BINDINGS`] alone, so the question stands
-    /// until it is answered. Closing it is part of what each answer's call
-    /// does.
+    /// A request with no answers, a `decline` out of range, or two answers with
+    /// one key is refused, as is a request while the dialog is open. An open
+    /// that fails, such as one while the earlier question's close waits,
+    /// leaves the dialog as it was, with the earlier question.
     pub fn open(
-        context: &mut dyn Context,
+        ctx: &mut dyn Context,
         confirm: TypedId<Self>,
+        owner: NodeId,
         request: ConfirmRequest,
     ) -> canopy::error::Result<ModalToken>;
 
-    /// Set what each answer does, before the dialog opens.
-    ///
-    /// Each command is stored on its own button, so a click, a key, and an
-    /// accelerator all run the same one. The dialog decides nothing: closing it
-    /// is part of what a host's answer command does.
-    pub fn set_commands(
-        &mut self,
-        context: &mut dyn Context,
-        yes: CommandCall,
-        no: CommandCall,
-    ) -> canopy::error::Result<()>;
-
-    /// Choose the answer that takes focus each time the dialog opens.
-    ///
-    /// Declining is the default, because a question worth asking is one whose
-    /// affirmative answer should not be reached by accident.
-    pub fn set_default_answer(&mut self, answer: Answer);
-
-    /// Give the affirmative answer, whichever answer holds focus.
-    pub fn yes(&mut self, context: &mut dyn Context) -> canopy::error::Result<()>;
+    /// Draw each answer in `look`, in place of [`ButtonLook::Solid`]. The
+    /// dialog takes the rows that the look needs. Set it before the dialog
+    /// mounts.
+    #[must_use]
+    pub fn with_look(self, look: ButtonLook) -> Self;
 }
 
 impl CommandNode for Confirm {}
@@ -768,19 +1021,72 @@ impl Register for Confirm {}
 
 impl Widget for Confirm {}
 
-/// What a dialog asks, and what each answer runs.
+/// What a dialog asks, and its answers.
 #[derive(Clone, Debug)]
 pub struct ConfirmRequest {
     /// Title on the dialog's frame.
     pub title: String,
-    /// The question.
+    /// The question. Each line starts a paragraph, and a paragraph wraps to
+    /// `message_width`.
     pub message: String,
-    /// Call the affirmative answer runs.
-    pub yes: CommandCall,
-    /// Call the negative answer, and Esc, run.
-    pub no: CommandCall,
+    /// The answers, left to right.
+    pub answers: Vec<Answer>,
+    /// The answer that Esc gives and that has focus at first. It declines.
+    pub decline: usize,
+    /// How the dialog shows.
+    pub tone: Tone,
+    /// Who closes the dialog when an answer is given.
+    pub closing: Closing,
+    /// Ignore the answers for this long after the dialog opens.
+    pub arm_after: Option<Duration>,
+    /// Widest message, in columns. The message wraps to it.
+    pub message_width: u32,
     /// Node dimmed while the dialog is open.
     pub dim_target: Option<NodeId>,
+}
+
+impl ConfirmRequest {
+    /// A question with no answers yet, in the plain tone, closed by its calls,
+    /// with a message width of 64. Until [`ConfirmRequest::with_declining`]
+    /// names another, the first answer declines.
+    pub fn new(title: impl Into<String>, message: impl Into<String>) -> Self;
+
+    /// Add an answer at the right.
+    #[must_use]
+    pub fn with_answer(self, answer: Answer) -> Self;
+
+    /// Ignore the answers for `delay` after the dialog opens.
+    #[must_use]
+    pub fn with_arm_after(self, delay: Duration) -> Self;
+
+    /// Let `closing` say who closes the dialog.
+    #[must_use]
+    pub fn with_closing(self, closing: Closing) -> Self;
+
+    /// Add the answer that declines, at the right, and make it the `decline`
+    /// answer.
+    #[must_use]
+    pub fn with_declining(self, answer: Answer) -> Self;
+
+    /// Dim `target` while the dialog is open.
+    #[must_use]
+    pub fn with_dim_target(self, target: NodeId) -> Self;
+
+    /// Wrap the message to at most `columns`.
+    #[must_use]
+    pub fn with_message_width(self, columns: u32) -> Self;
+
+    /// Show the dialog in `tone`.
+    #[must_use]
+    pub fn with_tone(self, tone: Tone) -> Self;
+
+    /// A `yes` and a `no` answer, where `no` declines.
+    pub fn yes_no(
+        title: impl Into<String>,
+        message: impl Into<String>,
+        yes: CommandCall,
+        no: CommandCall,
+    ) -> Self;
 }
 
 /// A widget that lays out its children and has no other behavior.
@@ -809,10 +1115,6 @@ impl Container {
     /// Fill the available space and stack children in a column.
     pub fn column() -> Self;
 
-    /// Accept focus as a node of its own.
-    #[must_use]
-    pub fn focusable(self) -> Self;
-
     /// Construct a container with any layout.
     pub fn new(layout: Layout) -> Self;
 
@@ -840,12 +1142,47 @@ impl Container {
     #[must_use]
     pub fn with_fill(self) -> Self;
 
+    /// Accept focus as a node of its own, or not.
+    #[must_use]
+    pub fn with_focusable(self, focusable: bool) -> Self;
+
     /// Name this node's path segment.
     #[must_use]
     pub fn with_name(self, name: &str) -> Self;
 }
 
 impl Widget for Container {}
+
+/// An image decoded under limits, before it is scaled for a preview or taken
+/// at full size.
+///
+/// Reading and scaling are separate stages, so a worker that prepares
+/// images can give up on a stale request between them. The decode itself
+/// cannot stop part way.
+pub struct DecodedImage {/* private fields */}
+
+impl DecodedImage {
+    /// Scale the image as [`Self::scale`] does, except that a small drawing
+    /// grows to fit `bounds`, so it stays sharp in a view that zooms it.
+    pub fn fit(self, bounds: Size) -> canopy::error::Result<ImagePreview>;
+
+    /// Return the image at full size, for a view that zooms it. A drawing
+    /// keeps its own size, within 4096 pixels an edge.
+    pub fn full(self) -> canopy::error::Result<ImagePreview>;
+
+    /// Decode the image at `path` under limits: at most 32 *
+    /// 1024 * 1024 source pixels and a 128 MiB decoder budget. A file named
+    /// `.svg` parses as a drawing: a source of at most 16 MiB, which renders
+    /// text with the system fonts, reads no file that it links to, and
+    /// draws the images it embeds within the same pixel limit, all together.
+    /// Callers should also bound the encoded file size.
+    pub fn read(path: &Path) -> canopy::error::Result<Self>;
+
+    /// Scale the image to fit `bounds` pixels, preserving its aspect ratio,
+    /// with each edge capped at 1024 pixels. Small images keep their pixels,
+    /// and a small drawing keeps its own size. Zero bounds are invalid.
+    pub fn scale(self, bounds: Size) -> canopy::error::Result<ImagePreview>;
+}
 
 /// A titled frame that fits its body, centred over whatever the dialog
 /// covers.
@@ -871,11 +1208,18 @@ impl Dialog {
         body: W,
     ) -> canopy::error::Result<(TypedId<Self>, TypedId<W>)>;
 
-    /// Return the frame of the dialog at `dialog`, to retitle it.
+    /// Return the frame of the dialog at `dialog`.
     pub fn frame(ctx: &dyn Context, dialog: NodeId) -> canopy::error::Result<TypedId<Frame>>;
 
     /// Construct an untitled dialog with a one-cell margin.
     pub fn new() -> Self;
+
+    /// Show `title` on the frame of the dialog at `dialog`.
+    pub fn set_title(
+        ctx: &mut dyn Context,
+        dialog: NodeId,
+        title: impl Into<String>,
+    ) -> canopy::error::Result<()>;
 
     /// Replace the space kept clear around the frame.
     #[must_use]
@@ -892,7 +1236,8 @@ impl Dialog {
 
 impl Widget for Dialog {}
 
-/// A line diff with a display strategy, a scope, and optional highlighting.
+/// A line diff with a display layout, a scope, and optional highlighting, or
+/// several such diffs in sections.
 pub struct DiffView {/* private fields */}
 
 impl DiffView {
@@ -913,17 +1258,22 @@ impl DiffView {
     /// Remove the search and its highlights without moving the view.
     pub fn clear_search(&mut self, _ctx: &mut dyn Context);
 
-    /// Return the diff being shown.
+    /// Return the diff being shown: the first section's.
     #[must_use]
     pub fn diff(&self) -> &Diff;
 
-    /// Return whether the view shows a message rather than a diff.
+    /// Return the current display layout.
+    #[must_use]
+    pub fn layout(&self) -> DiffLayout;
+
+    /// Return the message of a view that shows one in place of a diff: the
+    /// message of its first section.
     #[must_use]
     pub fn message(&self) -> Option<&str>;
 
     /// Show `model` in unified layout.
     ///
-    /// Use [`Self::with_strategy`] to change the layout, and install
+    /// Use [`Self::with_layout`] to change the layout, and install
     /// highlighters afterwards.
     #[must_use]
     pub fn new(model: DiffModel) -> Self;
@@ -934,11 +1284,11 @@ impl DiffView {
     /// Scroll to the previous change.
     pub fn prev_change(&mut self, c: &mut dyn Context);
 
-    /// Return the revision of the displayed diff text.
+    /// Return the revision of the diff text and its display layout.
     #[must_use]
     pub fn revision(&self) -> u64;
 
-    /// Return the rows for the current scope.
+    /// Return the first section's rows for the current scope.
     #[must_use]
     pub fn rows(&self) -> &[DiffRow];
 
@@ -959,20 +1309,38 @@ impl DiffView {
 
     /// Return the displayed source text in unified row order.
     ///
-    /// Hidden context is omitted. Headers and gaps contribute empty lines,
-    /// so each text line has the same index as its unified display row.
+    /// Hidden context is omitted. Headers, gaps, and the rows above a
+    /// section's body contribute empty lines, and a message or text
+    /// contributes none. In a view of one diff, each text line then has the
+    /// same index as its unified display row.
     #[must_use]
     pub fn search_text(&self) -> String;
 
-    /// Replace the highlighters for the old and new sides.
+    /// Return the canvas row each section starts at, in a view `width`
+    /// columns wide: the row of its title, or its first row without one.
+    #[must_use]
+    pub fn section_starts(&self, width: u32) -> Vec<u32>;
+
+    /// Replace the highlighters for the old and new sides of the first
+    /// section.
     pub fn set_highlighters(
         &mut self,
         old: Option<Box<dyn Highlighter>>,
         new: Option<Box<dyn Highlighter>>,
     );
 
+    /// Change the display layout without replacing the model or highlighters.
+    ///
+    /// Search ranges need to be applied again because their display rows
+    /// changed. The revision advances so a host can refresh its held query.
+    /// Messages and loading state remain in place.
+    pub fn set_layout(&mut self, layout: DiffLayout);
+
     /// Note that a model is computing. After a short delay the view shows a
     /// spinner until [`Self::set_model`] or [`Self::set_message`] arrives.
+    ///
+    /// The view repaints itself to turn the spinner while motion is active.
+    /// At rest, as in headless runs, the spinner shows its first frame.
     pub fn set_loading(&mut self);
 
     /// Highlight matches over [`Self::search_text`] and reveal the first at
@@ -981,35 +1349,56 @@ impl DiffView {
     pub fn set_matches(&mut self, ctx: &mut dyn Context, ranges: Vec<TextRange>);
 
     /// Show `message` in place of the diff, such as for a binary file.
+    ///
+    /// This drops the model and the highlighters, and clears the loading
+    /// state.
     pub fn set_message(&mut self, message: impl Into<String>);
 
     /// Replace the diff with an already computed model, keeping the layout.
     ///
     /// This clears any message and loading state, drops the highlighters,
-    /// and returns change movement to the first change.
+    /// and restarts change movement from the rows in view.
     pub fn set_model(&mut self, model: DiffModel);
 
+    /// Replace the section at `index`, such as when its diff arrives, and
+    /// return whether the view holds such a section. The other sections keep
+    /// their state, so the view prepares no highlighter again.
+    pub fn set_section(&mut self, index: usize, section: DiffSection) -> bool;
+
+    /// Show `sections` one after the other, in place of what the view shows,
+    /// keeping the layout.
+    ///
+    /// This clears the loading state and restarts change movement from the
+    /// rows in view. Search, change movement, and scrolling take the
+    /// sections as one text.
+    pub fn set_sections(&mut self, sections: Vec<DiffSection>);
+
+    /// Set the display layout while constructing a view.
+    #[must_use]
+    pub fn with_layout(self, layout: DiffLayout) -> Self;
+
     /// Show a message in place of any diff, such as before one is chosen.
+    ///
+    /// The view drops its model, as [`Self::set_message`] does, but unlike
+    /// it keeps the highlighters installed so far.
     #[must_use]
     pub fn with_message(self, message: impl Into<String>) -> Self;
 
-    /// Install a highlighter for the new side.
+    /// Install a highlighter for the new side of the first section.
     #[must_use]
     pub fn with_new_highlighter(self, highlighter: Box<dyn Highlighter>) -> Self;
 
-    /// Install a highlighter for the old side.
+    /// Install a highlighter for the old side of the first section.
     #[must_use]
     pub fn with_old_highlighter(self, highlighter: Box<dyn Highlighter>) -> Self;
 
-    /// Set the amount of unchanged text the rows show.
+    /// Set the amount of unchanged text the rows show. On a view that shows
+    /// a message, which has no model, this does nothing.
     #[must_use]
     pub fn with_scope(self, scope: Scope) -> Self;
 
-    /// Set the display strategy.
-    #[must_use]
-    pub fn with_strategy(self, strategy: Mode) -> Self;
-
-    /// Set the tab stop width in columns.
+    /// Set the tab stop width in columns. On a view that shows a message,
+    /// which has no model, this does nothing.
     #[must_use]
     pub fn with_tab_stop(self, tab_stop: usize) -> Self;
 }
@@ -1113,13 +1502,304 @@ where
     /// Get the currently selected index.
     pub fn selected_index(&self) -> usize;
 
-    /// Toggle the dropdown expanded state.
+    /// Toggle the dropdown expanded state. Collapsing keeps the selection,
+    /// as [`Self::cancel`] does.
     pub fn toggle(&mut self, c: &mut dyn Context) -> canopy::error::Result<()>;
 }
 
 impl<T> CommandNode for Dropdown<T> where T: 'static + ItemLabel {}
 
+impl<T> Register for Dropdown<T> where T: 'static + ItemLabel {}
+
 impl<T> Widget for Dropdown<T> where T: 'static + ItemLabel {}
+
+/// Editor widget implementation.
+///
+/// An editable editor consumes [`CLEAR_INTENT`]: it clears the field of an
+/// open search or replace prompt, or else the whole text, as one edit that
+/// undo reverses. A read-only editor leaves the intent to its ancestors.
+pub struct Editor {/* private fields */}
+
+impl Editor {
+    /// Build a positional call with typed user arguments.
+    pub fn call_clear_search() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_insert(text: String) -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_move_cursor(dir: FocusDirection) -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_redo() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_search(query: String) -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_search_matches() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_search_next(delta: i32) -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_search_position() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_undo() -> CommandCall;
+
+    /// Return the command spec for this command.
+    pub fn spec_clear_search() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_insert() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_move_cursor() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_redo() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_search() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_search_matches() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_search_next() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_search_position() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_undo() -> &'static CommandSpec;
+}
+
+impl Editor {
+    /// Remove the search and its highlights.
+    pub fn clear_search(&mut self, _ctx: &mut dyn Context);
+
+    /// Return the current editor configuration.
+    pub fn config(&self) -> &EditorConfig;
+
+    /// Return the current search match.
+    pub fn current_match(&self) -> Option<TextRange>;
+
+    /// Return the cursor position.
+    pub fn cursor(&self) -> TextPosition;
+
+    /// End an unfinished pointer gesture, retaining its selected text.
+    /// The host that owns pointer capture must release it separately.
+    pub fn end_selection_drag(&mut self);
+
+    /// Insert `text` at the cursor, as a paste does. A vi editor takes the
+    /// text only in insert mode, and a read-only editor never takes it.
+    /// @param text Text to insert.
+    pub fn insert(&mut self, ctx: &mut dyn Context, text: String);
+
+    /// Return the ranges that the host marks, or none once the marks end.
+    pub fn marks(&self) -> &[TextRange];
+
+    /// Move the cursor. The typing before the move commits as one undo
+    /// step, and a vi insert repeats only the typing after it.
+    /// @param dir The direction to move the cursor.
+    pub fn move_cursor(&mut self, ctx: &mut dyn Context, dir: FocusDirection);
+
+    /// Return the width that shows every line without wrapping: the widest
+    /// line's display width, with tabs expanded, plus the line-number gutter
+    /// and the caret column of a soft-wrapped editor that accepts focus.
+    ///
+    /// A host that sizes the editor to this width shows the text as one
+    /// unbroken block, such as a column centred in a wider pane.
+    pub fn natural_width(&self) -> u32;
+
+    /// Construct an editor with a configuration.
+    pub fn new(text: impl Into<String>, config: EditorConfig) -> Self;
+
+    /// Return the UTF-8 byte offset of `position` in the text, clamped to
+    /// the text.
+    /// [`editor::offset_of_position`](crate::editor::offset_of_position)
+    /// counts a string the same way.
+    pub fn offset_of_position(&self, position: TextPosition) -> usize;
+
+    /// Map a logical text position to its prepared content point.
+    pub fn point_at(&self, position: TextPosition) -> Point;
+
+    /// Map a prepared content point to a logical text position.
+    ///
+    /// The point includes the line-number gutter. Prepare or render a view
+    /// before using this mapping.
+    pub fn position_at(&self, point: Point) -> TextPosition;
+
+    /// Return the position of the character that holds UTF-8 byte `offset`
+    /// of the text. An offset past the end clamps to the end, and an offset
+    /// in a line's separator clamps to the end of that line.
+    /// [`editor::position_of_offset`](crate::editor::position_of_offset)
+    /// counts a string the same way.
+    pub fn position_of_offset(&self, offset: usize) -> TextPosition;
+
+    /// Prepare text and wrapping without a mounted editor or UI context.
+    pub fn prepare_view(
+        text: impl Into<String>,
+        config: EditorConfig,
+        width: u32,
+    ) -> PreparedEditorView;
+
+    /// Publish prepared text without requesting focus or revealing the cursor.
+    ///
+    /// With `preserve`, selection and interaction state survive. The caller
+    /// must preserve the selected prefix or remap the selection afterwards.
+    /// Undo history belongs to the replaced buffer and is discarded. An open
+    /// prompt closes either way.
+    pub fn publish_view(&mut self, prepared: PreparedEditorView, preserve: bool);
+
+    /// Redo the last undone edit, as [`Self::undo`] undoes.
+    pub fn redo(&mut self, _ctx: &mut dyn Context);
+
+    /// Replace `range` with `text` as one undo step, and put the cursor after
+    /// the new text.
+    ///
+    /// The edit stands alone in the undo history: an open entry ends first, and
+    /// text typed later starts a new step. The call works in both edit modes,
+    /// leaves the vi mode unchanged, and records nothing for vi repetition. A
+    /// read-only editor ignores it. An open prompt closes.
+    pub fn replace(&mut self, ctx: &mut dyn Context, range: TextRange, text: &str);
+
+    /// Highlight precomputed match ranges without moving the view, as when
+    /// the text reloads beneath a held search.
+    ///
+    /// The first match at or after `current`, the match that was current
+    /// before, becomes current, or the first match when none follows; with
+    /// no `current`, no match is. Ranges arrive as for [`Self::set_matches`].
+    pub fn restore_matches(&mut self, matches: Vec<TextRange>, current: Option<TextRange>);
+
+    /// Return the revision of the text. It rises with each change, an undo,
+    /// a redo, or [`Self::set_text`], and never repeats, so a caller can
+    /// cache work on the text by its revision.
+    pub fn revision(&self) -> u64;
+
+    /// Search the text and highlight every match.
+    ///
+    /// The first match at or below the top of the view becomes current, and
+    /// the view scrolls to it. A query without uppercase letters ignores ASCII
+    /// case. An empty query clears the search.
+    /// @param query Text to find.
+    pub fn search(&mut self, ctx: &mut dyn Context, query: String);
+
+    /// Return the number of search matches.
+    pub fn search_matches(&self) -> usize;
+
+    /// Make another search match current and scroll to it.
+    /// @param delta Matches to move; negative values move backward.
+    pub fn search_next(&mut self, ctx: &mut dyn Context, delta: i32);
+
+    /// Return the one-based position of the current search match.
+    /// @return The position, or 0 when there is no current match.
+    pub fn search_position(&self) -> usize;
+
+    /// Return the selection endpoints in logical character coordinates.
+    ///
+    /// The range of the selection is half-open. In vi visual mode it holds
+    /// what Vim's inclusive selection holds: a character selection holds
+    /// the characters at both ends, so a new selection holds the character
+    /// at the cursor. An end on the end of a line holds the line break, if
+    /// one follows. A line selection runs from the start of its first line
+    /// to the end of its last line, without the line break after it. The
+    /// head is the end at the cursor, so it lies after the cursor when the
+    /// cursor follows the anchor.
+    pub fn selection(&self) -> Selection;
+
+    /// Return whether the pointer currently owns an unfinished selection.
+    pub fn selection_drag_active(&self) -> bool;
+
+    /// Replace the editor configuration.
+    ///
+    /// A change of edit mode ends the entry of the old mode: an open prompt
+    /// closes, text mode commits its typing, and a vi editor leaves for
+    /// normal mode. A configuration that keeps the mode keeps the prompt.
+    pub fn set_config(&mut self, config: EditorConfig);
+
+    /// Move the cursor to `position`, and scroll it into view. A position
+    /// past the end of its line or of the text clamps to that end. The
+    /// typing before the move commits as one undo step, and a vi insert
+    /// repeats only the typing after it.
+    pub fn set_cursor(&mut self, ctx: &mut dyn Context, position: TextPosition);
+
+    /// Install already prepared highlighting without a whole-source render
+    /// scan.
+    pub fn set_highlight_spans(&mut self, lines: Vec<Vec<HighlightSpan>>);
+
+    /// Install a syntax highlighter.
+    ///
+    /// Preparation is deferred until the next render, using the latest buffer
+    /// contents. Repeated changes before rendering prepare only the final
+    /// state.
+    pub fn set_highlighter(&mut self, highlighter: Option<Box<dyn Highlighter>>);
+
+    /// Mark `ranges` of the text with [`MARK_STYLE`], under the selection
+    /// and the search matches. A host marks text that it put in place, or
+    /// text that it is about to change. The marks last until the editor takes
+    /// a key, its text changes, or the host marks other ranges. A range may
+    /// span lines.
+    pub fn set_marks(&mut self, ranges: Vec<TextRange>);
+
+    /// Highlight precomputed match ranges.
+    ///
+    /// The first match at or below the top of the view becomes current, and
+    /// the view scrolls to it. Ranges must arrive in ascending order without
+    /// spanning lines. An empty set clears the search. Unlike [`Self::search`],
+    /// the ranges need not come from a literal query, so callers can
+    /// highlight regular-expression matches.
+    pub fn set_matches(&mut self, ctx: &mut dyn Context, matches: Vec<TextRange>);
+
+    /// Install matches without revealing them or moving the selection.
+    pub fn set_matches_preserving_position(&mut self, matches: Vec<TextRange>);
+
+    /// Replace selection endpoints without scrolling or taking focus.
+    ///
+    /// In vi visual mode, the selection names the range to select, in the
+    /// form that [`Self::selection`] returns, so the two round-trip. A
+    /// character selection then holds the characters of the range, or the
+    /// character at an empty range. A line selection holds the lines of the
+    /// range, and its ends keep their columns.
+    ///
+    /// The typing before the call commits as one undo step, and a vi insert
+    /// repeats only the typing after it.
+    pub fn set_selection(&mut self, selection: Selection);
+
+    /// Replace the buffer contents.
+    ///
+    /// An open prompt closes and a pointer drag ends. The mode stays, and
+    /// the typing of an insert ends.
+    pub fn set_text(&mut self, text: impl Into<String>);
+
+    /// Switch a vi editor to `mode`, as its keys would. Leaving insert mode
+    /// records the insert for repetition. Leaving visual mode moves a
+    /// cursor on the end of a line to its last character, and a switch
+    /// between the kinds of visual selection keeps both ends. A text editor
+    /// ignores the call.
+    pub fn set_vi_mode(&mut self, mode: ViMode);
+
+    /// Return the buffer contents.
+    pub fn text(&self) -> String;
+
+    /// Undo the last edit. Visual mode ends first. An undo that reverts an
+    /// edit closes an open prompt, and insert mode stays.
+    pub fn undo(&mut self, _ctx: &mut dyn Context);
+
+    /// Return the vi mode, or `None` for a text editor.
+    pub fn vi_mode(&self) -> Option<ViMode>;
+}
+
+impl CommandNode for Editor {}
+
+impl Register for Editor {}
+
+impl Widget for Editor {}
+
+impl !Send for Editor {}
+impl !Sync for Editor {}
 
 /// Render large ASCII-font text into a bounded region.
 ///
@@ -1141,6 +1821,13 @@ impl FontBanner {
     /// Update the banner text.
     pub fn set_text(&mut self, text: impl Into<String>);
 
+    /// Draw with the symbols of `tier`, or with none, the symbols that the
+    /// terminal's glyphs allow.
+    pub fn set_tier(&mut self, tier: Option<Tier>);
+
+    /// The banner's own mosaic tier, if it has one.
+    pub fn tier(&self) -> Option<Tier>;
+
     /// Configure rendering effects for the banner.
     #[must_use]
     pub fn with_effects(self, effects: FontEffects) -> Self;
@@ -1152,6 +1839,10 @@ impl FontBanner {
     /// Configure the banner style path.
     #[must_use]
     pub fn with_style(self, style: impl Into<String>) -> Self;
+
+    /// Draw with the symbols of `tier`, whatever glyphs the terminal has.
+    #[must_use]
+    pub fn with_tier(self, tier: Tier) -> Self;
 }
 
 impl Widget for FontBanner {}
@@ -1195,10 +1886,31 @@ impl Frame {
 
 impl Widget for Frame {}
 
+/// An image prepared for an image view, scaled or at full size, which
+/// [`ImageView::set_preview`] shows. Clones share the pixels, so a cache of
+/// previews and the view that shows one hold a single copy.
+#[derive(Clone, Debug)]
+pub struct ImagePreview {/* private fields */}
+
+impl ImagePreview {
+    /// Return the bytes that the pixels hold.
+    pub fn byte_len(&self) -> usize;
+
+    /// Return the size of the preview in pixels.
+    pub fn size(&self) -> Size;
+}
+
 /// Widget that renders an image into terminal cells.
+///
+/// Each cell is an 8×8 matrix of the image, matched to the block mosaic
+/// symbol and the two colors that reproduce it best. The tier of symbols
+/// comes from the terminal's glyphs, unless the view has a tier of its own.
 pub struct ImageView {/* private fields */}
 
 impl ImageView {
+    /// Build a positional call with typed user arguments.
+    pub fn call_cycle_tier() -> CommandCall;
+
     /// Build a positional call with typed user arguments.
     pub fn call_fit() -> CommandCall;
 
@@ -1206,7 +1918,10 @@ impl ImageView {
     pub fn call_pan(dir: ScrollDirection) -> CommandCall;
 
     /// Build a positional call with typed user arguments.
-    pub fn call_zoom(dir: crate::image_view::ZoomDirection) -> CommandCall;
+    pub fn call_zoom(dir: ZoomDirection) -> CommandCall;
+
+    /// Return the command spec for this command.
+    pub fn spec_cycle_tier() -> &'static CommandSpec;
 
     /// Return the command spec for this command.
     pub fn spec_fit() -> &'static CommandSpec;
@@ -1219,6 +1934,15 @@ impl ImageView {
 }
 
 impl ImageView {
+    /// Show nothing: a single transparent pixel, as [`Self::empty`] does.
+    /// The view keeps its focus setting and its tier.
+    pub fn clear(&mut self);
+
+    /// Step the view's own mosaic tier: from the terminal's glyphs, through
+    /// each tier from half blocks to the full tier, and back, so that the
+    /// tiers can be compared.
+    pub fn cycle_tier(&mut self, _ctx: &mut dyn Context) -> canopy::error::Result<()>;
+
     /// Create an image view with nothing to show yet.
     ///
     /// The view holds a single transparent pixel until [`Self::set_image`] or
@@ -1231,10 +1955,12 @@ impl ImageView {
     pub fn fit(&mut self, ctx: &mut dyn Context) -> canopy::error::Result<()>;
 
     /// Create a new image view widget from encoded image bytes, such as a
-    /// PNG that an application embeds. The format comes from the bytes.
+    /// PNG that an application embeds. The format comes from the bytes, and
+    /// markup in no raster format parses as an SVG drawing, at its own size.
     pub fn from_bytes(bytes: &[u8]) -> canopy::error::Result<Self>;
 
-    /// Create a new image view widget from a file path.
+    /// Create a new image view widget from a file path, decoded at full size
+    /// under the limits of [`DecodedImage::read`].
     pub fn from_path(path: impl AsRef<Path>) -> canopy::error::Result<Self>;
 
     /// Return the size of the image in pixels.
@@ -1249,44 +1975,41 @@ impl ImageView {
     -> canopy::error::Result<()>;
 
     /// Show a different image, returning the view to its auto-fitted state.
+    /// The view keeps its focus setting and its tier.
     pub fn set_image(&mut self, image: &RgbaImage);
 
     /// Show the image at `path`, returning the view to its auto-fitted state.
+    /// The decode runs under the limits of [`DecodedImage::read`]. A caller
+    /// on the UI thread should decode on a worker with [`DecodedImage::full`]
+    /// and show the result with [`Self::set_preview`].
     ///
     /// The view keeps its current image when the file cannot be read.
     pub fn set_path(&mut self, path: impl AsRef<Path>) -> canopy::error::Result<()>;
 
-    /// Load a thumbnail within `bounds`, preserving its aspect ratio.
-    ///
-    /// Small images keep their original pixels. Larger images are averaged
-    /// after compositing transparency onto black. Zooming uses the thumbnail;
-    /// use [`Self::set_path`] to retain full-resolution zooming instead.
-    ///
-    /// The source is limited to 32 * 1024 * 1024 pixels and the decoder has a
-    /// 128 MiB allocation budget. Conversion can allocate one additional RGBA
-    /// source buffer. Each thumbnail edge is capped at 1024 pixels, even when
-    /// `bounds` is larger. Sampling tables use at most 24 * (width + 1) *
-    /// (height + 1) bytes for the thumbnail dimensions. Zero bounds are
-    /// invalid. On failure, the current image is preserved. Callers should
-    /// also bound the encoded file size.
-    pub fn set_preview_path(
-        &mut self,
-        path: impl AsRef<Path>,
-        bounds: Size,
-    ) -> canopy::error::Result<()>;
+    /// Show `preview`, returning the view to its auto-fitted state. The view
+    /// shares the preview's pixels rather than copying them, and keeps its
+    /// focus setting and its tier.
+    pub fn set_preview(&mut self, preview: ImagePreview);
+
+    /// Draw with the symbols of `tier`, or with none, the symbols that the
+    /// terminal's glyphs allow.
+    pub fn set_tier(&mut self, tier: Option<Tier>);
+
+    /// The view's own mosaic tier, if it has one.
+    pub fn tier(&self) -> Option<Tier>;
 
     /// Set whether the view takes focus, which its zoom and pan keys need.
     /// A decorative image, such as a logo, stays out of keyboard traversal.
     #[must_use]
-    pub fn with_focus(self, focusable: bool) -> Self;
+    pub fn with_focusable(self, focusable: bool) -> Self;
+
+    /// Draw with the symbols of `tier`, whatever glyphs the terminal has.
+    #[must_use]
+    pub fn with_tier(self, tier: Tier) -> Self;
 
     /// Zoom around the view center.
     /// @param dir The zoom direction.
-    pub fn zoom(
-        &mut self,
-        ctx: &mut dyn Context,
-        dir: crate::image_view::ZoomDirection,
-    ) -> canopy::error::Result<()>;
+    pub fn zoom(&mut self, ctx: &mut dyn Context, dir: ZoomDirection) -> canopy::error::Result<()>;
 }
 
 impl CommandNode for ImageView {}
@@ -1298,7 +2021,10 @@ impl Widget for ImageView {}
 /// Single-line text input widget.
 ///
 /// The whole row changes style while the field takes keys, even when empty. A
-/// visible prompt can name the field independently of its editable value.
+/// visible prompt can name the field independently of its editable value. An
+/// owner that cannot use the value, such as an expression that does not
+/// compile, marks the field with [`Input::set_invalid`], and its text paints
+/// beneath the `invalid` layer.
 ///
 /// The field edits itself: text and paste insert, and Left, Right, Home, End,
 /// Backspace, and Delete move and delete. It consumes [`CLEAR_INTENT`]. Other
@@ -1370,6 +2096,9 @@ impl Input {
     /// Insert `text` at the cursor, as a paste does.
     pub fn insert(&mut self, c: &mut dyn Context, text: String) -> canopy::error::Result<()>;
 
+    /// Return whether the owner marked the value unusable.
+    pub fn is_invalid(&self) -> bool;
+
     /// Move the cursor left.
     pub fn left(&mut self, _c: &mut dyn Context);
 
@@ -1385,6 +2114,12 @@ impl Input {
     /// as a picker whose list takes the keys, uses this to light it up.
     /// `None` follows focus again.
     pub fn set_active(&mut self, active: Option<bool>);
+
+    /// Mark the value as one the owner cannot use, or clear the mark.
+    ///
+    /// The field still edits as before. Only its style changes, so the user
+    /// sees that the text needs fixing while typing.
+    pub fn set_invalid(&mut self, invalid: bool);
 
     /// Replace the semantic label.
     pub fn set_label(&mut self, label: impl Into<String>);
@@ -1444,6 +2179,20 @@ impl CommandNode for Input {}
 impl Register for Input {}
 
 impl Widget for Input {}
+
+/// When a list shows an item.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ItemVisibility {
+    /// The item shows without a filter, and while a filter matches it.
+    #[default]
+    Always,
+    /// The item shows only without a filter, such as a shortcut to an item
+    /// that a filter finds in its own place.
+    WithoutFilter,
+    /// The item shows only while a filter matches it, such as an item that
+    /// a search reaches from a list of summaries.
+    WithFilter,
+}
 
 /// A key and what it does, drawn for a status bar.
 ///
@@ -1720,6 +2469,10 @@ impl<W: Selectable, K: 'static + Clone + Eq + Hash + ToArgValue> List<W, K> {
     #[must_use]
     pub fn with_checks(self) -> Self;
 
+    /// Set the semantic label of the collection.
+    #[must_use]
+    pub fn with_label(self, label: impl Into<String>) -> Self;
+
     /// Build a list that posts a command when a row is activated.
     ///
     /// The list posts the command with [`Context::post`] and the row's index
@@ -1727,11 +2480,7 @@ impl<W: Selectable, K: 'static + Clone + Eq + Hash + ToArgValue> List<W, K> {
     /// names a position, not a row: a list that changes its rows before the
     /// command runs can put another row at that index.
     #[must_use]
-    pub fn with_command(self, command: CommandCall) -> Self;
-
-    /// Set the semantic label of the collection.
-    #[must_use]
-    pub fn with_label(self, label: impl Into<String>) -> Self;
+    pub fn with_on_activate(self, command: CommandCall) -> Self;
 
     /// Build a list with a list-level selection indicator.
     /// Repeat controls whether the indicator renders on every visible line.
@@ -1760,26 +2509,198 @@ impl<W: Selectable> List<W, AutoKey> {
 
 impl<W: Selectable, K: 'static + Clone + Eq + Hash + ToArgValue> CommandNode for List<W, K> {}
 
+impl<W: 'static + Selectable, K: 'static + Clone + Eq + Hash + ToArgValue> Register for List<W, K> {}
+
 impl<W: 'static + Selectable, K: 'static + Clone + Eq + Hash + ToArgValue> Widget for List<W, K> {}
 
-/// A one-row gauge: a stacked bar of values over a track, drawn to an eighth
-/// of a cell, and a label at its end.
+/// A modal menu: a titled frame that holds a [`MenuList`].
+///
+/// The host fills the list with [`Menu::set_items`], opens the menu with
+/// Canopy's modal, giving it [`Menu::list`] as the initial focus and
+/// [`Menu::BINDINGS`] as its binding group, and closes it from the close call
+/// that the list posts.
+pub struct Menu {/* private fields */}
+
+impl Menu {
+    /// The framework group a menu's modal admits.
+    ///
+    /// The arrows, `j` and `k`, the page keys, and Home and End move the
+    /// selection, Enter and Space activate it, and Esc or `q` closes. A row
+    /// whose key is `q` takes that key instead.
+    pub const BINDINGS: FrameworkBindingGroup = _;
+    /// Return the list, which takes the keyboard while the menu is open, or
+    /// an error before the menu mounts.
+    pub fn list(&self) -> canopy::error::Result<NodeId>;
+
+    /// Construct an empty menu titled `title`.
+    #[must_use]
+    pub fn new(title: impl Into<String>) -> Self;
+
+    /// Show `items` under `title`, with the row at `selected` selected.
+    ///
+    /// `close` is the call that closes the menu: the list posts it after an
+    /// item's own call, and for Esc.
+    pub fn set_items(
+        &mut self,
+        context: &mut dyn Context,
+        title: impl Into<String>,
+        items: Vec<MenuItem>,
+        selected: usize,
+        close: CommandCall,
+    ) -> canopy::error::Result<()>;
+}
+
+impl Widget for Menu {}
+
+/// One row of a [`MenuList`], and what activating it posts.
+#[derive(Clone, Debug)]
+pub struct MenuItem {
+    /// What the row shows.
+    pub row: MenuRow,
+    /// The call that activating the row posts, if it does anything.
+    pub call: Option<CommandCall>,
+}
+
+impl MenuItem {
+    /// Return an item that shows `row` and posts `call` when activated.
+    #[must_use]
+    pub const fn new(row: MenuRow, call: CommandCall) -> Self;
+
+    /// Return an item that shows `row` and does nothing, such as a note
+    /// that a menu has nothing to offer.
+    #[must_use]
+    pub const fn note(row: MenuRow) -> Self;
+}
+
+/// The rows of a menu.
+///
+/// A selectable list takes the keyboard: it moves its selection, and
+/// activates rows. A list without selection takes no focus and no keys, and
+/// only shows its rows, in the same columns and styles.
+#[derive(Default)]
+pub struct MenuList {/* private fields */}
+
+impl MenuList {
+    /// Activate the selected row: post its call, then the close call.
+    pub fn activate(&mut self, context: &mut dyn Context) -> canopy::error::Result<()>;
+
+    /// Close the menu by posting the close call.
+    pub fn cancel(&mut self, context: &mut dyn Context) -> canopy::error::Result<()>;
+
+    /// Construct an empty, selectable list.
+    #[must_use]
+    pub fn new() -> Self;
+
+    /// Return the index of the selected row, if the list has a selection.
+    #[must_use]
+    pub fn selected(&self) -> Option<usize>;
+
+    /// Show `items`, with the row at `selected` selected.
+    pub fn set_items(&mut self, items: Vec<MenuItem>, selected: usize);
+
+    /// Set the call that closes the menu: the list posts it after a row's
+    /// own call, and for Esc.
+    pub fn set_on_close(&mut self, close: Option<CommandCall>);
+
+    /// Show `rows`, which do nothing, as a list without selection does.
+    pub fn set_rows(&mut self, rows: Vec<MenuRow>);
+
+    /// Return the list with a selection, or without one.
+    #[must_use]
+    pub const fn with_selection(self, selectable: bool) -> Self;
+}
+
+impl MenuList {
+    /// Build a positional call with typed user arguments.
+    pub fn call_activate() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_cancel() -> CommandCall;
+
+    /// Return the command spec for this command.
+    pub fn spec_activate() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_cancel() -> &'static CommandSpec;
+}
+
+impl CommandNode for MenuList {}
+
+impl Register for MenuList {}
+
+impl Widget for MenuList {}
+
+/// One row of a menu: what it shows.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MenuRow {
+    /// The key that activates the row, such as `c`, or the keys that share
+    /// it, such as `j, down`. Empty for none.
+    pub key: String,
+    /// The label.
+    pub label: String,
+    /// The value at the right, such as a setting's current state.
+    pub value: String,
+    /// Whether the value reads quietly, as for a default.
+    pub muted: bool,
+    /// A mark in the gutter after the row, such as where a value comes from.
+    /// It shows only in a list that shows marks.
+    pub mark: &'static str,
+}
+
+impl MenuRow {
+    /// Return a row that names its keys as `keys`, such as `ctrl+r` or
+    /// `j, down`, with `label`, and no value.
+    #[must_use]
+    pub fn keyed(keys: impl Into<String>, label: impl Into<String>) -> Self;
+
+    /// Return a row with the accelerator `key` and `label`, and no value.
+    #[must_use]
+    pub fn new(key: Option<char>, label: impl Into<String>) -> Self;
+
+    /// Return the width that shows the whole row in `layout`.
+    #[must_use]
+    pub fn width(&self, layout: RowLayout) -> u32;
+
+    /// Return the row with `mark` in its gutter.
+    #[must_use]
+    pub const fn with_mark(self, mark: &'static str) -> Self;
+
+    /// Return the row with its value muted, or not.
+    #[must_use]
+    pub const fn with_muted(self, muted: bool) -> Self;
+
+    /// Return the row with `value` at the right.
+    #[must_use]
+    pub fn with_value(self, value: impl Into<String>) -> Self;
+}
+
+/// A one-row gauge: a stacked bar of values over a track, markers at values,
+/// and a label at its end.
 ///
 /// The values stack from the left on a scale from zero to the meter's top,
 /// which is one unless set. A value past the top fills the bar. `Meter`
 /// pushes the `meter` layer and paints `fill` for a single value, `track`
-/// for the rest of the bar, and `label` for its label. A gradient paint on
-/// `fill` spans the whole bar, track included, so the color at the end of the
-/// fill tells the level.
+/// for the rest of the bar, and `label` for its label. A marker shows its
+/// glyph in the cell of its value, over the bar, in the style path it names,
+/// such as `marker`. A gradient paint on `fill` spans the whole bar of the
+/// block look, track included, so the color at the end of the fill tells the
+/// level.
 #[derive(Default)]
 pub struct Meter {/* private fields */}
 
 impl Meter {
-    /// Constructs an empty meter on a scale from zero to one.
+    /// Constructs an empty meter of blocks on a scale from zero to one.
     pub fn new() -> Self;
 
     /// Shows a label at the end of the bar, or no label.
     pub fn set_label(&mut self, label: Option<String>);
+
+    /// Draws the bar in `look`.
+    pub fn set_look(&mut self, look: MeterLook);
+
+    /// Shows `markers`, each at its value on the scale, in place of the
+    /// markers before.
+    pub fn set_markers(&mut self, markers: Vec<(f64, Marker)>);
 
     /// Sets the top of the scale. A top that is not a positive finite number
     /// is one.
@@ -1794,6 +2715,14 @@ impl Meter {
     /// Shows a label at the end of the bar.
     #[must_use]
     pub fn with_label(self, label: impl Into<String>) -> Self;
+
+    /// Draws the bar in `look`.
+    #[must_use]
+    pub fn with_look(self, look: MeterLook) -> Self;
+
+    /// Shows `marker` at `value` on the scale, such as a limit or a target.
+    #[must_use]
+    pub fn with_marker(self, value: f64, marker: Marker) -> Self;
 
     /// Sets the top of the scale. A top that is not a positive finite number
     /// is one.
@@ -1810,6 +2739,62 @@ impl Meter {
 }
 
 impl Widget for Meter {}
+
+/// How a meter draws its bar.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MeterLook {
+    /// Solid blocks, drawn to an eighth of a cell. A gradient paint on `fill`
+    /// spans the whole bar.
+    #[default]
+    Blocks,
+    /// A heavy line over a line track, drawn in whole cells so that the line
+    /// does not break where the fill ends. Each run of one part takes the
+    /// paint of its style path.
+    Line,
+}
+
+/// A column that paints the ground of a pane.
+///
+/// The pane pushes `pane`, and `focused` while it has the keys, and fills
+/// `background`. The built-in themes give `pane/focused/background` the focus
+/// ground, which the box of a framed [`Columns`] shares. Then the pane pushes
+/// its name, and `focused` again while it has the keys. Descendants resolve
+/// their styles under these layers, so a rule such as
+/// `app_pane/focused/editor/text` gives a child that paints its own ground the
+/// focus ground.
+pub struct Pane {/* private fields */}
+
+impl Pane {
+    /// Return whether this pane has the keys. `ctx` is the context of this
+    /// pane.
+    pub fn has_keys(&self, ctx: &dyn ViewContext) -> bool;
+
+    /// Construct a pane named `name`, with the keys while its `Columns` marks
+    /// it.
+    pub fn new(name: &'static str) -> Self;
+
+    /// Hold focus, or not, as `Container::with_focusable` says, so
+    /// children can swap without moving focus.
+    #[must_use]
+    pub fn with_focusable(self, focusable: bool) -> Self;
+
+    /// Build a pane whose keys follow `keys`.
+    #[must_use]
+    pub fn with_keys(self, keys: PaneKeys) -> Self;
+}
+
+impl Widget for Pane {}
+
+/// Which focus gives a pane its keys.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PaneKeys {
+    /// The pane that its `Columns` marks: the pane on the focus path, or the
+    /// home pane while focus is on the columns or above them. Outside
+    /// `Columns`, focus within the pane.
+    Marked,
+    /// Focus within the given node, such as a region inside the pane.
+    Within(NodeId),
+}
 
 /// A centred modal holding a filtered list of items.
 ///
@@ -1857,7 +2842,7 @@ where
     pub fn cancel(&mut self, context: &mut dyn Context) -> canopy::error::Result<()>;
 
     /// Return the filter field, or an error before the picker mounts.
-    pub fn filter(&self) -> canopy::error::Result<NodeId>;
+    pub fn field(&self) -> canopy::error::Result<TypedId<Input>>;
 
     /// Return the list, which takes the keyboard while the modal is open, or
     /// an error before the picker mounts.
@@ -1872,18 +2857,17 @@ where
     /// # Errors
     ///
     /// Returns an error before the picker mounts.
-    pub fn selected(&self, context: &dyn Context) -> canopy::error::Result<Option<T>>
+    pub fn selected(&self, context: &dyn ViewContext) -> canopy::error::Result<Option<T>>
     where
         T: Clone;
 
-    /// Set what accepting the selection and closing the picker post.
-    ///
-    /// Both calls usually target the host, which reads the selection and
-    /// closes the modal. The picker posts them with [`Context::post`], so they
-    /// run once the picker's command has returned, and the host may read,
-    /// change, or close the picker. The accept call carries no selection: the
-    /// host reads the list as it is when the call runs.
-    pub fn set_commands(&mut self, accept: CommandCall, cancel: CommandCall);
+    /// Show the item count in the title, or the label alone. A picker counts
+    /// its items until it is told otherwise.
+    pub fn set_counted(
+        &mut self,
+        context: &mut dyn Context,
+        counted: bool,
+    ) -> canopy::error::Result<()>;
 
     /// Show `items` under `title`, with `placeholder` in place of an empty
     /// list.
@@ -1892,17 +2876,38 @@ where
     pub fn set_items(
         &mut self,
         context: &mut dyn Context,
-        title: &str,
+        title: impl Into<String>,
         placeholder: &'static str,
         items: Vec<T>,
     ) -> canopy::error::Result<()>;
+
+    /// Show `note` in the title after the count. See
+    /// [`PickerList::set_note`].
+    pub fn set_note(
+        &mut self,
+        context: &mut dyn Context,
+        note: String,
+    ) -> canopy::error::Result<()>;
+
+    /// Set what accepting the selection posts.
+    ///
+    /// The call, and the one of [`Self::set_on_cancel`], usually target the
+    /// host, which reads the selection and closes the modal. The picker posts
+    /// them with [`Context::post`], so they run once the picker's command has
+    /// returned, and the host may read, change, or close the picker. The
+    /// accept call carries no selection: the host reads the list as it is
+    /// when the call runs.
+    pub fn set_on_accept(&mut self, accept: CommandCall);
+
+    /// Set what closing the picker posts. See [`Self::set_on_accept`].
+    pub fn set_on_cancel(&mut self, cancel: CommandCall);
 
     /// Show `items` in place of the current items, and keep the filter and
     /// the selected item. See [`PickerList::update_items`].
     pub fn update_items(
         &mut self,
         context: &mut dyn Context,
-        title: &str,
+        title: impl Into<String>,
         placeholder: &'static str,
         items: Vec<T>,
         same: impl Fn(&T, &T) -> bool,
@@ -1920,11 +2925,48 @@ impl<T> CommandNode for Picker<T> where T: 'static + ItemLabel {}
 
 impl<T> Widget for Picker<T> where T: 'static + ItemLabel {}
 
+/// The filter of a list.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum PickerFilter {
+    /// No filter: every item shows, and the field is hidden.
+    #[default]
+    Off,
+    /// The field takes filter text.
+    Editing(PickerQuery),
+    /// A filter given with Enter, which the field shows. Its query has words.
+    Applied(PickerQuery),
+}
+
+impl PickerFilter {
+    /// Return the filter that opens the field, keeping the query.
+    #[must_use]
+    pub fn edit(self) -> Self;
+
+    /// Return whether the field takes filter text.
+    pub fn editing(&self) -> bool;
+
+    /// Return the filter that closes the field and keeps its query.
+    #[must_use]
+    pub fn give(self) -> Self;
+
+    /// Return the text the field shows.
+    pub fn text(&self) -> &str;
+
+    /// Return the filter with `text` in place of its query. The field stays
+    /// open or closed; a closed field with no words has no filter.
+    #[must_use]
+    pub fn with_text(self, text: String) -> Self;
+
+    /// Return the words that each shown item contains.
+    pub fn words(&self) -> &[String];
+}
+
 /// A list of items, scrolled by its own view.
 ///
 /// The list shows the items its filter passes, one per row, trimmed to the
-/// width it is given. It titles the frame around it with its label and the row
-/// count, and writes the filter into the field below it.
+/// width it is given. An item in a group shows indented under its group's
+/// heading, which takes no selection. It titles the frame around it with its
+/// label and the item count, and writes the filter into the field below it.
 #[derive(Default)]
 pub struct PickerList<T>
 where
@@ -2030,6 +3072,15 @@ where
     /// Select the first item.
     pub fn select_first(&mut self, context: &mut dyn Context) -> canopy::error::Result<()>;
 
+    /// Select the item at `item` in the items the list holds, and return
+    /// whether the filter shows it. An item that the filter hides leaves the
+    /// selection alone.
+    pub fn select_item(
+        &mut self,
+        context: &mut dyn Context,
+        item: usize,
+    ) -> canopy::error::Result<bool>;
+
     /// Select the last item.
     pub fn select_last(&mut self, context: &mut dyn Context) -> canopy::error::Result<()>;
 
@@ -2042,21 +3093,39 @@ where
     #[must_use]
     pub fn selected_name(&self) -> String;
 
-    /// Show only the items containing `text`, ignoring ASCII case.
-    /// @param text Text a label must contain. Empty text shows every item.
+    /// Show the item count in the title, or the label alone.
+    pub fn set_counted(
+        &mut self,
+        context: &mut dyn Context,
+        counted: bool,
+    ) -> canopy::error::Result<()>;
+
+    /// Show only the items that match `text`. The filter splits `text` at
+    /// spaces, and an item matches when each word is in its search text or
+    /// its group, ignoring case.
+    /// @param text Words an item must contain. Empty text shows every item.
     pub fn set_filter(
         &mut self,
         context: &mut dyn Context,
         text: String,
     ) -> canopy::error::Result<()>;
 
-    /// Show `items` under `label`, dropping any filter.
+    /// Show `items` under `title`, dropping any filter.
     pub fn set_items(
         &mut self,
         context: &mut dyn Context,
-        label: String,
+        title: impl Into<String>,
         placeholder: &'static str,
         items: Vec<T>,
+    ) -> canopy::error::Result<()>;
+
+    /// Show `note` in the title after the count, such as the number of
+    /// items that the host leaves out. An empty note shows nothing. New
+    /// items keep the note.
+    pub fn set_note(
+        &mut self,
+        context: &mut dyn Context,
+        note: String,
     ) -> canopy::error::Result<()>;
 
     /// Return the number of items the filter passes, for automation.
@@ -2064,17 +3133,17 @@ where
     pub fn shown_count(&self) -> usize;
 
     /// Open the filter field. Typed text narrows the list to the items that
-    /// contain it.
+    /// match it.
     pub fn start_filter(&mut self, context: &mut dyn Context) -> canopy::error::Result<()>;
 
-    /// Show `items` under `label` in place of the current items, and keep
+    /// Show `items` under `title` in place of the current items, and keep
     /// the filter and the selected item, which `same` finds among the new
     /// items. A selected item that left the list leaves the selection at its
     /// row.
     pub fn update_items(
         &mut self,
         context: &mut dyn Context,
-        label: String,
+        title: impl Into<String>,
         placeholder: &'static str,
         items: Vec<T>,
         same: impl Fn(&T, &T) -> bool,
@@ -2086,6 +3155,12 @@ impl<T> CommandNode for PickerList<T> where T: 'static + ItemLabel {}
 impl<T> Register for PickerList<T> where T: 'static + ItemLabel {}
 
 impl<T> Widget for PickerList<T> where T: 'static + ItemLabel {}
+
+/// The text of a filter, with the words it matches. A host whose list needs
+/// a layout of its own filters it as [`Picker`] does, through
+/// [`PickerFilter`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PickerQuery {/* private fields */}
 
 /// A Root widget that lives at the base of a Canopy app.
 #[derive(Default)]
@@ -2099,10 +3174,16 @@ impl Root {
     pub fn call_focus_app() -> CommandCall;
 
     /// Build a positional call with typed user arguments.
+    pub fn call_help_escape() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
     pub fn call_hide_help() -> CommandCall;
 
     /// Build a positional call with typed user arguments.
     pub fn call_hide_inspector() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_hide_notices() -> CommandCall;
 
     /// Build a positional call with typed user arguments.
     pub fn call_quit() -> CommandCall;
@@ -2114,10 +3195,16 @@ impl Root {
     pub fn call_show_inspector() -> CommandCall;
 
     /// Build a positional call with typed user arguments.
+    pub fn call_show_notices() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
     pub fn call_toggle_help() -> CommandCall;
 
     /// Build a positional call with typed user arguments.
     pub fn call_toggle_inspector() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_toggle_notices() -> CommandCall;
 
     /// Return the command spec for this command.
     pub fn spec_focus() -> &'static CommandSpec;
@@ -2126,10 +3213,16 @@ impl Root {
     pub fn spec_focus_app() -> &'static CommandSpec;
 
     /// Return the command spec for this command.
+    pub fn spec_help_escape() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
     pub fn spec_hide_help() -> &'static CommandSpec;
 
     /// Return the command spec for this command.
     pub fn spec_hide_inspector() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_hide_notices() -> &'static CommandSpec;
 
     /// Return the command spec for this command.
     pub fn spec_quit() -> &'static CommandSpec;
@@ -2141,10 +3234,16 @@ impl Root {
     pub fn spec_show_inspector() -> &'static CommandSpec;
 
     /// Return the command spec for this command.
+    pub fn spec_show_notices() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
     pub fn spec_toggle_help() -> &'static CommandSpec;
 
     /// Return the command spec for this command.
     pub fn spec_toggle_inspector() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_toggle_notices() -> &'static CommandSpec;
 }
 
 impl Root {
@@ -2160,11 +3259,17 @@ impl Root {
     /// pane instead.
     pub fn focus_app(&mut self, c: &mut dyn Context) -> canopy::error::Result<()>;
 
+    /// Clear the help search, or close help when no search is open.
+    pub fn help_escape(&mut self, c: &mut dyn Context) -> canopy::error::Result<()>;
+
     /// Hide the help modal.
     pub fn hide_help(&mut self, c: &mut dyn Context) -> canopy::error::Result<()>;
 
     /// Hide the inspector.
     pub fn hide_inspector(&mut self, c: &mut dyn Context) -> canopy::error::Result<()>;
+
+    /// Hide the notice log.
+    pub fn hide_notices(&mut self, c: &mut dyn Context) -> canopy::error::Result<()>;
 
     /// Install the application, shared help, and enabled developer tools.
     pub fn install<W>(self, canopy: &mut Canopy, app: W) -> canopy::error::Result<TypedId<W>>
@@ -2178,17 +3283,35 @@ impl Root {
     /// open, close them first.
     pub fn quit(&mut self, c: &mut dyn Context) -> canopy::error::Result<()>;
 
+    /// Keep the toasts above `floor` while it shows, or at the bottom right
+    /// again with `None`.
+    ///
+    /// An application that keeps a band at the bottom of the window, such as
+    /// a text editor, names it here, and the toasts stack just above it, so
+    /// they never cover what the user types. Any widget may call this: it
+    /// finds the toast layer from the root. Without a `Root`, it does nothing.
+    pub fn set_toast_floor(
+        context: &mut dyn Context,
+        floor: Option<NodeId>,
+    ) -> canopy::error::Result<()>;
+
     /// Show the help modal with contextual bindings and commands.
     pub fn show_help(&mut self, c: &mut dyn Context) -> canopy::error::Result<()>;
 
     /// Show the inspector.
     pub fn show_inspector(&mut self, c: &mut dyn Context) -> canopy::error::Result<()>;
 
+    /// Show the notice log: every notice the log keeps, newest first.
+    pub fn show_notices(&mut self, c: &mut dyn Context) -> canopy::error::Result<()>;
+
     /// Toggle help modal visibility.
     pub fn toggle_help(&mut self, c: &mut dyn Context) -> canopy::error::Result<()>;
 
     /// Toggle inspector visibility.
     pub fn toggle_inspector(&mut self, c: &mut dyn Context) -> canopy::error::Result<()>;
+
+    /// Toggle the notice log.
+    pub fn toggle_notices(&mut self, c: &mut dyn Context) -> canopy::error::Result<()>;
 
     /// Start with the inspector open.
     #[must_use]
@@ -2232,7 +3355,7 @@ impl Widget for Scroll {}
 /// the right what the search found, such as `3 of 12`.
 ///
 /// The bar runs no search. Its owner runs the query on what it searches, such
-/// as the text of an [`Editor`](crate::editor::Editor) or the rows of a list,
+/// as the text of an [`Editor`](crate::Editor) or the rows of a list,
 /// and says what it found with [`SearchBar::set_status`]. The bar posts the
 /// query after each edit through [`SearchBar::with_on_change`]. Enter and Esc
 /// post the calls set by [`SearchBar::with_on_submit`] and
@@ -2267,7 +3390,7 @@ impl SearchBar {
     pub fn open(&mut self, ctx: &mut dyn Context, query: &str) -> canopy::error::Result<()>;
 
     /// Return the query.
-    pub fn query(&self, ctx: &dyn Context) -> canopy::error::Result<String>;
+    pub fn query(&self, ctx: &dyn ViewContext) -> canopy::error::Result<String>;
 
     /// Put `query` in the field without posting a change, as an owner does
     /// when the query comes from elsewhere.
@@ -2466,7 +3589,53 @@ where
 
 impl<T> CommandNode for Selector<T> where T: 'static + ItemLabel {}
 
+impl<T> Register for Selector<T> where T: 'static + ItemLabel {}
+
 impl<T> Widget for Selector<T> where T: 'static + ItemLabel {}
+
+/// A run of text in one style.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Span {
+    /// The text.
+    pub text: String,
+    /// The style path of the text.
+    pub style: String,
+}
+
+impl Span {
+    /// Returns a run of `text` in the style `style`.
+    pub fn new(text: impl Into<String>, style: impl Into<String>) -> Self;
+}
+
+/// One line of runs: runs from the left edge, runs that end at the right
+/// edge, and an optional glyph that fills the space between them.
+///
+/// `Spans` pushes the `spans` layer and paints each run in the style path it
+/// names, and the fill in its own path, such as `rule`. The right runs give
+/// way when the line is too narrow for both sides, and the left runs clip at
+/// the right edge. The fill keeps one cell clear on each side.
+pub struct Spans {/* private fields */}
+
+impl Spans {
+    /// Constructs a line of `left`.
+    pub fn new(left: Vec<Span>) -> Self;
+
+    /// Replaces the runs from the left edge.
+    pub fn set_left(&mut self, left: Vec<Span>);
+
+    /// Replaces the runs at the right edge.
+    pub fn set_right(&mut self, right: Vec<Span>);
+
+    /// Fills the space between the sides with `glyph` in the style `style`.
+    #[must_use]
+    pub fn with_fill(self, glyph: char, style: impl Into<String>) -> Self;
+
+    /// Puts `right` at the right edge.
+    #[must_use]
+    pub fn with_right(self, right: Vec<Span>) -> Self;
+}
+
+impl Widget for Spans {}
 
 /// A series of values drawn small: bars of eighth blocks, or a braille line.
 ///
@@ -2479,7 +3648,8 @@ impl<T> Widget for Selector<T> where T: 'static + ItemLabel {}
 /// unless [`Sparkline::with_history`] sets another limit.
 ///
 /// `Sparkline` pushes the `sparkline` layer and paints its bars in the `bar`
-/// part and its line in the `line` part.
+/// part and its line in the `line` part. A gradient on `bar` spans each bar's
+/// height, unless [`Sparkline::with_shade`] shades the bars by value.
 pub struct Sparkline {/* private fields */}
 
 impl Sparkline {
@@ -2514,6 +3684,12 @@ impl Sparkline {
     #[must_use]
     pub fn with_rows(self, rows: u32) -> Self;
 
+    /// Sets how the paint of `bar` colors the bars. With [`Shade::Value`],
+    /// each bar takes the color that a gradient up the bars shows at its tip,
+    /// so the color tells the value finer than a row.
+    #[must_use]
+    pub fn with_shade(self, shade: Shade) -> Self;
+
     /// Replaces the values. Each value is a number, or `None` for a gap.
     #[must_use]
     pub fn with_values<V: Into<Option<f64>>>(self, values: impl IntoIterator<Item = V>) -> Self;
@@ -2534,10 +3710,6 @@ impl Spinner {
     pub const DOTS: Self = _;
     /// An ASCII line, for any terminal font.
     pub const LINE: Self = _;
-    /// Return whether `glyph` is one of this spinner's frames.
-    #[must_use]
-    pub fn contains(&self, glyph: char) -> bool;
-
     /// Return the frame to show after `elapsed`.
     #[must_use]
     pub fn frame(&self, elapsed: Duration) -> char;
@@ -2586,6 +3758,484 @@ impl Widget for StatusBar {}
 
 impl !Send for StatusBar {}
 impl !Sync for StatusBar {}
+
+/// A line of the status items its source widgets expose.
+///
+/// The line asks each source for its [`Widget::status`] items as it renders,
+/// so it follows their state with no update calls. Start items run from the
+/// left edge and end items end at the right edge, each group in the order the
+/// sources give, with the separator between neighbours. When the items do not
+/// fit, the line shortens the item of lowest priority that has a compact form,
+/// and otherwise hides it, until the rest fit.
+///
+/// Each run resolves its own style path under the layer that holds the line,
+/// so inside a [`StatusBar`](crate::StatusBar) a run named `value` resolves
+/// `status_bar/value`.
+#[derive(Default)]
+pub struct StatusLine {/* private fields */}
+
+impl StatusLine {
+    /// Return the items the sources expose, in order, leaving out empty ones.
+    pub fn items(&self, ctx: &dyn ViewContext) -> canopy::error::Result<Vec<StatusItem>>;
+
+    /// Construct a line with no sources, whose items stand two columns apart.
+    pub fn new() -> Self;
+
+    /// Keep `margin` columns clear at the right end while end items show, so
+    /// they stand apart from what follows the line, such as a key hint.
+    #[must_use]
+    pub fn with_margin(self, margin: u32) -> Self;
+
+    /// Draw `separator` between two neighbouring items on one side.
+    #[must_use]
+    pub fn with_separator(self, separator: impl IntoIterator<Item = StatusSpan>) -> Self;
+
+    /// Add a source widget after the sources already added.
+    #[must_use]
+    pub fn with_source(self, node: impl Into<NodeId>) -> Self;
+
+    /// Keep `margin` columns clear at the left end while start items show,
+    /// so they stand apart from what precedes the line, such as the edge of
+    /// the bar.
+    #[must_use]
+    pub fn with_start_margin(self, margin: u32) -> Self;
+}
+
+impl Widget for StatusLine {}
+
+/// A row of tabs with no pages of its own.
+///
+/// An owner that keeps its pages elsewhere and shows them itself draws their
+/// tabs with this bar. The owner sets the labels and the active tab with
+/// [`TabBar::set_tabs`], and follows clicks through
+/// [`TabBar::with_on_select`]. The bar draws as the bar of [`Tabs`] does,
+/// with the same style paths. Its active label takes the focused style while
+/// focus is within the node that [`TabBar::with_scope`] names.
+#[derive(Default)]
+pub struct TabBar {/* private fields */}
+
+impl TabBar {
+    /// Return the index of the active tab.
+    pub fn active(&self) -> usize;
+
+    /// Return the labels, in bar order.
+    pub fn labels(&self) -> &[String];
+
+    /// Construct a bar with no tabs.
+    pub fn new() -> Self;
+
+    /// Show `labels`, with the tab at `active` marked, clamped to the last.
+    pub fn set_tabs(&mut self, labels: Vec<String>, active: usize);
+
+    /// Draw the bar in `look`.
+    #[must_use]
+    pub fn with_look(self, look: TabsLook) -> Self;
+
+    /// Post `call` with the index of a clicked tab appended, when that tab is
+    /// not the active one. The index is the last positional argument, or
+    /// `index` among named ones. The owner then shows that tab and sets it
+    /// active with [`TabBar::set_tabs`].
+    #[must_use]
+    pub fn with_on_select(self, call: CommandCall) -> Self;
+
+    /// Light the active label while focus is within `scope`, such as the
+    /// region that shows the pages.
+    #[must_use]
+    pub fn with_scope(self, scope: NodeId) -> Self;
+}
+
+impl Widget for TabBar {}
+
+/// A read-only, searchable table that flows into its width.
+pub struct TableReader {/* private fields */}
+
+impl TableReader {
+    /// Build a positional call with typed user arguments.
+    pub fn call_clear_search() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_interact() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_interacting() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_leave_interact() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_move_cursor(rows: i32, columns: i32) -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_search_matches() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_search_next(delta: i32) -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_search_position() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_selected_text() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_shift_columns(delta: i32) -> CommandCall;
+
+    /// Return the command spec for this command.
+    pub fn spec_clear_search() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_interact() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_interacting() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_leave_interact() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_move_cursor() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_search_matches() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_search_next() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_search_position() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_selected_text() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_shift_columns() -> &'static CommandSpec;
+}
+
+impl TableReader {
+    /// Remove the search and its highlights.
+    pub fn clear_search(&mut self, _ctx: &mut dyn Context);
+
+    /// Return the current search match.
+    pub fn current_match(&self) -> Option<&CellRange>;
+
+    /// Return the selected cell, by body row and data column.
+    pub fn cursor(&self) -> Option<(usize, usize)>;
+
+    /// Return whether a view `width` cells wide cuts columns at its right
+    /// margin, so that a shift right shows another column.
+    #[must_use]
+    pub fn cuts_columns(&self, width: u32) -> bool;
+
+    /// Return the table shown.
+    pub fn data(&self) -> &Arc<TableData>;
+
+    /// Return the first column shown.
+    pub fn first_column(&self) -> usize;
+
+    /// Select a cell, so the navigation intents move the selection instead
+    /// of the rows. The selection starts at the current search match's cell
+    /// when it shows in the rows, and otherwise at the first cell in view. A
+    /// table with no rows has no cell to select.
+    pub fn interact(&mut self, ctx: &mut dyn Context);
+
+    /// Return whether the reader selects a cell.
+    pub fn interacting(&self) -> bool;
+
+    /// Stop selecting a cell, so the navigation intents move the rows again.
+    pub fn leave_interact(&mut self, _ctx: &mut dyn Context);
+
+    /// Move the selected cell `rows` rows down and `columns` columns right,
+    /// within the table.
+    /// @param rows Rows to move; negative values move up.
+    /// @param columns Columns to move; negative values move left.
+    pub fn move_cursor(&mut self, ctx: &mut dyn Context, rows: i32, columns: i32);
+
+    /// Move by `nav`, as the reader's navigation intents do: the selected
+    /// cell while the reader selects one, and otherwise the rows, or the
+    /// columns sideways.
+    pub fn navigate(&mut self, ctx: &mut dyn Context, nav: NavIntent);
+
+    /// Construct a reader of `data`.
+    pub fn new(data: Arc<TableData>) -> Self;
+
+    /// Highlight `matches`, which arrive as for [`Self::set_matches`],
+    /// without moving the view, as when the table reloads beneath a held
+    /// search. The first match at or after `current`, the match that was
+    /// current before, becomes current, or the first match when none
+    /// follows; with no `current`, no match is.
+    pub fn restore_matches(&mut self, matches: Vec<CellRange>, current: Option<&CellRange>);
+
+    /// Scroll the rows by `op`. A page is the height of the rows that show
+    /// beneath the pinned label and header, less one row.
+    pub fn scroll(&mut self, ctx: &mut dyn Context, op: ScrollOp) -> ChangeOutcome;
+
+    /// Return the number of search matches.
+    pub fn search_matches(&self) -> usize;
+
+    /// Make another search match current and reveal it. While the reader
+    /// selects a cell, a match in the rows selects its cell.
+    /// @param delta Matches to move; negative values move backward.
+    pub fn search_next(&mut self, ctx: &mut dyn Context, delta: i32);
+
+    /// Return the one-based position of the current search match.
+    /// @return The position, or 0 when there is no current match.
+    pub fn search_position(&self) -> usize;
+
+    /// Return the text of the selected cell.
+    pub fn selected_text(&self) -> Option<String>;
+
+    /// Select `cell`, by body row and data column, within the table, or stop
+    /// selecting with `None`. Nothing scrolls, as when a host restores the
+    /// selection of a reloaded table.
+    pub fn set_cursor(&mut self, cell: Option<(usize, usize)>);
+
+    /// Show `data` from its first column, dropping the search matches and
+    /// the selected cell, which address the table they were found in. The
+    /// scroll offset stays, so a host that shows a new table scrolls to its
+    /// top.
+    pub fn set_data(&mut self, data: Arc<TableData>);
+
+    /// Show the columns from `first`, within the table.
+    pub fn set_first_column(&mut self, first: usize);
+
+    /// Highlight `matches`, which arrive in reading order: header cells
+    /// first, then each row's cells from left to right. The first match at
+    /// or below the top of the rows becomes current, and the reader reveals
+    /// it.
+    pub fn set_matches(&mut self, ctx: &mut dyn Context, matches: Vec<CellRange>);
+
+    /// Show the columns from `delta` columns past the first one shown,
+    /// within the table.
+    /// @param delta Columns to move; negative values move left.
+    pub fn shift_columns(&mut self, ctx: &mut dyn Context, delta: i32);
+}
+
+impl CommandNode for TableReader {}
+
+impl Register for TableReader {}
+
+impl Widget for TableReader {}
+
+impl !Sync for TableReader {}
+
+/// A reusable read-only spreadsheet surface. Its body owns both runtime scroll
+/// offsets. Header, gutter, and tracks stay outside that body's canvas.
+pub struct TableView {/* private fields */}
+
+impl TableView {
+    /// Build a positional call with typed user arguments.
+    pub fn call_activate() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_clear_selection() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_coordinate_prompt() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_copy_all() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_copy_cell() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_copy_rows(include_header: bool) -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_copy_selection(include_header: bool) -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_cursor_position() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_goto(row: usize, column: usize) -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_move_cursor(rows: i32, columns: i32, extend: bool) -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_select_all() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_select_column() -> CommandCall;
+
+    /// Build a positional call with typed user arguments.
+    pub fn call_select_row() -> CommandCall;
+
+    /// Return the command spec for this command.
+    pub fn spec_activate() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_clear_selection() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_coordinate_prompt() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_copy_all() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_copy_cell() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_copy_rows() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_copy_selection() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_cursor_position() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_goto() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_move_cursor() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_select_all() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_select_column() -> &'static CommandSpec;
+
+    /// Return the command spec for this command.
+    pub fn spec_select_row() -> &'static CommandSpec;
+}
+
+impl TableView {
+    /// Emit one activation carrying the displayed revision and stable keys.
+    pub fn activate(&mut self, _ctx: &mut dyn Context) -> canopy::error::Result<()>;
+
+    /// Clear explicit membership.
+    pub fn clear_selection(&mut self, _ctx: &mut dyn Context) -> canopy::error::Result<()>;
+
+    /// Start a one-based `row,column` coordinate prompt.
+    pub fn coordinate_prompt(&mut self, _ctx: &mut dyn Context) -> canopy::error::Result<()>;
+
+    /// Copy all labels and body rows as exact TSV.
+    pub fn copy_all(&mut self, _ctx: &mut dyn Context) -> canopy::error::Result<()>;
+
+    /// Copy the full current value, with no TSV framing.
+    pub fn copy_cell(&mut self, _ctx: &mut dyn Context) -> canopy::error::Result<()>;
+
+    /// Copy selected rows, or the cursor row, across every column.
+    pub fn copy_rows(
+        &mut self,
+        _ctx: &mut dyn Context,
+        include_header: bool,
+    ) -> canopy::error::Result<()>;
+
+    /// Copy selected body fields as exact TSV.
+    pub fn copy_selection(
+        &mut self,
+        _ctx: &mut dyn Context,
+        include_header: bool,
+    ) -> canopy::error::Result<()>;
+
+    /// Current stable cell keys, or no cursor for an empty axis.
+    pub fn cursor(&self) -> Option<CellKey>;
+
+    /// Indexed cursor position, useful for bounded status reporting.
+    pub fn cursor_index(&self) -> Option<(usize, usize)>;
+
+    /// Return the cursor's one-based coordinates, for automation.
+    /// @return "row,column", or "" when the table is empty.
+    #[must_use]
+    pub fn cursor_position(&self) -> String;
+
+    /// Jump to one-based coordinates. Coordinates beyond the data clamp.
+    pub fn goto(
+        &mut self,
+        ctx: &mut dyn Context,
+        row: usize,
+        column: usize,
+    ) -> canopy::error::Result<()>;
+
+    /// Mounted body node that receives focus and owns both scroll offsets.
+    pub fn initial_focus(&self) -> Option<NodeId>;
+
+    /// Move by cells, clamping at every edge. Empty data consumes a no-op.
+    pub fn move_cursor(
+        &mut self,
+        ctx: &mut dyn Context,
+        rows: i32,
+        columns: i32,
+        extend: bool,
+    ) -> canopy::error::Result<()>;
+
+    /// Construct a view around one atomic prepared publication.
+    pub fn new(table: Arc<PreparedTable>, options: TableViewOptions) -> Self;
+
+    /// Work performed by the most recent body paint, independent of dataset
+    /// size.
+    pub fn paint_stats(&self) -> TablePaintStats;
+
+    /// Pending host event count and aggregate text/key bytes.
+    pub fn pending_events(&self) -> (usize, usize);
+
+    /// Display one coherent snapshot. Older revisions of the same dataset
+    /// reject without changing data, geometry, cursor, selection, or
+    /// offsets.
+    pub fn publish(
+        &mut self,
+        ctx: &mut dyn Context,
+        table: Arc<PreparedTable>,
+    ) -> canopy::error::Result<()>;
+
+    /// Return whether the row-number gutter shows.
+    pub fn row_numbers(&self) -> bool;
+
+    /// Select all axis keys without allocating a record for each cell.
+    pub fn select_all(&mut self, _ctx: &mut dyn Context) -> canopy::error::Result<()>;
+
+    /// Select the current column across all rows.
+    pub fn select_column(&mut self, _ctx: &mut dyn Context) -> canopy::error::Result<()>;
+
+    /// Select the current row across all columns.
+    pub fn select_row(&mut self, _ctx: &mut dyn Context) -> canopy::error::Result<()>;
+
+    /// Explicit selection membership, independent of cursor and clipping.
+    pub fn selection(&self) -> &TableSelection;
+
+    /// Enable copy admission when the host provides a clipboard or copy sink.
+    pub fn set_copy_enabled(&mut self, enabled: bool);
+
+    /// Set the host's maximum complete copy payload size in UTF-8 bytes.
+    pub fn set_copy_limit(&mut self, bytes: usize);
+
+    /// Move to an existing keyed cell and reveal it.
+    pub fn set_cursor(
+        &mut self,
+        ctx: &mut dyn Context,
+        cell: &CellKey,
+    ) -> canopy::error::Result<()>;
+
+    /// Wake an owner whenever a complete host event enters the queue.
+    pub fn set_event_wake(&mut self, wake: NodeWakeHandle);
+
+    /// Paint `overlay` over the table's own styles, such as the matches of a
+    /// search. Its marks address rows of the current publication, so a
+    /// publication drops them.
+    pub fn set_overlay(&mut self, overlay: TableOverlay);
+
+    /// Show or hide the fixed row-number gutter.
+    pub fn set_row_numbers(&mut self, show: bool);
+
+    /// Displayed geometry and data.
+    pub fn table(&self) -> &Arc<PreparedTable>;
+
+    /// Drain at most `limit` pending host actions.
+    pub fn take_events(&mut self, limit: usize) -> Vec<TableEvent>;
+}
+
+impl CommandNode for TableView {}
+
+impl Register for TableView {}
+
+impl Widget for TableView {}
+
+impl !Send for TableView {}
+impl !Sync for TableView {}
 
 /// A row of tabs over a set of pages, one page visible at a time.
 ///
@@ -2657,6 +4307,8 @@ impl Tabs {
 
 impl CommandNode for Tabs {}
 
+impl Register for Tabs {}
+
 impl Widget for Tabs {}
 
 /// How the tab bar draws.
@@ -2675,6 +4327,29 @@ impl TabsLook {
     pub const fn rows(self) -> u32;
 }
 
+/// Terminal widget backed by `itty`.
+pub struct Terminal {/* private fields */}
+
+impl Terminal {
+    /// Return whether the terminal's process has exited.
+    ///
+    /// A terminal without a session, before it mounts, reports false.
+    pub fn exited(&self) -> bool;
+
+    /// Construct a new terminal widget with the provided configuration.
+    pub fn new(config: TerminalConfig) -> Self;
+
+    /// Return whether a program other than the terminal's own process runs
+    /// in its foreground, as when a shell runs a command. A shell at its
+    /// prompt, a process that has exited, and a terminal without a session
+    /// report false.
+    pub fn runs_program(&self) -> bool;
+}
+
+impl Widget for Terminal {}
+
+impl !Sync for Terminal {}
+
 /// Multiline text widget with wrapping and scrolling.
 pub struct Text {/* private fields */}
 
@@ -2682,12 +4357,25 @@ impl Text {
     /// Construct a text widget with raw content.
     pub fn new(raw: impl Into<String>) -> Self;
 
+    /// Replace the style of the text.
+    pub fn set_style(&mut self, style: impl Into<String>);
+
     /// Replace the raw text content.
     pub fn set_text(&mut self, raw: impl Into<String>);
+
+    /// Replace the fixed width for wrapping.
+    pub fn set_wrap_width(&mut self, width: u32);
 
     /// Configure the canvas width behavior.
     #[must_use]
     pub fn with_canvas_width(self, width: CanvasWidth) -> Self;
+
+    /// Measure as wide as the widest wrapped line, not as the width offered.
+    ///
+    /// The text then wraps at the narrower of its view and its wrap width, so
+    /// a short text takes a narrow view.
+    #[must_use]
+    pub fn with_fit(self, fit: bool) -> Self;
 
     /// Take focus, so the navigation intents scroll this text.
     #[must_use]
@@ -2705,18 +4393,32 @@ impl Text {
     #[must_use]
     pub fn with_tab_stop(self, tab_stop: usize) -> Self;
 
+    /// Wrap the text as `options` say, in place of `textwrap`'s defaults.
+    #[must_use]
+    pub fn with_wrap_options(self, options: WrapOptions) -> Self;
+
     /// Add a fixed width for wrapping.
     #[must_use]
     pub fn with_wrap_width(self, width: u32) -> Self;
 }
-
-impl CommandNode for Text {}
 
 impl Selectable for Text {}
 
 impl Widget for Text {}
 
 impl !Sync for Text {}
+
+/// How a question shows: plain, or as a failure, with the frame and the title
+/// in the error color.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Tone {
+    /// The plain dialog.
+    #[default]
+    Plain,
+    /// A failure: the dialog pushes the `error` layer, and the theme draws its
+    /// frame and title in red.
+    Error,
+}
 
 /// Policy for publishing an input value in semantic snapshots.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -2731,12 +4433,54 @@ pub enum ValueExposure {
     Sensitive,
 }
 
+/// Direction for zoom commands.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ZoomDirection {
+    /// Zoom in.
+    In,
+    /// Zoom out.
+    Out,
+}
+
+impl CommandType for ZoomDirection {}
+
+impl FromArgValue for ZoomDirection {}
+
+impl ToArgValue for ZoomDirection {}
+
+/// Match `image` to a box of `size` cells in `tier`, fitted and centred, over
+/// a `ground` that shows through its transparent pixels and around it. Cells
+/// come row by row, as the image view draws them.
+pub fn image_cells(
+    image: &RgbaImage,
+    size: Size,
+    ground: [u8; 3],
+    tier: Tier,
+) -> Vec<Cell<[u8; 3]>>;
+
+/// Return whether `path` names an SVG drawing by its extension.
+pub fn is_svg_path(path: &Path) -> bool;
+
+/// Return whether `node` has the keys under `keys`, for a widget that is its
+/// own pane.
+///
+/// For [`PaneKeys::Marked`], the pane that holds `node` is `node` itself or
+/// its ancestor that is a child of a `Columns`. The node has the keys while
+/// those columns mark that pane. A node outside `Columns` has the keys while
+/// focus is within it.
+pub fn pane_has_keys(ctx: &dyn ViewContext, node: NodeId, keys: &PaneKeys) -> bool;
+
+/// Decode the image at `path` as a preview that fits `bounds` pixels, under
+/// the limits of [`DecodedImage::read`] and 1024 pixels an edge, as
+/// [`DecodedImage::scale`] does: a small drawing keeps its own size.
+/// Callers should also bound the encoded file size.
+pub fn read_preview(path: &Path, bounds: Size) -> canopy::error::Result<RgbaImage>;
+
 /// Register [`CLEAR_INTENT`]. Each widget type that accepts the intent calls
 /// this from its `Register` impl; registering it again is harmless.
 pub fn register_clear_intent(setup: &mut Setup) -> canopy::error::Result<()>;
 
 pub mod chart {
-    //! Chart primitives: scales, stacked bars and columns, and a braille canvas.
     //! Chart primitives: value scales, stacked bars and columns drawn to an eighth
     //! of a cell, and a braille dot canvas.
     //!
@@ -2752,7 +4496,10 @@ pub mod chart {
     //! Cells that no segment fills are blank on the ground: the background of the
     //! empty style path under the current layers. A track instead fills the rest
     //! of a bar with its own color. A gradient paint resolves over the whole bar
-    //! or column, so its color at a cell tells how far along the cell is.
+    //! or column, so its color at a cell tells how far along the cell is. A
+    //! segment that shades by [`Shade::Value`] takes one color instead: the
+    //! gradient's color at the exact end of the segment, so its color tells its
+    //! value finer than a cell, however few cells it covers.
 
     /// The side of its area that a column grows from.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2867,19 +4614,42 @@ pub mod chart {
         pub fn ticks(&self, count: usize) -> Vec<f64>;
     }
 
-    /// One part of a stacked bar or column: a value and the style path whose
-    /// foreground paint colors it.
+    /// One part of a stacked bar or column: a value, the style path whose
+    /// foreground paint colors it, and how that paint colors it.
     #[derive(Clone, Debug, PartialEq)]
     pub struct Segment {
         /// The value of the part. A value that is not above zero draws nothing.
         pub value: f64,
         /// The style path of the part's color.
         pub style: String,
+        /// How the paint colors the part.
+        pub shade: Shade,
     }
 
     impl Segment {
-        /// Returns a segment of `value` in the color of `style`.
+        /// Returns a segment of `value` in the color of `style`, shaded by
+        /// [`Shade::Span`].
         pub fn new(value: f64, style: impl Into<String>) -> Self;
+
+        /// Sets how the paint colors the segment.
+        #[must_use]
+        pub fn with_shade(self, shade: Shade) -> Self;
+    }
+
+    /// How the paint of a segment's style colors the segment.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub enum Shade {
+        /// The paint resolves at the middle of each cell over the whole bar or
+        /// column, so a gradient's color at a cell tells how far along the cell
+        /// is.
+        #[default]
+        Span,
+        /// The segment takes one color: the color of the paint over the whole
+        /// bar or column at the segment's exact end, which
+        /// [`Paint::resolve_within`] resolves. A gradient along the bar then maps
+        /// values to colors finer than a cell: each bar takes the color at its
+        /// tip, so a column of a high value takes the high color from its foot.
+        Value,
     }
 
     /// A change of the segment colors of a column: toward the ground to set it
@@ -2926,7 +4696,6 @@ pub mod chart {
 }
 
 pub mod diff {
-    //! Line diffs of two full texts, and DiffView's supporting types.
     //! Line diffs of two full texts and the rows a diff view shows.
     //!
     //! A [`Diff`](crate::diff::Diff) holds both versions and the changed line
@@ -2991,6 +4760,15 @@ pub mod diff {
         /// scope or texts change.
         #[must_use]
         pub fn rows(&self, scope: Scope) -> Vec<DiffRow>;
+    }
+
+    /// How a diff view arranges the two versions.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum DiffLayout {
+        /// One column: removed lines above added lines.
+        Unified,
+        /// Two columns: the old version left, the new version right.
+        SideBySide,
     }
 
     /// The expensive parts of a diff view, ready to adopt without recomputation.
@@ -3058,14 +4836,49 @@ pub mod diff {
         },
     }
 
-    /// How a diff view arranges the two versions.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub enum Mode {
-        /// One column: removed lines above added lines.
-        Unified,
-        /// Two columns: the old version left, the new version right.
-        SideBySide,
+    /// One diff of a [`DiffView`] that shows several, one after the other, such
+    /// as one file of a change set.
+    ///
+    /// A section shows a diff model, a message, or text. A title names it on a
+    /// line of its own above its rows, which a blank row sets apart from the
+    /// section before.
+    pub struct DiffSection {/* private fields */}
+
+    impl DiffSection {
+        /// Show `message` in place of a diff, such as for a binary file. The
+        /// message wraps to the view width.
+        #[must_use]
+        pub fn message(message: impl Into<String>) -> Self;
+
+        /// Show `model`. Install highlighters with [`Self::with_highlighters`].
+        #[must_use]
+        pub fn new(model: DiffModel) -> Self;
+
+        /// Show `text` in place of a diff, as it is written, such as the
+        /// message of a commit above the diffs of its files. Each of its lines
+        /// starts a row, and wraps to the view width.
+        ///
+        /// A message says why the view shows no diff, and reads as one
+        /// paragraph. Text is content of its own, so it keeps its lines. A
+        /// search does not read it.
+        #[must_use]
+        pub fn text(text: impl Into<String>) -> Self;
+
+        /// Install the highlighters for the old and new sides.
+        #[must_use]
+        pub fn with_highlighters(
+            self,
+            old: Option<Box<dyn Highlighter>>,
+            new: Option<Box<dyn Highlighter>>,
+        ) -> Self;
+
+        /// Name the section with `title`, such as a file's path.
+        #[must_use]
+        pub fn with_title(self, title: impl Into<String>) -> Self;
     }
+
+    impl !Send for DiffSection {}
+    impl !Sync for DiffSection {}
 
     /// How much unchanged text the rows show.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3077,190 +4890,26 @@ pub mod diff {
     }
 }
 
-#[expect(
-    clippy::multiple_inherent_impl,
-    reason = "Editor methods are split by rendering, vi, and prompt concerns."
-)]
 pub mod editor {
-    //! Multiline text editor.
     //! Editor widget and supporting types.
     //!
     //! Editing policy, such as vi modes, search, and selection behavior, belongs on
     //! the editor. Buffer mechanics, such as positions, ranges, and edits, belong
     //! on the shared text buffer.
 
+    /// The style of the ranges that a host marks with [`Editor::set_marks`].
+    pub const MARK_STYLE: &str = "editor/mark";
+
     /// Editing mode for the editor widget.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum EditMode {
         /// Text entry mode with direct insertion.
         Text,
-        /// Vi-style modal editing.
+        /// Vi-style modal editing. Visual mode follows Neovim with its default
+        /// options, and selects as Vim does with 'selection' set to inclusive.
+        /// [`Editor::selection`] gives the selected range.
         Vi,
     }
-
-    /// Editor widget implementation.
-    ///
-    /// An editable editor consumes [`CLEAR_INTENT`]: it clears the field of an
-    /// open search or replace prompt, or else the whole text, as one edit that
-    /// undo reverses. A read-only editor leaves the intent to its ancestors.
-    pub struct Editor {/* private fields */}
-
-    impl Editor {
-        /// Build a positional call with typed user arguments.
-        pub fn call_clear_search() -> CommandCall;
-
-        /// Build a positional call with typed user arguments.
-        pub fn call_insert(text: String) -> CommandCall;
-
-        /// Build a positional call with typed user arguments.
-        pub fn call_move_cursor(dir: FocusDirection) -> CommandCall;
-
-        /// Build a positional call with typed user arguments.
-        pub fn call_redo() -> CommandCall;
-
-        /// Build a positional call with typed user arguments.
-        pub fn call_search(query: String) -> CommandCall;
-
-        /// Build a positional call with typed user arguments.
-        pub fn call_search_matches() -> CommandCall;
-
-        /// Build a positional call with typed user arguments.
-        pub fn call_search_next(delta: i32) -> CommandCall;
-
-        /// Build a positional call with typed user arguments.
-        pub fn call_search_position() -> CommandCall;
-
-        /// Build a positional call with typed user arguments.
-        pub fn call_undo() -> CommandCall;
-
-        /// Return the command spec for this command.
-        pub fn spec_clear_search() -> &'static CommandSpec;
-
-        /// Return the command spec for this command.
-        pub fn spec_insert() -> &'static CommandSpec;
-
-        /// Return the command spec for this command.
-        pub fn spec_move_cursor() -> &'static CommandSpec;
-
-        /// Return the command spec for this command.
-        pub fn spec_redo() -> &'static CommandSpec;
-
-        /// Return the command spec for this command.
-        pub fn spec_search() -> &'static CommandSpec;
-
-        /// Return the command spec for this command.
-        pub fn spec_search_matches() -> &'static CommandSpec;
-
-        /// Return the command spec for this command.
-        pub fn spec_search_next() -> &'static CommandSpec;
-
-        /// Return the command spec for this command.
-        pub fn spec_search_position() -> &'static CommandSpec;
-
-        /// Return the command spec for this command.
-        pub fn spec_undo() -> &'static CommandSpec;
-    }
-
-    impl Editor {
-        /// Remove the search and its highlights.
-        pub fn clear_search(&mut self, _ctx: &mut dyn Context);
-
-        /// Return the current editor configuration.
-        pub fn config(&self) -> &EditorConfig;
-
-        /// Return the cursor position.
-        pub fn cursor(&self) -> TextPosition;
-
-        /// Insert `text` at the cursor, as a paste does. A vi editor takes the
-        /// text only in insert mode, and a read-only editor never takes it.
-        /// @param text Text to insert.
-        pub fn insert(&mut self, ctx: &mut dyn Context, text: String);
-
-        /// Move the cursor.
-        /// @param dir The direction to move the cursor.
-        pub fn move_cursor(&mut self, ctx: &mut dyn Context, dir: FocusDirection);
-
-        /// Return the width that shows every line without wrapping: the widest
-        /// line's display width, with tabs expanded, plus the line-number gutter
-        /// and the caret column of a soft-wrapped editor that accepts focus.
-        ///
-        /// A host that sizes the editor to this width shows the text as one
-        /// unbroken block, such as a column centred in a wider pane.
-        pub fn natural_width(&self) -> u32;
-
-        /// Redo the last undone edit.
-        pub fn redo(&mut self, _ctx: &mut dyn Context);
-
-        /// Search the text and highlight every match.
-        ///
-        /// The first match at or below the top of the view becomes current, and
-        /// the view scrolls to it. A query without uppercase letters ignores ASCII
-        /// case. An empty query clears the search.
-        /// @param query Text to find.
-        pub fn search(&mut self, ctx: &mut dyn Context, query: String);
-
-        /// Return the number of search matches.
-        pub fn search_matches(&self) -> usize;
-
-        /// Make another search match current and scroll to it.
-        /// @param delta Matches to move; negative values move backward.
-        pub fn search_next(&mut self, ctx: &mut dyn Context, delta: i32);
-
-        /// Return the one-based position of the current search match.
-        /// @return The position, or 0 when there is no current match.
-        pub fn search_position(&self) -> usize;
-
-        /// Replace the editor configuration.
-        pub fn set_config(&mut self, config: EditorConfig);
-
-        /// Move the cursor to `position`, and scroll it into view. A position
-        /// past the end of its line or of the text clamps to that end.
-        pub fn set_cursor(&mut self, ctx: &mut dyn Context, position: TextPosition);
-
-        /// Install a syntax highlighter.
-        ///
-        /// Preparation is deferred until the next render, using the latest buffer
-        /// contents. Repeated changes before rendering prepare only the final
-        /// state.
-        pub fn set_highlighter(&mut self, highlighter: Option<Box<dyn Highlighter>>);
-
-        /// Highlight precomputed match ranges.
-        ///
-        /// The first match at or below the top of the view becomes current, and
-        /// the view scrolls to it. Ranges must arrive in ascending order without
-        /// spanning lines. An empty set clears the search. Unlike [`Self::search`],
-        /// the ranges need not come from a literal query, so callers can
-        /// highlight regular-expression matches.
-        pub fn set_matches(&mut self, ctx: &mut dyn Context, matches: Vec<TextRange>);
-
-        /// Replace the buffer contents.
-        pub fn set_text(&mut self, text: impl Into<String>);
-
-        /// Switch a vi editor to `mode`, as its keys would. Leaving insert mode
-        /// records the insert for repetition. A text editor ignores the call.
-        pub fn set_vi_mode(&mut self, mode: ViMode);
-
-        /// Return the buffer contents.
-        pub fn text(&self) -> String;
-
-        /// Undo the last edit.
-        pub fn undo(&mut self, _ctx: &mut dyn Context);
-
-        /// Return the vi mode, or `None` for a text editor.
-        pub fn vi_mode(&self) -> Option<ViMode>;
-
-        /// Construct an editor with a configuration.
-        pub fn with_config(text: impl Into<String>, config: EditorConfig) -> Self;
-    }
-
-    impl CommandNode for Editor {}
-
-    impl Register for Editor {}
-
-    impl Widget for Editor {}
-
-    impl !Send for Editor {}
-    impl !Sync for Editor {}
 
     /// Configuration for the editor widget.
     #[derive(Clone, Debug, Default)]
@@ -3369,17 +5018,58 @@ pub mod editor {
     }
 
     /// Line number rendering mode.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub enum LineNumbers {
         /// Do not render line numbers.
+        #[default]
         None,
         /// Render absolute line numbers.
         Absolute,
-        /// Render relative line numbers (current line stays absolute).
-        Relative,
+    }
+
+    /// Owned text and wrapping prepared before publication to a read-only editor.
+    ///
+    /// Construct this on a worker when scanning or wrapping a large source would
+    /// interrupt interaction. The width includes the line-number gutter.
+    #[derive(Debug)]
+    pub struct PreparedEditorView {/* private fields */}
+
+    impl PreparedEditorView {
+        /// Conservative retained storage estimate, computed during preparation.
+        /// Includes rope text/tree storage, wrapping, and the mounted Editor value.
+        pub fn derived_bytes(&self) -> usize;
+    }
+
+    /// A text selection expressed as an anchor and head position.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct Selection {/* private fields */}
+
+    impl Selection {
+        /// Return the anchor position.
+        pub fn anchor(self) -> TextPosition;
+
+        /// Construct a collapsed selection at a position.
+        pub fn caret(position: TextPosition) -> Self;
+
+        /// Return the head position.
+        pub fn head(self) -> TextPosition;
+
+        /// Return true if the selection is empty.
+        pub fn is_empty(self) -> bool;
+
+        /// Construct a selection from anchor and head positions.
+        pub fn new(anchor: TextPosition, head: TextPosition) -> Self;
+
+        /// Return the selection range as a normalized text range.
+        pub fn range(self) -> TextRange;
+
+        /// Update the head position.
+        pub fn set_head(&mut self, head: TextPosition);
     }
 
     /// A position in the text buffer expressed as a logical line and a char index.
+    ///
+    /// Positions order by line, then by column.
     #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
     pub struct TextPosition {
         /// Logical line index (0-based).
@@ -3428,9 +5118,10 @@ pub mod editor {
     /// Visual selection mode.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum VisualMode {
-        /// Character-wise visual mode.
+        /// Character-wise visual mode: the selection holds the characters at
+        /// both ends and every character between them.
         Character,
-        /// Line-wise visual mode.
+        /// Line-wise visual mode: the selection holds whole lines.
         Line,
     }
 
@@ -3444,7 +5135,39 @@ pub mod editor {
         /// at the end of the upper row. An editor that accepts focus keeps the
         /// last column of the view for the caret.
         Soft,
+        /// Soft wrapping as [`WrapMode::Soft`] wraps, but rows break only after
+        /// blanks, as prose readers break them: a hyphen or a slash keeps its
+        /// word whole.
+        Spaces,
     }
+
+    impl WrapMode {
+        /// Return whether rows break at the view width.
+        pub fn wraps(self) -> bool;
+    }
+
+    /// Return the lines of `text` without their breaks, as an editor over `text`
+    /// counts them.
+    ///
+    /// Lines break at LF and at CRLF, so the CR of a CRLF is part of the break
+    /// and a lone CR is text. Text that ends with a break has an empty last
+    /// line, and empty text has one empty line.
+    pub fn lines(text: &str) -> impl Iterator<Item = &str>;
+
+    /// Return the UTF-8 byte offset in `text` of `position`, as an editor over
+    /// `text` counts it, clamped to the text.
+    ///
+    /// A line past the last clamps to the last line, and a column past the end
+    /// of its line clamps to the end of the line, before its break.
+    pub fn offset_of_position(text: &str, position: TextPosition) -> usize;
+
+    /// Return the position of the character of `text` that holds UTF-8 byte
+    /// `offset`, as an editor over `text` counts it.
+    ///
+    /// Lines break at LF and at CRLF, and a column counts chars. An offset past
+    /// the end clamps to the end, and an offset in a line's break, such as the
+    /// LF of a CRLF, clamps to the end of that line.
+    pub fn position_of_offset(text: &str, offset: usize) -> TextPosition;
 }
 
 pub mod font {
@@ -3519,33 +5242,208 @@ pub mod font {
     }
 }
 
-pub mod fuzzy {
-    //! Fuzzy label ranking for lists that jump or filter as the operator types.
-    //! Fuzzy ranking of labels against a typed query.
+pub mod format {
+    //! Formats of values for display: ages, counts, sizes, durations, and paths
+    //! below a home directory.
     //!
-    //! A query matches a label when its characters appear in the label in order,
-    //! ignoring case. Every alignment is scored, so the best label sorts first: a
-    //! match that starts the label or a word scores more, a run of consecutive
-    //! characters more again, and among equal alignments the shorter label wins. A
-    //! list that jumps to what the operator types, or a picker that narrows its
-    //! rows, ranks its labels with [`rank`].
+    //! Each function is pure and holds no widget state. A month is 30 days and a
+    //! year is 365 days.
+
+    /// How an age reads. Each field is public, so a host builds the form it
+    /// needs.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct AgeFormat {
+        /// Unit names.
+        pub units: AgeUnits,
+        /// Show seconds below one minute, such as `45s`. Else an age below one
+        /// minute is `now`.
+        pub seconds: bool,
+        /// Use weeks between one week and one month. Only `Long` units have
+        /// weeks.
+        pub weeks: bool,
+        /// Text for an age below one minute when `seconds` is off.
+        pub now: &'static str,
+        /// Text after every age that is not `now`, such as ` ago`.
+        pub suffix: &'static str,
+    }
+
+    impl AgeFormat {
+        /// `now`, `5m`, `3h`, `2d`, `4mo`, `1y`: the ages of file listings.
+        pub const COMPACT: Self = _;
+        /// `just now`, `12 min ago`, `1 hour ago`, `2 weeks ago`: ages in prose.
+        pub const PROSE: Self = _;
+        /// `59s`, `1m`, `1h`, `1d`, `4mo`: the ages of the notice log.
+        pub const SECONDS: Self = _;
+        /// Format `age`.
+        #[must_use]
+        pub fn format(&self, age: Duration) -> String;
+
+        /// Return the time until the text of `age` changes, so a view repaints
+        /// only then.
+        #[must_use]
+        pub fn next_change(&self, age: Duration) -> Duration;
+
+        /// Return this form with `suffix`, such as
+        /// `AgeFormat::COMPACT.with_suffix(" ago")`.
+        #[must_use]
+        pub const fn with_suffix(self, suffix: &'static str) -> Self;
+    }
+
+    /// Unit names of an age.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum AgeUnits {
+        /// `45s`, `5m`, `3h`, `2d`, `4mo`, `1y`.
+        Short,
+        /// `45 seconds`, `12 min`, `1 hour`, `3 days`, `2 weeks`, `4 months`,
+        /// `1 year`. Every unit except `min` takes a plural `s`.
+        Long,
+    }
+
+    /// A home directory, for showing paths below it with `~`.
+    ///
+    /// A home matches both its path as given and its canonical form, so a path
+    /// through a symbolic link to the home shows with `~` too.
+    #[derive(Clone, Debug)]
+    pub struct Home {/* private fields */}
+
+    impl Home {
+        /// The home of the `HOME` variable, or a home that matches nothing.
+        #[must_use]
+        pub fn from_env() -> Self;
+
+        /// Use `path` as the home. It resolves the canonical form once, here. A
+        /// relative path, or `/`, gives a home that matches nothing.
+        pub fn new(path: impl Into<PathBuf>) -> Self;
+
+        /// Return `path` with the home as `~`, such as `~/src/fh`.
+        #[must_use]
+        pub fn path(&self, path: &Path) -> String;
+
+        /// Return `text` with each path below the home shown with `~`, at path
+        /// boundaries only.
+        ///
+        /// A path of the home starts at the start of the text or after a
+        /// character that ends a path, and it continues with `/` or ends. ANSI
+        /// control sequences, as in colored command-line output, count as no
+        /// characters and stay in the text.
+        #[must_use]
+        pub fn text(&self, text: &str) -> String;
+    }
+
+    /// Return a size in units of 1024, with one decimal below ten: `812`, `3.4k`,
+    /// `12k`, `1.0m`, `2.0g`. The text never exceeds five columns.
+    #[must_use]
+    pub fn bytes(n: u64) -> String;
+
+    /// Return a count with three significant digits, in units of 1000: `987`,
+    /// `1.23k`, `12.3k`, `123k`, `1.00M`.
+    #[must_use]
+    pub fn count(n: u64) -> String;
+
+    /// Return a duration in its largest units: `850 ms`, `7.2 s`, `48 s`,
+    /// `1 min 42 s`, `1 h 12 min`.
+    #[must_use]
+    pub fn duration(d: Duration) -> String;
+
+    /// Return every digit of `n`, in groups of three: `3,084,112`.
+    #[must_use]
+    pub fn grouped(n: u64) -> String;
+}
+
+pub mod fuzzy {
+    //! Fuzzy ranking of text against a typed query.
+    //!
+    //! Scoring is `nucleo-matcher`'s, which applies fzf's algorithm: a match that
+    //! starts a word, and runs of consecutive characters, rank highest. The query
+    //! follows fzf's syntax: spaces separate terms that must all match, and `^`,
+    //! `$`, `'`, and `!` anchor, quote, or negate a term. [`Case`] says how case
+    //! matches, and [`Haystack`] whether the text is a path.
+    //!
+    //! A [`Pattern`] is a compiled query, and a [`Scorer`] holds the scratch space
+    //! that scoring reuses. A list that jumps to what the operator types ranks its
+    //! labels with [`rank`]. [`paint_matched`] draws matched text with the
+    //! graphemes that the match used picked out.
+
+    /// How a query matches case.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub enum Case {
+        /// Case never matters.
+        #[default]
+        Ignore,
+        /// A term with an uppercase letter matches case, and other terms ignore
+        /// it.
+        Smart,
+    }
+
+    /// What a haystack holds.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub enum Haystack {
+        /// Plain text.
+        #[default]
+        Text,
+        /// Paths, which take bonuses for matches that start a path segment.
+        Paths,
+    }
+
+    /// A compiled query.
+    #[derive(Clone, Debug)]
+    pub struct Pattern {/* private fields */}
+
+    impl Pattern {
+        /// Return whether the query has no terms, so every text matches it.
+        pub fn is_empty(&self) -> bool;
+
+        /// Compile `query`, matching case as `case` says.
+        pub fn new(query: &str, case: Case) -> Self;
+    }
+
+    /// The matcher and the scratch space that scoring reuses.
+    pub struct Scorer {/* private fields */}
+
+    impl Scorer {
+        /// Construct a scorer for haystacks of `kind`.
+        pub fn new(kind: Haystack) -> Self;
+
+        /// Return the sorted, distinct grapheme positions in `text` that a match
+        /// of `pattern` used, or none when it does not match.
+        ///
+        /// Positions cost more than a score, so a caller asks for them only for
+        /// the rows it shows.
+        pub fn positions(&mut self, pattern: &Pattern, text: &str) -> Vec<u32>;
+
+        /// Score `text` against `pattern`, or return `None` when it does not
+        /// match. An empty pattern matches every text. The score's scale means
+        /// nothing on its own: a higher score is a better match.
+        pub fn score(&mut self, pattern: &Pattern, text: &str) -> Option<u32>;
+    }
+
+    /// Draw `text` in `style` from `at`, within `width` cells, with the graphemes
+    /// that a match used in the foreground and attributes of `match_style`.
+    ///
+    /// `first` is the position of the first grapheme of `text` in the haystack
+    /// the match ran over, so a caller that cuts or wraps the haystack draws each
+    /// run with its own offset. `positions` is sorted, as [`Scorer::positions`]
+    /// returns it. The matched graphemes keep the ground of `style`, so a row
+    /// that a selection paints stays one band.
+    pub fn paint_matched(
+        render: &mut Render<'_>,
+        at: Point,
+        width: u32,
+        text: &str,
+        first: u32,
+        positions: &[u32],
+        style: &str,
+        match_style: &str,
+    ) -> canopy::error::Result<()>;
 
     /// Return the indexes of the labels that match `query`, best first.
     ///
-    /// An empty query returns every index in order. Equally scoring labels sort
-    /// shortest first, then keep their original order.
+    /// Case never matters. An empty query returns every index in order. Equally
+    /// scoring labels sort shortest first, then keep their original order.
     pub fn rank<'a>(query: &str, labels: impl IntoIterator<Item = &'a str>) -> Vec<usize>;
-
-    /// Score `label` against `query`, ignoring case, or return `None` when the
-    /// query is no ordered subsequence of the label. An empty query scores zero.
-    ///
-    /// This is the alignment score. [`rank`] also prefers shorter labels when
-    /// alignments score equally. The score's scale means nothing on its own.
-    pub fn score(query: &str, label: &str) -> Option<i32>;
 }
 
 pub mod highlight {
-    //! Syntax highlighting shared by the Editor and DiffView.
     //! Syntax highlighting helpers.
     //!
     //! [`Highlighter`](crate::highlight::Highlighter) and
@@ -3574,10 +5472,13 @@ pub mod highlight {
         /// Return highlight spans for a line of text.
         fn highlight_line(&self, line: usize, text: &str) -> Vec<HighlightSpan>;
 
-        /// Adopt `text` as the source being highlighted, discarding earlier state.
+        /// Adopt `text` as the source being highlighted, replacing the previous
+        /// source.
         ///
         /// Highlighters that carry parser state between lines need the whole
-        /// source. The default implementation ignores it.
+        /// source. They can keep the state of the lines that did not change, so
+        /// an edit costs the lines after it. The default implementation ignores
+        /// the source.
         /// The editor calls this during rendering, before requesting spans, when
         /// its source or highlighter has changed.
         fn prepare(&self, text: &str) {}
@@ -3588,7 +5489,7 @@ pub mod highlight {
     /// A syntax parses only against its own set, so the two travel together.
     /// Most syntaxes come from the extended set of about 220 languages, and
     /// Luau from a set of its own.
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct Grammar {/* private fields */}
 
     impl Grammar {
@@ -3627,7 +5528,7 @@ pub mod highlight {
     }
 
     /// How a highlight span paints.
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, PartialEq)]
     pub enum SpanStyle {
         /// A style the highlighter chose, as a syntax theme gives it.
         Fixed(Style),
@@ -3640,8 +5541,9 @@ pub mod highlight {
     /// A syntect-backed highlighter.
     ///
     /// Language detection uses the file name or extension, then the first
-    /// source line. Parser state is retained for at most 4,000 lines; later
-    /// lines highlight independently.
+    /// source line. Parser state is retained for at most 4,000 lines or
+    /// 512 KiB; later lines highlight independently. A source with a line
+    /// longer than 4 KiB, such as a minified bundle, shows as plain text.
     #[derive(Debug)]
     pub struct SyntectHighlighter {/* private fields */}
 
@@ -3657,6 +5559,9 @@ pub mod highlight {
         /// Select the syntax for `extension`, discarding any prepared source.
         pub fn set_extension(&self, extension: &str);
 
+        /// Install `grammar` and drop state built with the previous one.
+        pub fn set_grammar(&self, grammar: Grammar);
+
         /// Select the syntax for `path`, discarding any prepared source.
         ///
         /// A file name is tried first, so `Makefile` and `Dockerfile` resolve,
@@ -3667,6 +5572,14 @@ pub mod highlight {
         #[must_use]
         pub fn syntax_name(&self) -> String;
 
+        /// Prepare borrowed semantic style paths using the built-in Canopy
+        /// classifier. Colors resolve through `style_rules` when
+        /// painted; bold, italic, and underline survive without
+        /// reparsing on theme changes. A later `with_theme` call
+        /// restores fixed named-theme colors.
+        #[must_use]
+        pub fn with_palette_roles(self) -> Self;
+
         /// Use the named theme, falling back to [`DEFAULT_THEME`].
         #[must_use]
         pub fn with_theme(self, name: impl AsRef<str>) -> Self;
@@ -3676,6 +5589,10 @@ pub mod highlight {
 
     impl !Send for SyntectHighlighter {}
     impl !Sync for SyntectHighlighter {}
+
+    /// Install palette-aware syntax roles. Register with `Setup::widget_styles` so
+    /// already prepared spans follow theme switches without syntax work.
+    pub fn style_rules(palette: &Palette, rules: StyleRules<'_>);
 }
 
 pub mod list {
@@ -3688,8 +5605,97 @@ pub mod list {
     impl ToArgValue for AutoKey {}
 }
 
+pub mod menu {
+    //! A menu of keyed rows, chosen with the keyboard.
+    //!
+    //! Each row names one action: its key, a label, and a value at the right,
+    //! such as a setting's current state. In a selectable menu, the arrows, `j`
+    //! and `k`, the page keys, and Home and End move the selection, Enter or Space
+    //! activates the selected row, a row's key activates that row, and Esc or `q`
+    //! closes.
+    //! A menu without selection only lists its rows, as the menu of a transient
+    //! mode does while the mode waits for its key.
+    //!
+    //! [`Menu`](crate::Menu) is the modal: it centres a titled frame over
+    //! whatever it covers and holds a [`MenuList`](crate::MenuList) of rows. A
+    //! host opens it with Canopy's modal, as it opens a
+    //! [`Picker`](crate::Picker). A panel that keeps rows of its own, such as an
+    //! options panel with levels and inline edits, draws them with
+    //! [`render_row`] and the same styles, so every menu reads the same.
+    //!
+    //! The rows draw under the `menu` style layer: `row`, `row/key`,
+    //! `row/value`, `row/muted`, `row/mark`, `selection`, and `edit`.
+    //! [`style_rules`] derives them from the palette.
+
+    /// The columns that every row of one menu shares.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct RowLayout {
+        /// Columns before the label: the widest key and a blank.
+        pub key_columns: u32,
+        /// Whether the rows keep a mark gutter at the right.
+        pub marks: bool,
+    }
+
+    impl RowLayout {
+        /// Return the layout that fits `rows`: a key column as wide as the widest
+        /// key, and a mark gutter if any row has a mark.
+        pub fn fit<'a>(rows: impl IntoIterator<Item = &'a MenuRow>) -> Self;
+    }
+
+    /// Draw `row` in `area`, one line in `layout`, under the `menu` style layer.
+    ///
+    /// `selected` draws the row selected. `edit`, if given, replaces the value
+    /// with the text being typed and a cursor. The mark gutter stays outside the
+    /// selection, so a mark keeps its colour on a selected row.
+    pub fn render_row(
+        render: &mut Render<'_>,
+        area: Rect,
+        row: &MenuRow,
+        layout: RowLayout,
+        selected: bool,
+        edit: Option<&str>,
+    ) -> canopy::error::Result<()>;
+
+    /// Install the styles of the `menu` layer, from the palette.
+    pub fn style_rules(palette: &Palette, rules: StyleRules<'_>);
+}
+
+pub mod mosaic {
+    //! Block mosaics: the symbols that image views, font banners, and big text
+    //! draw with, from `canopy-mosaic`.
+    //!
+    //! Each of those widgets takes its tier from the terminal's glyphs, as the
+    //! application set them, unless the widget has a tier of its own. A gym
+    //! sets one to compare tiers side by side.
+
+    pub use canopy_mosaic::{Cell, Family, Tier};
+    /// Step a widget's own tier: from following the terminal's glyphs, through
+    /// each tier from half blocks to the full tier, and back. A gym toggles
+    /// with it to compare tiers.
+    pub fn cycle(tier: Option<Tier>) -> Option<Tier>;
+
+    /// The name of a widget's own tier, or `terminal` when it follows the
+    /// terminal's glyphs.
+    pub fn label(tier: Option<Tier>) -> &'static str;
+
+    /// Paint one mosaic cell: `ch` at `at`, drawn in `fg` over `bg`.
+    ///
+    /// Each color passes through the effect stack of `render`, resolved at `at`
+    /// within `bounds`, so an effect that dims a view dims its mosaic too.
+    pub fn put_cell(
+        render: &mut Render<'_>,
+        bounds: Rect,
+        at: Point,
+        fg: [u8; 3],
+        bg: [u8; 3],
+        ch: char,
+    ) -> canopy::error::Result<()>;
+
+    /// The richest tier that the terminal's glyphs allow.
+    pub fn tier_for(glyphs: Glyphs) -> Tier;
+}
+
 pub mod paged {
-    //! Provider-ordered paging and selection state for custom list renderers.
     //! Bounded, provider-ordered list state without I/O or a rendering runtime.
     //!
     //! A provider executes requests from [`Paged::take_request`] and returns a page
@@ -3735,7 +5741,7 @@ pub mod paged {
     }
 
     /// A reply violated the bounded, unique-key page contract.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Display, Eq, PartialEq, std::error::Error)]
     pub enum PageError {
         /// A page contained more items than its request permitted.
         TooLarge,
@@ -3792,6 +5798,11 @@ pub mod paged {
         /// Capacity and page size must be positive, and page size must fit
         /// capacity. The key function must return a stable identity for each
         /// provider item.
+        ///
+        /// # Panics
+        ///
+        /// Panics when `page_size` is zero or larger than `capacity`, or when
+        /// the process has made `u64::MAX` controllers.
         pub fn new(
             capacity: usize,
             page_size: usize,
@@ -3922,19 +5933,26 @@ pub mod paged {
 }
 
 pub mod regex_search {
-    //! Regular expressions that match as ripgrep does, and their ranges in text.
     //! Regular expressions that match text as ripgrep does, and the ranges that
     //! they highlight.
     //!
     //! An application that searches files or documents with a typed expression,
-    //! and then highlights what it found in an [`Editor`](crate::editor::Editor)
+    //! and then highlights what it found in an [`Editor`](crate::Editor)
     //! or a [`DiffView`](crate::DiffView), compiles the expression once with
     //! [`smart_matcher`]. The same matcher can drive `grep-searcher` over files,
     //! so a result list and the text that shows a result match alike.
     //! [`match_ranges`] turns its matches in shown text into the ranges that
-    //! [`Editor::set_matches`](crate::editor::Editor::set_matches) takes.
+    //! [`Editor::set_matches`](crate::Editor::set_matches) takes.
 
     pub use grep_regex::{Error, RegexMatcher};
+    /// Return the matches of `matcher` in the cells of `data`, in reading order:
+    /// the header's cells, then each row's, from left to right.
+    ///
+    /// A value matches one line at a time, as text does, and empty matches are
+    /// skipped. Each match names its cell and its bytes in the cell's value, as
+    /// a [`TableReader`](crate::TableReader) takes them.
+    pub fn cell_matches(matcher: &RegexMatcher, data: &TableData) -> Vec<CellRange>;
+
     /// Return the ranges of the matches of `matcher` in `text`, one line at a
     /// time.
     ///
@@ -3950,52 +5968,6 @@ pub mod regex_search {
     /// does. Only literal letters count, so an escape such as `\S` leaves a
     /// lowercase expression ignoring case.
     pub fn smart_matcher(pattern: &str) -> Result<RegexMatcher, Error>;
-}
-
-pub mod screenshot {
-    //! Frames drawn as images.
-    //! A [`Screenshot`] draws a [`ScreenCapture`] in a monospace font, one cell
-    //! to each grid square. Box drawing, block elements, braille, and triangles
-    //! are drawn from geometry, as terminals draw them, so that lines join across
-    //! cells and shapes fill their cells exactly.
-
-    /// One drawn frame.
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct Png {
-        /// The PNG file.
-        pub data: Vec<u8>,
-        /// Width in pixels.
-        pub width: u32,
-        /// Height in pixels.
-        pub height: u32,
-        /// Characters that the font lacks, which show as boxes.
-        pub missing: Vec<char>,
-    }
-
-    /// Draws frames as PNG images, in JetBrains Mono.
-    ///
-    /// Bold and italic text take the faces of their own. A character that the
-    /// font lacks shows as a box.
-    pub struct Screenshot {/* private fields */}
-
-    impl Screenshot {
-        /// Create a screenshot renderer.
-        pub fn new(options: ScreenshotOptions) -> canopy::error::Result<Self>;
-
-        /// Draw a capture as a PNG image. A capture whose image would exceed
-        /// 64 megapixels fails.
-        pub fn png(&mut self, capture: &ScreenCapture) -> canopy::error::Result<Png>;
-    }
-
-    /// How a screenshot draws a frame.
-    #[derive(Clone, Copy, Debug, Default, PartialEq)]
-    pub struct ScreenshotOptions {
-        /// Font size in pixels, before the scale.
-        pub font_size: f32,
-        /// Image pixels for each pixel of the font size. A scale of 2 suits a
-        /// high density display.
-        pub scale: f32,
-    }
 }
 
 pub mod scrollbar {
@@ -4028,6 +6000,15 @@ pub mod scrollbar {
     pub struct Scrollbar {/* private fields */}
 
     impl Scrollbar {
+        /// End a drag at once, without releasing mouse capture. Return whether a
+        /// drag ended: one that holds the thumb, or one that rendering found
+        /// orphaned, whose capture is still held.
+        ///
+        /// An owner that ends its pointer gesture, as on Esc, calls this and
+        /// releases its capture itself when a drag ended, so that the scrollbar
+        /// is idle before the next render or event.
+        pub fn cancel_drag(&mut self) -> bool;
+
         /// Handle a mouse event for the scrollbars drawn in `tracks`.
         ///
         /// `tracks` holds the tracks resolved for this event, as passed to
@@ -4043,6 +6024,9 @@ pub mod scrollbar {
 
         /// Construct a horizontal scrollbar whose thumb uses `style` and `glyph`.
         pub const fn horizontal(style: &'static str, glyph: char) -> Self;
+
+        /// Return whether a drag holds the thumb.
+        pub fn is_dragging(&self) -> bool;
 
         /// Draw the thumb of each track's node.
         ///
@@ -4075,9 +6059,11 @@ pub mod scrollbar {
     /// The glyphs drawn on scrollbar tracks, following the
     /// [`BoxGlyphs`](crate::BoxGlyphs) pattern.
     ///
-    /// Owners draw thumbs with the `thumb_*` glyphs and track backgrounds with
-    /// the `track_*` glyphs. Marks that blend into the track reuse the track
-    /// glyph of their axis and read through color alone.
+    /// Owners draw thumbs with the `thumb_*` glyphs, and vertical track
+    /// backgrounds with `track_vertical`. No widget draws a horizontal track
+    /// glyph: a horizontal thumb rides a border, which draws its own line. Marks
+    /// that blend into a vertical track reuse its glyph and read through color
+    /// alone.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct ScrollbarGlyphs {
         /// Thumb on a vertical track.
@@ -4086,8 +6072,6 @@ pub mod scrollbar {
         pub thumb_horizontal: char,
         /// Background line of a vertical track around the thumb.
         pub track_vertical: char,
-        /// Background line of a horizontal track around the thumb.
-        pub track_horizontal: char,
     }
 
     impl ScrollbarGlyphs {
@@ -4109,27 +6093,526 @@ pub mod scrollbar {
     ) -> canopy::error::Result<Option<ScrollTarget>>;
 }
 
-pub mod terminal {
-    //! Terminal emulation widget.
+pub mod table {
+    //! Immutable keyed table snapshots and their shared, clipped grid renderer.
 
-    /// Terminal widget backed by `itty`.
-    pub struct Terminal {/* private fields */}
-
-    impl Terminal {
-        /// Return whether the terminal's process has exited.
-        ///
-        /// A terminal without a session, before it mounts, reports false.
-        pub fn exited(&self) -> bool;
-
-        /// Construct a new terminal widget with the provided configuration.
-        pub fn new(config: TerminalConfig) -> Self;
+    /// A body cell's stable keys.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct CellKey {
+        /// Row identity.
+        pub row: TableKey,
+        /// Column identity.
+        pub column: TableKey,
     }
 
-    impl CommandNode for Terminal {}
+    /// A role over a cell range, such as a search match.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct CellMark {
+        /// The bytes marked.
+        pub range: CellRange,
+        /// Style role the bytes paint with, in place of the cell's style.
+        pub role: &'static str,
+    }
 
-    impl Widget for Terminal {}
+    /// A half-open UTF-8 byte range of one cell's text, such as a search match.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct CellRange {
+        /// Body row index in the table data, or `None` for the header.
+        pub row: Option<usize>,
+        /// Column index in the table data.
+        pub column: usize,
+        /// Bytes of the full value.
+        pub bytes: Range<usize>,
+    }
 
-    impl !Sync for Terminal {}
+    /// Bounds of a flowed table.
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub struct FlowOptions {
+        /// Total width, separators and any margin mark included.
+        pub width: u32,
+        /// Most lines one value takes; a longer value ends in an ellipsis.
+        pub cell_lines: u32,
+        /// Separator, rule, and substitution glyphs.
+        pub glyphs: TableGlyphs,
+        /// The first column shown. The columns before it are cut at a marked
+        /// left margin.
+        pub first_column: usize,
+    }
+
+    /// A table fitted to a width, with its values wrapped into lines. The flow
+    /// retains exactly the snapshot it laid out.
+    #[derive(Debug)]
+    pub struct FlowTable {/* private fields */}
+
+    impl FlowTable {
+        /// Whether trailing columns are cut at the right margin.
+        pub fn cut(&self) -> bool;
+
+        /// Conservative owned bytes, excluding the shared snapshot.
+        pub fn derived_bytes(&self) -> usize;
+
+        /// Display lines, header and rules included.
+        pub fn height(&self) -> u32;
+
+        /// Name the columns a flow shows when it cuts any, such as `2 of 5
+        /// columns`, or `columns 3–4 of 5` past the first.
+        pub fn label(&self) -> Option<String>;
+
+        /// Paint the lines from `offset.y` into `area`, starting `offset.x`
+        /// cells into the table, with `overlay` over the table's own styles.
+        pub fn paint(
+            &self,
+            render: &mut Render<'_>,
+            area: Rect,
+            offset: Point,
+            overlay: &TableOverlay,
+        ) -> canopy::error::Result<()>;
+
+        /// Fit the header and every body row to `options.width`, keeping the
+        /// leading columns that fit when not all do.
+        pub fn prepare(data: Arc<TableData>, options: FlowOptions) -> canopy::error::Result<Self>;
+
+        /// Return the first display line of a body row, or of the header for
+        /// `None`.
+        pub fn row_line(&self, row: Option<usize>) -> Option<u32>;
+
+        /// Widths of the shown columns.
+        pub fn widths(&self) -> &[u32];
+    }
+
+    /// A pure prepared grid, retaining exactly the snapshot it measured.
+    #[derive(Debug)]
+    pub struct PreparedTable {/* private fields */}
+
+    impl PreparedTable {
+        /// Body rectangle for one indexed cell.
+        pub fn cell_rect(&self, row: usize, column: usize) -> Option<Rect>;
+
+        /// Resolve a canvas column with a binary prefix-sum lookup.
+        pub fn column_at(&self, x: u32) -> Option<usize>;
+
+        /// Snapshot retained by this geometry.
+        pub fn data(&self) -> &Arc<TableData>;
+
+        /// Conservative retained geometry bytes, computed during preparation.
+        /// This excludes the immutable TableData model and its full cell payloads.
+        pub fn derived_bytes(&self) -> usize;
+
+        /// Refit a wrapping layout to `room` cells, separators included.
+        ///
+        /// Columns that `max_width` cut back share any room beyond the prepared
+        /// widths, up to their natural widths, so their values wrap less. In a
+        /// narrower view, wide columns give up room down to a readable floor, so
+        /// their values wrap more; a view too narrow even for the floors keeps
+        /// them and scrolls. No column narrows below its label's widest line, so
+        /// the header takes the same lines at every width. A layout that does
+        /// not wrap returns its own geometry.
+        pub fn fit(&self, room: u32) -> canopy::error::Result<Self>;
+
+        /// Stable key for these layout options and measured widths.
+        pub fn geometry_key(&self) -> u64;
+
+        /// Glyph preset retained by this prepared snapshot.
+        pub fn glyphs(&self) -> TableGlyphs;
+
+        /// Fixed gutter width, excluding the body grid.
+        pub fn gutter_width(&self) -> u32;
+
+        /// Lines the header takes.
+        pub fn header_lines(&self) -> u32;
+
+        /// Hit a grid using the same offsets and decoration widths as paint.
+        pub fn hit_test(&self, area: Rect, window: TableWindow, point: Point) -> Option<TableHit>;
+
+        /// Return the width the table takes when no column wraps: its natural
+        /// column widths and their separators for a wrapping layout, and its
+        /// prepared width otherwise.
+        pub fn natural_width(&self) -> u32;
+
+        /// Paint only the visible row/column window, with `overlay` over the
+        /// table's own styles. No per-cell nodes or hit rectangles exist.
+        pub fn paint(
+            &self,
+            render: &mut Render<'_>,
+            area: Rect,
+            window: TableWindow,
+            cursor: Option<&CellKey>,
+            selection: &TableSelection,
+            overlay: &TableOverlay,
+        ) -> canopy::error::Result<TablePaintStats>;
+
+        /// Bytes inspected for automatic measurement.
+        pub fn sampled_bytes(&self) -> usize;
+
+        /// Total body canvas dimensions, excluding fixed chrome.
+        pub fn size(&self) -> Size;
+
+        /// Serialize selected body cells in current display order, with optional
+        /// labels. The limit applies to UTF-8 output bytes; overflow returns no
+        /// partial payload.
+        pub fn tsv(
+            &self,
+            selection: &TableSelection,
+            include_header: bool,
+            limit: usize,
+        ) -> canopy::error::Result<String>;
+
+        /// Prepared column widths.
+        pub fn widths(&self) -> &[u32];
+
+        /// Return whether values wrap within their columns.
+        pub fn wraps(&self) -> bool;
+    }
+
+    /// Horizontal placement within a column.
+    #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+    pub enum TableAlignment {
+        /// Align at the start.
+        #[default]
+        Left,
+        /// Center short values.
+        Center,
+        /// Align at the end.
+        Right,
+    }
+
+    /// Convenience builder for plain keyed rows.
+    pub struct TableBuilder {/* private fields */}
+
+    impl TableBuilder {
+        /// Validate and freeze the snapshot.
+        pub fn build(self) -> canopy::error::Result<TableData>;
+
+        /// Append one keyed row in display order.
+        #[must_use]
+        pub fn row(
+            self,
+            key: impl Into<TableKey>,
+            values: impl IntoIterator<Item = impl Into<TableCell>>,
+        ) -> Self;
+    }
+
+    /// A full cell value and optional presentation spans.
+    #[derive(Clone, Debug)]
+    pub struct TableCell {/* private fields */}
+
+    impl TableCell {
+        /// Construct a plain value, preserving every byte for detail and copy.
+        pub fn plain(text: impl Into<Arc<str>>) -> Self;
+
+        /// Share the full value without copying its bytes on the input path.
+        pub fn shared_text(&self) -> Arc<str>;
+
+        /// Return validated presentation spans.
+        pub fn spans(&self) -> &[TableSpan];
+
+        /// Validate ordered, nonoverlapping style spans on UTF-8 boundaries.
+        pub fn styled(
+            text: impl Into<Arc<str>>,
+            spans: Vec<TableSpan>,
+        ) -> canopy::error::Result<Self>;
+
+        /// Return the full, unmodified value.
+        pub fn text(&self) -> &str;
+    }
+
+    impl From<&str> for TableCell {}
+
+    impl From<String> for TableCell {}
+
+    /// One ordered column. Duplicate labels are permitted.
+    #[derive(Clone, Debug)]
+    pub struct TableColumn {
+        /// Stable identity within the column axis.
+        pub key: TableKey,
+        /// Full label.
+        pub label: TableCell,
+        /// Placement of labels and body values.
+        pub alignment: TableAlignment,
+    }
+
+    impl TableColumn {
+        /// Construct a left-aligned column.
+        pub fn new(key: impl Into<TableKey>, label: impl Into<TableCell>) -> Self;
+    }
+
+    /// A validated immutable snapshot. Construction indexes each axis once.
+    #[derive(Debug)]
+    pub struct TableData {/* private fields */}
+
+    impl TableData {
+        /// Start a plain table with stable numeric column keys, independent of
+        /// labels.
+        pub fn builder(
+            dataset: impl Into<TableKey>,
+            revision: u64,
+            labels: impl IntoIterator<Item = impl Into<TableCell>>,
+        ) -> TableBuilder;
+
+        /// Resolve a keyed cell in this snapshot.
+        pub fn cell(&self, cell: &CellKey) -> Option<&TableCell>;
+
+        /// Return the key of an indexed body cell.
+        pub fn cell_key(&self, row: usize, column: usize) -> Option<CellKey>;
+
+        /// Find a stable column key without scanning the dataset.
+        pub fn column_index(&self, key: &str) -> Option<usize>;
+
+        /// Shared column keys.
+        pub fn column_keys(&self) -> Arc<[TableKey]>;
+
+        /// Ordered columns.
+        pub fn columns(&self) -> &[TableColumn];
+
+        /// Dataset identity.
+        pub fn dataset(&self) -> &TableKey;
+
+        /// Validate unique keys and rectangular body data.
+        pub fn new(
+            dataset: impl Into<TableKey>,
+            revision: u64,
+            columns: Vec<TableColumn>,
+            rows: Vec<TableRow>,
+        ) -> canopy::error::Result<Self>;
+
+        /// Data revision, increasing within a dataset.
+        pub fn revision(&self) -> u64;
+
+        /// Find a stable row key without scanning the dataset.
+        pub fn row_index(&self, key: &str) -> Option<usize>;
+
+        /// Shared axis keys, suitable for select-all without per-cell records.
+        pub fn row_keys(&self) -> Arc<[TableKey]>;
+
+        /// Ordered rows.
+        pub fn rows(&self) -> &[TableRow];
+    }
+
+    /// Host-facing events. Clipboard access belongs to the host.
+    #[derive(Clone, Debug)]
+    pub enum TableEvent {
+        /// One activation of a full cell value.
+        Activate {
+            /// Dataset identity.
+            dataset: TableKey,
+            /// Displayed revision.
+            revision: u64,
+            /// Activated keys.
+            cell: CellKey,
+        },
+        /// One complete payload; never a truncated prefix.
+        Copy {
+            /// Dataset identity.
+            dataset: TableKey,
+            /// Displayed revision.
+            revision: u64,
+            /// Exact requested bytes.
+            text: String,
+        },
+    }
+
+    /// Separator and control-substitution glyphs.
+    #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+    pub struct TableGlyphs {
+        /// Column boundary.
+        pub separator: char,
+        /// A newline inside a value.
+        pub newline: char,
+        /// A tab inside a value.
+        pub tab: char,
+        /// Other terminal controls.
+        pub control: char,
+        /// Rule between the wrapped rows of a flowed table.
+        pub rule: char,
+        /// Crossing of a row rule and a column boundary.
+        pub cross: char,
+        /// End of a value cut short in a flowed table.
+        pub ellipsis: char,
+        /// Rule under the header of a flowed table.
+        pub header_rule: char,
+        /// Crossing of the header rule and a column boundary.
+        pub header_cross: char,
+        /// Broken right margin of a flowed table with columns cut.
+        pub more: char,
+        /// Broken left margin of a flowed table that starts past its first
+        /// column.
+        pub more_before: char,
+    }
+
+    impl TableGlyphs {
+        /// Portable ASCII substitutions.
+        pub const ASCII: Self = _;
+        /// Thin Unicode separators and visible whitespace substitutions.
+        pub const UNICODE: Self = _;
+    }
+
+    /// A hit names data only. Separators and empty space return no hit.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum TableHit {
+        /// Column label.
+        Header(usize),
+        /// Row-number gutter.
+        Row(usize),
+        /// Body cell.
+        Cell {
+            /// Row index.
+            row: usize,
+            /// Column index.
+            column: usize,
+        },
+    }
+
+    /// A stable dataset, row, or column identity. Labels are independent of keys.
+    pub type TableKey = Arc<str>;
+
+    /// Deterministic width preparation. The default samples at most 64 rows and
+    /// 64 KiB of text across all columns. Large snapshots belong on a host worker.
+    #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+    pub struct TableLayoutOptions {
+        /// Exact widths, or bounded automatic measurement when empty.
+        pub widths: Vec<u32>,
+        /// Minimum automatic width, at least one cell.
+        pub min_width: u32,
+        /// Maximum preferred automatic width.
+        pub max_width: u32,
+        /// Maximum initial body rows measured.
+        pub sample_rows: usize,
+        /// Maximum bytes measured across labels and body cells.
+        pub sample_bytes: usize,
+        /// Shared grid glyphs.
+        pub glyphs: TableGlyphs,
+        /// Wrap values within their columns, so every value shows in full.
+        ///
+        /// A wrapping layout measures every value rather than a sample, so it
+        /// suits bounded tables. Columns take their natural widths up to
+        /// `max_width`, but never less than the widest line of their labels, so
+        /// a header never wraps. Longer values wrap at word boundaries over as many
+        /// lines as they need. Each row is as tall as its tallest value, and
+        /// rules separate the rows once any of them wraps. A value past 16 KiB
+        /// ends in an ellipsis.
+        /// [`PreparedTable::fit`] refits the columns to a view: wider, so values
+        /// wrap less, or narrower, so the grid scrolls only when it must.
+        pub wrap: bool,
+    }
+
+    /// What a host paints over a table's own styles.
+    ///
+    /// A ground is a role that every part of the table takes, as when the whole
+    /// table is selected. One cell can take a ground of its own over the table's,
+    /// as a cursor does. Marks paint byte ranges of single cells in roles of
+    /// their own, over the grounds, such as the matches of a search.
+    #[derive(Clone, Debug, Default)]
+    pub struct TableOverlay {/* private fields */}
+
+    impl TableOverlay {
+        /// Construct an overlay from a ground and marks in any order.
+        pub fn new(ground: Option<&'static str>, marks: Vec<CellMark>) -> Self;
+
+        /// Give the cell at body row `row`, or the header for `None`, and data
+        /// column `column` the ground `role` over its whole extent.
+        #[must_use]
+        pub fn with_cell(self, row: Option<usize>, column: usize, role: &'static str) -> Self;
+    }
+
+    /// Visible-work counters returned by grid painting.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct TablePaintStats {
+        /// Painted body cells.
+        pub cells: usize,
+        /// Painted labels.
+        pub labels: usize,
+        /// Visible columns visited after the binary prefix-sum lookup.
+        pub columns_visited: usize,
+        /// Body-row lookups, including an end-of-data probe when present.
+        pub rows_visited: usize,
+    }
+
+    /// One ordered keyed row, containing exactly one cell per column.
+    #[derive(Clone, Debug)]
+    pub struct TableRow {
+        /// Stable identity within the row axis.
+        pub key: TableKey,
+        /// Full cell values, in column order.
+        pub cells: Vec<TableCell>,
+    }
+
+    impl TableRow {
+        /// Construct a row. The dataset validates its cell count.
+        pub fn new(key: impl Into<TableKey>, cells: Vec<TableCell>) -> Self;
+    }
+
+    /// Explicit Cartesian membership. Storage grows by axes, never by cells.
+    #[derive(Clone, Debug, Default)]
+    pub struct TableSelection {/* private fields */}
+
+    impl TableSelection {
+        /// Selected column keys in their captured order.
+        pub fn columns(&self) -> &[TableKey];
+
+        /// Whether a keyed cell belongs to the selection.
+        pub fn contains(&self, row: &str, column: &str) -> bool;
+
+        /// Whether either membership axis is empty.
+        pub fn is_empty(&self) -> bool;
+
+        /// Construct explicit membership, removing duplicate keys.
+        pub fn new(rows: Arc<[TableKey]>, columns: Arc<[TableKey]>) -> Self;
+
+        /// Selected row keys in their captured order.
+        pub fn rows(&self) -> &[TableKey];
+    }
+
+    /// A style over a half-open UTF-8 byte range of a cell's original text.
+    #[derive(Clone, Debug)]
+    pub struct TableSpan {
+        /// Bytes of the full value.
+        pub range: Range<usize>,
+        /// Presentation only, with no action metadata.
+        pub style: Style,
+    }
+
+    /// Interactive behavior and resource limits.
+    #[derive(Clone, Debug, Default)]
+    pub struct TableViewOptions {
+        /// Enable cursor input and focus.
+        pub interactive: bool,
+        /// Fixed row-number gutter.
+        pub row_numbers: bool,
+        /// Fixed header row.
+        pub header: bool,
+        /// Maximum pending host events.
+        pub event_capacity: usize,
+        /// Maximum aggregate pending event text bytes.
+        pub event_bytes: usize,
+        /// Maximum bytes in one copy.
+        pub copy_bytes: usize,
+    }
+
+    /// The scroll window and fixed decorations of a grid paint or hit query.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct TableWindow {
+        /// Body canvas offset. Header follows x, gutter follows y.
+        pub offset: Point,
+        /// Include a fixed one-row header.
+        pub header: bool,
+        /// Include fixed row numbers.
+        pub row_numbers: bool,
+    }
+
+    /// Prepare widths once. Explicit widths require one positive width per column.
+    pub fn prepare(
+        data: Arc<TableData>,
+        options: TableLayoutOptions,
+    ) -> canopy::error::Result<PreparedTable>;
+
+    /// Install the shared table palette roles, including standalone views and
+    /// previews. Pass this callback to `Setup::widget_styles` to follow theme
+    /// changes.
+    pub fn style_rules(palette: &Palette, rules: StyleRules<'_>);
+}
+
+pub mod terminal {
+    //! The configuration of the [`Terminal`](crate::Terminal) widget.
 
     /// Terminal widget configuration.
     #[derive(Default)]
@@ -4142,6 +6625,12 @@ pub mod terminal {
         /// Configure the working directory for the terminal process.
         #[must_use]
         pub fn with_cwd(self, cwd: impl Into<PathBuf>) -> Self;
+
+        /// Set the variable `key` to `value` in the terminal process's
+        /// environment, over the value it inherits. A later setting of the same
+        /// key wins.
+        #[must_use]
+        pub fn with_env(self, key: impl Into<String>, value: impl Into<String>) -> Self;
 
         /// Post `call` once when the process exits, with the terminal's node
         /// appended as the last argument (or as `node` among named ones).
@@ -4160,4 +6649,60 @@ pub mod terminal {
             I: IntoIterator<Item = S>,
             S: Into<String>;
     }
+}
+
+pub mod view_search {
+    //! What every searchable view shares, so a search reads the same in each.
+    //!
+    //! A view that highlights search matches, such as the
+    //! [`Editor`](crate::Editor), the [`DiffView`](crate::DiffView), or a
+    //! rendered Markdown document, follows five conventions:
+    //!
+    //! - It paints the current match with [`CURRENT`] and every other match with
+    //!   [`MATCH`]. The theme gives both roles one hue, and the current match takes
+    //!   it at full strength.
+    //! - A new set of matches makes the first one at or below the top of the view
+    //!   current, as [`first_at_or_below`] finds it.
+    //! - It moves between matches as [`step`] does, wrapping at either end.
+    //! - It reveals the current match with [`REVEAL`], so the match lands near the
+    //!   middle of the view with its surroundings on both sides.
+    //! - It reports one scrollbar mark per row that holds a match, through
+    //!   [`marks`], from its
+    //!   [`Widget::scroll_marks`](canopy::Widget::scroll_marks).
+
+    /// Style role of the current match.
+    pub const CURRENT: &str = "search/current";
+
+    /// Style role of a scrollbar mark beside a row that holds a match.
+    ///
+    /// The role carries the match colour as a foreground: a block thumb glyph
+    /// hides the background, so a mark that slides under the thumb shows its
+    /// colour only through the foreground.
+    pub const MARK: &str = "search/mark";
+
+    /// Style role of a match that is not current.
+    pub const MATCH: &str = "search/match";
+
+    /// How a view reveals the current match: centred, so the text before and
+    /// after it both show.
+    pub const REVEAL: RevealAlign = RevealAlign::Center;
+
+    /// Return the index of the first match at or below the view's `top` row,
+    /// from the canvas rows of the matches in order, or the first match when
+    /// none lies below. With no matches, there is none.
+    pub fn first_at_or_below(rows: impl IntoIterator<Item = u32>, top: u32) -> Option<usize>;
+
+    /// Return one scrollbar mark for each distinct row in `rows`.
+    ///
+    /// `rows` are canvas rows in ascending order, one per match. Matches that
+    /// share a row give one mark.
+    pub fn marks(rows: impl IntoIterator<Item = u32>) -> Vec<ScrollMark>;
+
+    /// Return the match `delta` steps from `current` among `count` matches,
+    /// wrapping at either end.
+    ///
+    /// With no current match, a forward step counts from before the first match
+    /// and a backward step from after the last, so `1` gives the first match
+    /// and `-1` the last. With no matches, there is no current match.
+    pub fn step(current: Option<usize>, count: usize, delta: i32) -> Option<usize>;
 }

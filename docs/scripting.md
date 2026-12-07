@@ -123,7 +123,9 @@ replacement target.
 
 Discovery reports resolution, eligibility, disabled reason, and missing event
 requirements separately. Dispatch rechecks eligibility before invoking the
-command. Disabled state is not authorization and cannot guarantee that an
+command. An eligibility hook can judge the arguments of a call, as a row of
+answers judges each answer by its index. `canopy.commands()` names no call, so
+it judges such a command with no arguments, and reports it disabled. Disabled state is not authorization and cannot guarantee that an
 external operation will succeed.
 
 Injected Rust parameters, such as context and events, are not supplied by
@@ -226,7 +228,8 @@ Use `canopy.bind(key, options, action)` for one key binding, and a
 required. Its `description` field must contain user-facing text. The optional `path` field limits a binding
 to matching route paths. The optional `mode` field puts a binding in a named
 mode. Set `tier = "global"` for a global binding; a global binding cannot also
-name a mode, and its path must be anchored at both ends.
+name a mode, and its path must be anchored at both ends. An unknown field is
+an error.
 
 ```luau
 canopy.bind("Ctrl+g", {
@@ -240,6 +243,13 @@ canopy.bind("Ctrl+g", {
 
 `Ctrl+g` is Canopy's standard help key. A control chord reaches its binding
 even while a text field has focus, where `?` is a character to insert.
+
+In help, `/` opens a search over every key that the focus reaches, also the
+keys inside its menus and the menus that they open. Matching is fuzzy and
+ignores case. Each result shows the chain of keys that reaches it, such as
+`p h`, and the menus on that chain, such as `Go to › home`. Enter keeps the
+results and returns the keys to the list. Esc clears the search, and the next
+Esc closes help.
 
 ### Key scope
 
@@ -280,6 +290,15 @@ default tier. No call clears every mode, so a script changes only the modes it
 names. Rust uses the same words: `Canopy::mode`, `enter_mode`, `leave_mode`,
 and `active_modes`.
 
+A widget enters and leaves modes through `Context::enter_mode` and
+`Context::leave_mode`, so a key can have a meaning only while the widget is in
+some state. The widget then holds the mode, and the mode is active only while
+the widget is on the focus path. Its leave drops only its own hold, so two
+widgets can hold one mode, and the mode stays while either holds it. A removed
+widget drops its holds. A script, and a call from the root's context, hold for
+the root, which holds a mode everywhere. A held mode that is not active still
+keeps its name from a menu.
+
 A menu is a mode that takes only the next key: it offers a choice of keys. Bind
 the key that opens one to `canopy.menu(mode)`:
 
@@ -302,10 +321,12 @@ bindings still apply, and they also reach through every modal. `Root` lists the
 keys of a menu in a small panel until the menu closes, centred over the
 application and dimming it as a modal does.
 
-An open menu is always the newest mode. `canopy.enter_mode` is an error while a
-menu waits for its key, and so is `canopy.leave_mode` with the menu's own name.
+An open menu is always the newest mode. `canopy.enter_mode` while a menu waits
+for its key enters the mode under the menu: the menu still takes the next key,
+and the mode is the newest once the menu closes. `canopy.enter_mode` and
+`canopy.leave_mode` with the menu's own name are errors.
 A mouse binding cannot open another menu while one waits for its key.
-Opening a menu whose name is an active mode is an error, and the key that opens
+Opening a menu whose name is a held mode is an error, and the key that opens
 it reports the error as a notice. An empty name is an error for all three
 calls. A call that fails changes nothing, and mode hooks run only when the
 stack changes.
@@ -314,7 +335,12 @@ A menu binding's action kind is `menu`, so help and the mode panel mark it
 with `...` after its description: a key that leads to another choice reads
 apart from a key that acts, and a description never spells the marker itself.
 `canopy.bindings()` reports a menu with `action = "menu"` and the mode it opens
-in `menu`.
+in `menu`, and `canopy.available_bindings()` reports the same field.
+
+`canopy.menu_bindings(menu)` returns the keys that a menu would offer from the
+focus if it opened now, as its panel would list them. A menu that could not
+open now, because the open modal suspends menus or the name is a held mode,
+offers none. Help search reads each menu this way.
 
 Native Rust installs bindings during setup with `Setup::bind(input, options,
 target)`. The target is a `BindingAction`: a command call built by a generated
@@ -360,7 +386,8 @@ widget prediction, `handle` or `ignore`, and an optional `binding` record with
 the selected binding's `id`, `target`, and `phase`. The `outcome` has a `kind`:
 `binding`, `transient`, `widget`, `transient_dismiss`, or `unhandled`. A
 `binding` or `transient` outcome names the winning `binding`, its `node` and
-`path`, its `target`, and its `phase`. A `widget` outcome names the consuming
+`path`, its `action` (`script`, `command`, `intent`, or `menu`), and its
+`phase`. A `widget` outcome names the consuming
 `node` and `path`. The explanation is advisory, because routing still acts one
 node at a time.
 
@@ -391,7 +418,7 @@ or `ScrollUp`, so a reported label parses back to the record it names.
 
 `canopy.unbind(id)` removes one binding. `canopy.unbind_key(key, options?)`
 removes matching application key bindings. Its optional selector has exact
-`mode` and `path` filters. `canopy.clear_bindings()` removes every application
+`mode` and `path` filters, and no other fields. `canopy.clear_bindings()` removes every application
 binding and clears the mode stack. Scripts cannot remove or replace
 framework-owned bindings.
 
@@ -421,7 +448,7 @@ Builder user and project script roots default to disabled. Register each root
 with `user_script_root(path, ScriptTrust::TrustedLocal)` or
 `project_script_root(path, ScriptTrust::TrustedLocal)` to enable it. A root
 declared `ScriptTrust::Disabled` is not mounted, inspected, required, or executed.
-An explicit `config(path)` call selects that local file for execution.
+An explicit `script_file(path)` call selects that local file for execution.
 
 Trusted scripts can exercise the application's exposed native actions,
 including filesystem and database effects. VM limits bound script execution;
@@ -475,14 +502,16 @@ callers must use the fixture tool before evaluating a script.
 
 `canopy.log(value)` appends a log line to the evaluation result.
 
-`canopy.notices()` returns the failures the application reported and survived,
-oldest first, up to the newest 32. A binding's command or callback, a widget's
-event or intent handler, or a widget's poll can fail this way. Each `Notice`
-record has a `message`, the failure's `kind` as script error payloads report
-it (`command_exec` for a failed command, `app` for an application error), a
-`source` of `binding`, `widget`, or `poll`, and the `node` when known. A key a
-script sends is input, so a failure it causes is a notice rather than a script
-error:
+`canopy.notices()` returns the notice log, oldest first: the newest 100
+notices of every level. Each `Notice` record has an `id`, a `message`, a
+`level` of `info`, `warning`, or `error`, a `repeats` count, and `live`, which
+is true while its toast shows. An error that
+the application reported and survived also has the failure's `kind` as script
+error payloads report it (`command_exec` for a failed command, `app` for an
+application error), a `source` of `binding`, `widget`, or `poll`, and the
+`node` when known. A binding's command or callback, a widget's event or intent
+handler, or a widget's poll can fail this way. A key a script sends is input,
+so a failure it causes is a notice rather than a script error:
 
 ```luau
 canopy.send_key("d")
@@ -492,6 +521,19 @@ canopy.assert(notices[#notices].message:find("trash failed") ~= nil)
 
 A script call is not input, so `canopy.call` and the owner functions still
 raise a failing command's error in the script.
+
+`canopy.notify(message, options?)` posts a notice. `options.level` is `info`
+(the default), `warning`, or `error`, and `options.duration` is the number of
+seconds a toast shows. Without one, the level sets it: two seconds for info,
+four for a warning, and six for an error. A configuration function can report its
+own outcome this way, and a script can read what a key reported after its
+toast has gone:
+
+```luau
+canopy.send_key("h")
+local notices = canopy.notices()
+canopy.assert(notices[#notices].message == "top of repo")
+```
 
 `canopy.assert(condition, message?)` records an assertion result. A failed
 assertion also fails the script.
@@ -513,10 +555,18 @@ MCP evaluation returns:
 
 Use `canopy.wait_for(predicate, timeout_ms?)` for asynchronous state changes.
 The predicate reads whatever the change shows, such as `canopy.target(owner)`
-or `canopy.screen_text()`. The wait subscribes to snapshot publication and
-optional deadlines. It rechecks before parking to avoid a lost publication wake. The runtime services
+or `canopy.screen_text()`. The wait subscribes to snapshot publication, to
+turns that dispatch input, and to optional deadlines. It rechecks before
+parking to avoid a lost wake. The runtime services
 input and automation between resumed segments. A wait does not run its own
 event loop or recursively service automation.
+
+A host that drives the app through a terminal synchronizes with two calls.
+`canopy.input_count()` returns how many input events turns have dispatched
+from their input, such as a terminal's; keys a script sends do not count.
+`canopy.terminal_apc(payload)` queues an APC string, `ESC _ payload ESC \`,
+to follow this turn's frame on the terminal, and returns whether a terminal
+will receive it. Headless, it queues nothing and returns false.
 
 Screen observation reads published cells. Refreshing a snapshot does not advance
 the backend's output baseline. A later visible frame still includes those changes.
@@ -608,7 +658,7 @@ of text of each row. A run names its style by index, from 0, and counts the
 cells it covers. A capture is compact, so a script can return many of them.
 Like a snapshot, a capture shows every cell at rest: an animation shows its
 rest color, and a drifting gradient its rest position. `TermBuf::capture` makes the same
-record in Rust, and `canopy_widgets::screenshot` draws one as a PNG image.
+record in Rust, and `canopyctl gallery` draws captures as PNG images.
 
 `canopy.snapshot().cursors` holds the cursors the frame painted, the primary
 cursor first. Each record has the declaring node, the screen location, the
@@ -620,7 +670,11 @@ reads.
 `canopy.set_cursor_look(role, look)` replaces parts of a cursor role's look in
 every theme, for example `{ color = "#98c379", motion = "steady" }`.
 `canopy.set_motion(options)` replaces the given motion settings: `enabled`,
-`max_fps`, and `idle_ms`.
+`max_fps`, `idle_ms`, and `blink_ms`.
+`canopy.glyphs()` returns the block mosaic characters that the terminal draws
+well, `full` by default or `blocks`, and `canopy.set_glyphs(glyphs)` sets them. Image
+views, font banners, and big text choose their symbols from the setting, and a
+change lays the frame out again.
 
 The generated API is test-covered by an exact golden tail that includes command
 enums, optional named arguments, fixtures, and default bindings.

@@ -1,9 +1,11 @@
 //! Scroll, reveal ordering, and default action tests.
 
+use std::sync::{Arc, Mutex};
+
 use super::{super::test_support::*, *};
 use crate::{
     Context, ViewContext,
-    core::context::CoreContext,
+    core::{context::CoreContext, error::Error},
     geom::Size,
     input::{ModalBindings, ModalOptions},
     layout::{CanvasContext, Direction, Edges, Layout, Measurement},
@@ -217,6 +219,11 @@ fn top_offsets_place_the_start_past_the_viewport_origin() {
         (50, 8, 24, 1, 3, 21),
         (0, 8, 1, 1, 3, 0),
         (0, 8, 2, 1, 3, 0),
+        (0, 1, 24, 1, 3, 24),
+        (0, 2, 24, 1, 3, 23),
+        (0, 3, 24, 2, 3, 23),
+        (0, 4, 24, 4, 3, 24),
+        (0, 4, 24, 8, 3, 24),
         (0, u32::MAX, u32::MAX - 1, 1, 3, u32::MAX - 4),
     ] {
         assert_eq!(
@@ -389,6 +396,32 @@ fn requests_queued_before_the_first_layout_wait_for_geometry() -> Result<()> {
 }
 
 #[test]
+fn queued_top_context_uses_settled_geometry_and_keeps_small_views_visible() -> Result<()> {
+    for height in [1, 2, 4, 8] {
+        let mut core = Core::new();
+        let viewport = root_viewport(&mut core, Some(Rect::new(0, 40, 1, 1)))?;
+        spacer(&mut core, viewport, 80)?;
+        let mut ctx = CoreContext::new(&mut core, viewport);
+        assert_eq!(
+            ctx.view().view_rect().h,
+            0,
+            "layout has not assigned a viewport yet"
+        );
+        ctx.reveal_anchor(RevealAlign::Top(3));
+        core.update_layout(Size::new(10, height))?;
+        let context = 3.min(height - 1);
+        assert_eq!(
+            offset(&core, viewport),
+            40 - context,
+            "settled height {height}"
+        );
+        let visible = CoreContext::new(&mut core, viewport).view().view_rect();
+        assert!(visible.contains_point(Point::new(0, 40)));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_node_area_reveal_shows_that_part_of_the_node() -> Result<()> {
     let mut core = Core::new();
     let viewport = root_viewport(&mut core, None)?;
@@ -551,5 +584,107 @@ fn readonly_scroll_outcome_matches_the_mutating_scroll() -> Result<()> {
     let missing = core.create_detached(Leaf(Size::new(1, 1)))?;
     core.remove_subtree(missing)?;
     assert_eq!(core.scroll_outcome(missing, ScrollOp::By(0, 1)), None);
+    Ok(())
+}
+
+#[test]
+fn top_and_bottom_keep_the_horizontal_offset() {
+    let scroll = Point { x: 3, y: 5 };
+    assert_eq!(ScrollOp::Top.target(scroll, SCREEN), Point { x: 3, y: 0 });
+    assert_eq!(
+        ScrollOp::Bottom.target(scroll, SCREEN),
+        Point { x: 3, y: u32::MAX }
+    );
+}
+
+#[test]
+fn reveal_uses_new_canvas_and_view_dimensions_once() -> Result<()> {
+    let mut core = Core::new();
+    let canvas = Arc::new(Mutex::new(Size::new(1, 1)));
+    let source = Arc::clone(&canvas);
+    let (widget, _) = TestWidget::with_canvas(
+        |_c| Measurement::Wrap,
+        move |_view, _ctx| *source.lock().unwrap(),
+    );
+    let child = core.create_detached(widget)?;
+    attach_root_child(&mut core, child)?;
+    core.set_layout_of(child, Layout::fill())?;
+    core.update_layout(Size::new(5, 3))?;
+    *canvas.lock().unwrap() = Size::new(100, 100);
+    let mut ctx = CoreContext::new(&mut core, child);
+    assert!(
+        ctx.reveal_area(Rect::new(10, 20, 2, 2), RevealAlign::Nearest)
+            .changed()
+    );
+    core.update_layout(Size::new(7, 4))?;
+    assert_eq!(core.nodes[child].view.scroll, Point { x: 5, y: 18 });
+    // Once consumed, a request must not keep forcing its target into view.
+    core.update_layout(Size::new(3, 2))?;
+    assert_eq!(core.nodes[child].view.scroll, Point { x: 5, y: 18 });
+    Ok(())
+}
+
+#[test]
+fn reveal_obeys_request_and_explicit_scroll_order() -> Result<()> {
+    let mut core = Core::new();
+    let child = scroll_surface(&mut core)?;
+    core.update_layout(Size::new(10, 4))?;
+    let mut ctx = CoreContext::new(&mut core, child);
+    assert!(
+        ctx.reveal_area(Rect::new(20, 20, 1, 1), RevealAlign::Nearest)
+            .changed()
+    );
+    assert!(
+        !ctx.reveal_area(Rect::new(20, 20, 1, 1), RevealAlign::Nearest)
+            .changed()
+    );
+    assert!(
+        ctx.reveal_area(Rect::new(40, 40, 1, 1), RevealAlign::Nearest)
+            .changed()
+    );
+    assert!(!ctx.reveal_area(Rect::ZERO, RevealAlign::Nearest).changed());
+    core.update_layout(Size::new(10, 4))?;
+    assert_eq!(core.nodes[child].view.scroll, Point { x: 31, y: 37 });
+
+    let mut ctx = CoreContext::new(&mut core, child);
+    ctx.reveal_area(Rect::new(80, 80, 1, 1), RevealAlign::Nearest);
+    ctx.scroll(ScrollOp::To(Point { x: 2, y: 3 }));
+    core.update_layout(Size::new(10, 4))?;
+    assert_eq!(core.nodes[child].view.scroll, Point { x: 2, y: 3 });
+    let mut ctx = CoreContext::new(&mut core, child);
+    ctx.reveal_area(Rect::new(80, 80, 1, 1), RevealAlign::Nearest);
+    assert!(
+        ctx.scroll(ScrollOp::By(0, 0)).changed(),
+        "cancelling a request changes state"
+    );
+    core.update_layout(Size::new(10, 4))?;
+    assert_eq!(core.nodes[child].view.scroll, Point { x: 2, y: 3 });
+    Ok(())
+}
+
+#[test]
+fn reveal_waits_for_visibility_and_does_not_reach_replacement_widgets() -> Result<()> {
+    let mut core = Core::new();
+    let child = scroll_surface(&mut core)?;
+    CoreContext::new(&mut core, child).reveal_area(Rect::new(40, 40, 1, 1), RevealAlign::Nearest);
+    core.set_hidden(child, true)?;
+    core.update_layout(Size::new(10, 4))?;
+    core.set_hidden(child, false)?;
+    core.update_layout(Size::ZERO)?;
+    core.detach(child)?;
+    core.update_layout(Size::new(10, 4))?;
+    attach_root_child(&mut core, child)?;
+    core.update_layout(Size::new(10, 4))?;
+    assert_eq!(core.nodes[child].view.scroll, Point { x: 31, y: 37 });
+
+    let mut ctx = CoreContext::new(&mut core, child);
+    ctx.scroll(ScrollOp::To(Point { x: 0, y: 0 }));
+    ctx.reveal_area(Rect::new(80, 80, 1, 1), RevealAlign::Nearest);
+    let (replacement, _) =
+        TestWidget::with_canvas(|_c| Measurement::Wrap, |_view, _ctx| Size::new(100, 100));
+    core.replace_subtree(child, replacement)?;
+    core.set_layout_of(child, Layout::fill())?;
+    core.update_layout(Size::new(10, 4))?;
+    assert_eq!(core.nodes[child].view.scroll, Point::ZERO);
     Ok(())
 }

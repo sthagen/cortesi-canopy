@@ -10,23 +10,26 @@ use crate::{
 };
 
 /// Validate enabled hooks at their declarations so failures point to the
-/// method that must change instead of generated adapter code.
-fn validate_enabled_hooks(input: &ItemImpl, commands: &[CommandMeta]) -> syn::Result<()> {
+/// method that must change instead of generated adapter code, and record
+/// which hooks take the command's user parameters.
+fn validate_enabled_hooks(input: &ItemImpl, commands: &mut [CommandMeta]) -> syn::Result<()> {
     for command in commands {
+        let Some(enabled) = &command.enabled else {
+            continue;
+        };
+        let method = input.items.iter().find_map(|item| match item {
+            ImplItem::Fn(method) if method.sig.ident == *enabled => Some(method),
+            _ => None,
+        });
         // The proc macro runs before cfg expansion, so a disabled command can
         // legitimately name a hook (and types) that do not exist in this
         // build. Active conditional commands are still checked by the
         // generated status adapter.
         if !command.cfg_attrs.is_empty() {
+            command.enabled_params = method.is_some_and(|method| method.sig.inputs.len() > 2);
             continue;
         }
-        let Some(enabled) = &command.enabled else {
-            continue;
-        };
-        let Some(method) = input.items.iter().find_map(|item| match item {
-            ImplItem::Fn(method) if method.sig.ident == *enabled => Some(method),
-            _ => None,
-        }) else {
+        let Some(method) = method else {
             return Err(syn::Error::new_spanned(
                 enabled,
                 "enabled hook must name a method in the same impl",
@@ -52,12 +55,22 @@ fn validate_enabled_hooks(input: &ItemImpl, commands: &[CommandMeta]) -> syn::Re
                 "enabled hook must take &dyn ViewContext after &self",
             ));
         };
-        if inputs.next().is_some() || is_context_ref(&context.ty, "ViewContext") != Some(false) {
+        if is_context_ref(&context.ty, "ViewContext") != Some(false) {
             return Err(syn::Error::new_spanned(
                 context,
                 "enabled hook must take exactly one &dyn ViewContext argument",
             ));
         }
+        // After the context, a hook takes nothing, or every user parameter of
+        // the command in order, so its answer can depend on the arguments.
+        let params = inputs.count();
+        if params != 0 && params != command.user_params().len() {
+            return Err(syn::Error::new_spanned(
+                &method.sig.inputs,
+                "enabled hook must take no parameters after the context, or the command's parameters",
+            ));
+        }
+        command.enabled_params = params != 0;
         if !is_command_status_result(&method.sig.output) {
             return Err(syn::Error::new_spanned(
                 &method.sig.output,
@@ -108,60 +121,47 @@ fn call_site(tokens: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
 /// Render an `Option<&str>` metadata field from an optional string.
 fn opt_str_tokens(value: Option<&str>) -> proc_macro2::TokenStream {
     match value {
-        Some(value) => {
-            let value = syn::LitStr::new(value, proc_macro2::Span::call_site());
-            quote! { Some(#value) }
-        }
+        Some(value) => quote! { Some(#value) },
         None => quote! { None },
     }
 }
 
 impl ParamMeta {
-    /// Render this parameter name as a literal.
-    fn name_lit(&self) -> syn::LitStr {
-        syn::LitStr::new(&self.name, proc_macro2::Span::call_site())
-    }
-
-    /// Render this parameter type as a literal.
-    fn ty_lit(&self) -> syn::LitStr {
-        syn::LitStr::new(&self.ty_str, proc_macro2::Span::call_site())
-    }
-
     /// Render command metadata for this parameter when it is externally
     /// visible.
     fn spec_tokens(&self) -> Option<proc_macro2::TokenStream> {
         let (kind_tokens, ty_tokens, decls_tokens) = match self.kind {
             ParamKind::Injected => (
-                quote! { canopy::commands::CommandParamKind::Injected },
-                quote! { <canopy::commands::ArgValue as canopy::commands::CommandType>::luau_ty },
-                quote! { <canopy::commands::ArgValue as canopy::commands::CommandType>::luau_decls },
+                quote! { ::canopy::commands::CommandParamKind::Injected },
+                quote! { <::canopy::commands::ArgValue as ::canopy::commands::CommandType>::luau_ty },
+                quote! { <::canopy::commands::ArgValue as ::canopy::commands::CommandType>::luau_decls },
             ),
             ParamKind::User => {
                 let ty = &self.ty;
                 (
-                    quote! { canopy::commands::CommandParamKind::User },
-                    quote! { <#ty as canopy::commands::CommandType>::luau_ty },
-                    quote! { <#ty as canopy::commands::CommandType>::luau_decls },
+                    quote! { ::canopy::commands::CommandParamKind::User },
+                    quote! { <#ty as ::canopy::commands::CommandType>::luau_ty },
+                    quote! { <#ty as ::canopy::commands::CommandType>::luau_decls },
                 )
             }
             ParamKind::Context { .. } => return None,
         };
         let requirement = if self.kind == ParamKind::Injected {
             let ty = &self.ty;
-            quote! { Some(<#ty as canopy::commands::Inject>::requirement) }
+            quote! { Some(<#ty as ::canopy::commands::Inject>::requirement) }
         } else {
             quote! { None }
         };
-        let name = self.name_lit();
-        let ty = self.ty_lit();
+        let name = &self.name;
+        let ty = &self.ty_str;
         let optional = self.is_option;
         let doc = opt_str_tokens(self.doc.as_deref());
 
         Some(quote! {
-            canopy::commands::CommandParamSpec {
+            ::canopy::commands::CommandParamSpec {
                 name: #name,
                 kind: #kind_tokens,
-                ty: canopy::commands::CommandTypeSpec {
+                ty: ::canopy::commands::CommandTypeSpec {
                     rust: #ty,
                     ty: #ty_tokens,
                     decls: #decls_tokens,
@@ -183,11 +183,11 @@ impl ParamMeta {
             ParamKind::Injected => {
                 let ident = &self.ident;
                 let ty = &self.ty;
-                let name = self.name_lit();
-                let ty_name = self.ty_lit();
+                let name = &self.name;
+                let ty_name = &self.ty_str;
                 Some(quote! {
-                    let #ident: #ty = <#ty as canopy::commands::Inject>::inject(&*ctx).ok_or(
-                        canopy::commands::CommandError::MissingInjected {
+                    let #ident: #ty = <#ty as ::canopy::commands::Inject>::inject(&*ctx).ok_or(
+                        ::canopy::commands::CommandError::MissingInjected {
                             param: #name.to_string(),
                             expected: #ty_name,
                         },
@@ -215,16 +215,16 @@ impl ParamMeta {
             return quote! { None };
         }
 
-        let name = self.name_lit();
+        let name = &self.name;
         match source {
             UserBindingSource::Positional(_) => quote! {
-                return Err(canopy::commands::CommandError::ArityMismatch {
+                return Err(::canopy::commands::CommandError::ArityMismatch {
                     expected: expected_min,
                     got,
                 })
             },
             UserBindingSource::Named => quote! {
-                return Err(canopy::commands::CommandError::MissingNamedArg {
+                return Err(::canopy::commands::CommandError::MissingNamedArg {
                     name: #name.to_string(),
                 })
             },
@@ -235,28 +235,23 @@ impl ParamMeta {
     fn user_binding_tokens(&self, source: UserBindingSource) -> proc_macro2::TokenStream {
         let ident = &self.ident;
         let ty = &self.ty;
-        let name = self.name_lit();
+        let name = &self.name;
         let missing = self.missing_value_tokens(source);
+        let lookup = match source {
+            UserBindingSource::Positional(index) => quote! { values.get(#index) },
+            UserBindingSource::Named => {
+                quote! { normalized.get(&::canopy::commands::normalize_key(#name)) }
+            }
+        };
 
-        match source {
-            UserBindingSource::Positional(index) => quote! {
-                let #ident: #ty = match values.get(#index) {
-                    Some(value) => {
-                        <#ty as canopy::commands::FromArgValue>::from_arg_value(value)
-                            .map_err(|err| err.with_param(#name))?
-                    }
-                    None => #missing,
-                };
-            },
-            UserBindingSource::Named => quote! {
-                let #ident: #ty = match normalized.get(&canopy::commands::normalize_key(#name)) {
-                    Some(value) => {
-                        <#ty as canopy::commands::FromArgValue>::from_arg_value(value)
-                            .map_err(|err| err.with_param(#name))?
-                    }
-                    None => #missing,
-                };
-            },
+        quote! {
+            let #ident: #ty = match #lookup {
+                Some(value) => {
+                    <#ty as ::canopy::commands::FromArgValue>::from_arg_value(value)
+                        .map_err(|err| err.with_param(#name))?
+                }
+                None => #missing,
+            };
         }
     }
 }
@@ -265,20 +260,19 @@ impl ReturnMeta {
     /// Render command metadata for this return type.
     fn spec_tokens(&self, ignore_result: bool) -> proc_macro2::TokenStream {
         if ignore_result {
-            return quote! { canopy::commands::CommandReturnSpec::Unit };
+            return quote! { ::canopy::commands::CommandReturnSpec::Unit };
         }
 
         match &self.kind {
-            ReturnKind::Unit => quote! { canopy::commands::CommandReturnSpec::Unit },
+            ReturnKind::Unit => quote! { ::canopy::commands::CommandReturnSpec::Unit },
             ReturnKind::Value { ty, ty_str } => {
-                let ty_lit = syn::LitStr::new(ty_str, proc_macro2::Span::call_site());
                 let doc = opt_str_tokens(self.doc.as_deref());
                 quote! {
-                    canopy::commands::CommandReturnSpec::Value(
-                        canopy::commands::CommandTypeSpec {
-                            rust: #ty_lit,
-                            ty: <#ty as canopy::commands::CommandType>::luau_ty,
-                            decls: <#ty as canopy::commands::CommandType>::luau_decls,
+                    ::canopy::commands::CommandReturnSpec::Value(
+                        ::canopy::commands::CommandTypeSpec {
+                            rust: #ty_str,
+                            ty: <#ty as ::canopy::commands::CommandType>::luau_ty,
+                            decls: <#ty as ::canopy::commands::CommandType>::luau_decls,
                             doc: #doc,
                         }
                     )
@@ -295,31 +289,20 @@ impl ReturnMeta {
         method: &syn::Ident,
         args: &[syn::Ident],
     ) -> proc_macro2::TokenStream {
-        let call = quote! { #target.#method(#(#args),*) };
+        let mut call = quote! { #target.#method(#(#args),*) };
+        if self.is_result {
+            call = quote! { #call.map_err(::canopy::commands::CommandError::execution)? };
+        }
 
         if ignore_result || matches!(self.kind, ReturnKind::Unit) {
-            if self.is_result {
-                quote! {
-                    let _ = #call
-                        .map_err(canopy::commands::CommandError::execution)?;
-                    return Ok(canopy::commands::ArgValue::Null);
-                }
-            } else {
-                quote! {
-                    let _ = #call;
-                    return Ok(canopy::commands::ArgValue::Null);
-                }
-            }
-        } else if self.is_result {
             quote! {
-                let value = #call
-                    .map_err(canopy::commands::CommandError::execution)?;
-                return Ok(canopy::commands::ToArgValue::to_arg_value(value));
+                let _ = #call;
+                return Ok(::canopy::commands::ArgValue::Null);
             }
         } else {
             quote! {
                 let value = #call;
-                return Ok(canopy::commands::ToArgValue::to_arg_value(value));
+                return Ok(::canopy::commands::ToArgValue::to_arg_value(value));
             }
         }
     }
@@ -429,10 +412,10 @@ impl CommandMeta {
     }
 
     /// Normalized names for user-supplied parameters.
-    fn user_param_names(&self) -> Vec<syn::LitStr> {
+    fn user_param_names(&self) -> Vec<&str> {
         self.user_params()
             .into_iter()
-            .map(ParamMeta::name_lit)
+            .map(|param| param.name.as_str())
             .collect()
     }
 
@@ -498,10 +481,36 @@ impl CommandMeta {
                 } else {
                     expected_max
                 };
-                return Err(canopy::commands::CommandError::ArityMismatch {
+                return Err(::canopy::commands::CommandError::ArityMismatch {
                     expected,
                     got,
                 });
+            }
+        }
+    }
+
+    /// Render the match that decodes the user parameters from `args`, by
+    /// position or by name, and ends each arm with `tail`.
+    fn decode_tokens(&self, tail: &proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+        let names_const_ident = self.names_const_ident();
+        let positional_bindings = self.positional_bindings();
+        let named_bindings = self.named_bindings();
+        let arity_check = self.arity_check_tokens();
+        quote! {
+            match args {
+                ::canopy::commands::CommandArgs::Positional(values) => {
+                    #arity_check
+                    #(#positional_bindings)*
+                    #tail
+                }
+                ::canopy::commands::CommandArgs::Named(values) => {
+                    let normalized = ::canopy::commands::normalize_named_args(
+                        values,
+                        Self::#names_const_ident,
+                    )?;
+                    #(#named_bindings)*
+                    #tail
+                }
             }
         }
     }
@@ -512,34 +521,17 @@ impl CommandMeta {
     /// invoke shim, and it needs no target, context, or call.
     fn check_tokens(&self) -> proc_macro2::TokenStream {
         let check_ident = self.check_ident();
-        let names_const_ident = self.names_const_ident();
-        let positional_bindings = self.positional_bindings();
-        let named_bindings = self.named_bindings();
-        let arity_check = self.arity_check_tokens();
+        let decode = self.decode_tokens(&quote! { Ok(()) });
 
         quote! {
             #[allow(unused_variables)]
             fn #check_ident(
-                args: &canopy::commands::CommandArgs,
-            ) -> ::std::result::Result<(), canopy::commands::CommandError>
+                args: &::canopy::commands::CommandArgs,
+            ) -> ::std::result::Result<(), ::canopy::commands::CommandError>
             where
                 Self: 'static,
             {
-                match args {
-                    canopy::commands::CommandArgs::Positional(values) => {
-                        #arity_check
-                        #(#positional_bindings)*
-                        Ok(())
-                    }
-                    canopy::commands::CommandArgs::Named(values) => {
-                        let normalized = canopy::commands::normalize_named_args(
-                            values,
-                            Self::#names_const_ident,
-                        )?;
-                        #(#named_bindings)*
-                        Ok(())
-                    }
-                }
+                #decode
             }
         }
     }
@@ -547,52 +539,36 @@ impl CommandMeta {
     /// Render the generated invoke function for this command.
     fn invoke_tokens(&self) -> proc_macro2::TokenStream {
         let invoke_ident = self.invoke_ident();
-        let names_const_ident = self.names_const_ident();
         let shared_bindings = self.shared_bindings();
         let mutable_context_bindings = self.mutable_context_bindings();
-        let positional_bindings = self.positional_bindings();
-        let named_bindings = self.named_bindings();
-        let arity_check = self.arity_check_tokens();
         let target_ident = syn::Ident::new("target", proc_macro2::Span::call_site());
         let method_ident = self.name_ident();
         let call_args = self.call_args();
         let call_tokens =
             self.ret
                 .call_tokens(self.ignore_result, &target_ident, &method_ident, &call_args);
+        let decode = self.decode_tokens(&quote! {
+            #(#mutable_context_bindings)*
+            #call_tokens
+        });
 
         quote! {
             fn #invoke_ident(
                 target: &mut dyn ::std::any::Any,
-                ctx: &mut dyn canopy::Context,
-                args: &canopy::commands::CommandArgs,
+                ctx: &mut dyn ::canopy::Context,
+                args: &::canopy::commands::CommandArgs,
             ) -> ::std::result::Result<
-                canopy::commands::ArgValue,
-                canopy::commands::CommandError,
+                ::canopy::commands::ArgValue,
+                ::canopy::commands::CommandError,
             >
             where
                 Self: 'static,
             {
                 let #target_ident = target
                     .downcast_mut::<Self>()
-                    .ok_or(canopy::commands::CommandError::TargetTypeMismatch)?;
+                    .ok_or(::canopy::commands::CommandError::TargetTypeMismatch)?;
                 #(#shared_bindings)*
-                match args {
-                    canopy::commands::CommandArgs::Positional(values) => {
-                        #arity_check
-                        #(#positional_bindings)*
-                        #(#mutable_context_bindings)*
-                        #call_tokens
-                    }
-                    canopy::commands::CommandArgs::Named(values) => {
-                        let normalized = canopy::commands::normalize_named_args(
-                            values,
-                            Self::#names_const_ident,
-                        )?;
-                        #(#named_bindings)*
-                        #(#mutable_context_bindings)*
-                        #call_tokens
-                    }
-                }
+                #decode
             }
         }
     }
@@ -613,7 +589,7 @@ impl CommandMeta {
         let params_const_ident = self.params_const_ident();
         let param_specs = self.param_specs();
         quote! {
-            const #params_const_ident: &'static [canopy::commands::CommandParamSpec] = &[
+            const #params_const_ident: &'static [::canopy::commands::CommandParamSpec] = &[
                 #(#param_specs),*
             ];
         }
@@ -638,8 +614,8 @@ impl CommandMeta {
         };
 
         quote! {
-            const #spec_const_ident: canopy::commands::CommandSpec = canopy::commands::CommandSpec {
-                id: canopy::commands::CommandId(#id),
+            const #spec_const_ident: ::canopy::commands::CommandSpec = ::canopy::commands::CommandSpec {
+                id: ::canopy::commands::CommandId(#id),
                 name: #name,
                 owner: #owner,
                 params: Self::#params_const_ident,
@@ -659,7 +635,7 @@ impl CommandMeta {
         let vis = self.generated_vis();
         quote! {
             #[doc = "Return the command spec for this command."]
-            #vis fn #accessor_ident() -> &'static canopy::commands::CommandSpec {
+            #vis fn #accessor_ident() -> &'static ::canopy::commands::CommandSpec {
                 &Self::#spec_const_ident
             }
         }
@@ -678,32 +654,60 @@ impl CommandMeta {
         let vis = self.generated_vis();
         quote! {
             #[doc = "Build a positional call with typed user arguments."]
-            #vis fn #builder_ident(#(#names: #types),*) -> canopy::commands::CommandCall {
-                Self::#accessor().call_with(canopy::commands::CommandArgs::Positional(vec![
-                    #(canopy::commands::ToArgValue::to_arg_value(#names)),*
+            #vis fn #builder_ident(#(#names: #types),*) -> ::canopy::commands::CommandCall {
+                Self::#accessor().call_with(::canopy::commands::CommandArgs::Positional(vec![
+                    #(::canopy::commands::ToArgValue::to_arg_value(#names)),*
                 ]))
             }
         }
     }
 
     /// Render the checked immutable target adapter for an eligibility method.
+    ///
+    /// A hook that takes the command's user parameters gets them decoded from
+    /// the call, as the invoke shim decodes them. Arguments that do not decode
+    /// disable the call, with the decoding error as the reason.
     fn status_tokens(&self) -> proc_macro2::TokenStream {
         let Some(method) = &self.enabled else {
             return quote! {};
         };
         let status_ident = self.status_ident();
+        let call = if self.enabled_params {
+            let params = self.user_params();
+            let idents: Vec<&syn::Ident> = params.iter().map(|param| &param.ident).collect();
+            let types = params.iter().map(|param| &param.ty);
+            let decode = self.decode_tokens(&quote! { Ok((#(#idents,)*)) });
+            quote! {
+                let decoded = (|| -> ::std::result::Result<
+                    (#(#types,)*),
+                    ::canopy::commands::CommandError,
+                > {
+                    #decode
+                })();
+                match decoded {
+                    Ok((#(#idents,)*)) => target.#method(ctx, #(#idents),*),
+                    Err(error) => Ok(::canopy::commands::CommandStatus::Disabled(error.to_string())),
+                }
+            }
+        } else {
+            quote! {
+                let _ = args;
+                target.#method(ctx)
+            }
+        };
         quote! {
             fn #status_ident(
                 target: &dyn ::std::any::Any,
-                ctx: &dyn canopy::ViewContext,
-            ) -> canopy::error::Result<canopy::commands::CommandStatus>
+                ctx: &dyn ::canopy::ViewContext,
+                args: &::canopy::commands::CommandArgs,
+            ) -> ::canopy::error::Result<::canopy::commands::CommandStatus>
             where
                 Self: 'static,
             {
                 let target = target.downcast_ref::<Self>().ok_or_else(|| {
-                    canopy::error::Error::Invalid("command status target type mismatch".into())
+                    ::canopy::error::Error::Invalid("command status target type mismatch".into())
                 })?;
-                target.#method(ctx)
+                #call
             }
         }
     }
@@ -744,7 +748,7 @@ pub fn expand_derive_commands(input: &ItemImpl) -> syn::Result<proc_macro2::Toke
             commands.push(command);
         }
     }
-    validate_enabled_hooks(input, &commands)?;
+    validate_enabled_hooks(input, &mut commands)?;
 
     let mut generated = proc_macro2::TokenStream::new();
     let mut spec_refs = Vec::new();
@@ -763,7 +767,7 @@ pub fn expand_derive_commands(input: &ItemImpl) -> syn::Result<proc_macro2::Toke
 
     let commands_const_ident = syn::Ident::new("__CANOPY_COMMANDS", proc_macro2::Span::call_site());
     generated.extend(quote! {
-        const #commands_const_ident: &'static [&'static canopy::commands::CommandSpec] = &[
+        const #commands_const_ident: &'static [&'static ::canopy::commands::CommandSpec] = &[
             #(#spec_refs),*
         ];
     });
@@ -777,8 +781,8 @@ pub fn expand_derive_commands(input: &ItemImpl) -> syn::Result<proc_macro2::Toke
         }
 
         #(#cfg_attrs)*
-        impl #impl_generics canopy::commands::CommandNode for #name #where_clause {
-            fn commands() -> &'static [&'static canopy::commands::CommandSpec] {
+        impl #impl_generics ::canopy::commands::CommandNode for #name #where_clause {
+            fn commands() -> &'static [&'static ::canopy::commands::CommandSpec] {
                 Self::#commands_const_ident
             }
         }

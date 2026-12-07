@@ -69,6 +69,8 @@ pub struct AvailableBinding<I> {
     pub action: BindingActionKind,
     /// Intent name, present when the action is an intent.
     pub intent: Option<IntentName>,
+    /// Menu name, present when the action opens a menu.
+    pub menu: Option<String>,
     /// Phase relative to widget input handling.
     pub phase: BindingPhase,
     /// Declarative command details, absent for opaque script callbacks and
@@ -123,13 +125,20 @@ impl From<IntentName> for BindingTarget {
 }
 
 impl Core {
-    /// Return a key that reaches `target` from the current focus.
+    /// Return a key that reaches `target` on the route from `start`, or from
+    /// the current focus when `start` is `None`.
     ///
     /// Discovery explains each candidate key as [`Core::available_bindings`]
     /// does, so a key another binding or a widget shadows is not offered.
-    pub(crate) fn key_for(&self, target: &BindingTarget) -> Result<Option<Key>> {
+    pub(crate) fn key_for(
+        &self,
+        start: Option<NodeId>,
+        target: &BindingTarget,
+    ) -> Result<Option<Key>> {
+        let focus = self.probe_focus(start)?;
+        let focus_path = self.path_of(self.root, focus);
         for key in self.input_map.candidate_keys() {
-            let explanation = self.explain_key(None, key)?;
+            let explanation = self.explain_key_from(focus, &focus_path, key);
             let Some(winner) = explanation.outcome.winner() else {
                 continue;
             };
@@ -149,13 +158,12 @@ impl Core {
     /// Key discovery explains each candidate key, so it cannot disagree with
     /// [`Core::explain_key`] about which binding a key reaches.
     pub(crate) fn available_bindings(&self, requested: Option<NodeId>) -> Result<BindingSnapshot> {
-        let focus = requested.or(self.focus).unwrap_or(self.root);
-        self.validate_attached_node(focus)?;
+        let focus = self.probe_focus(requested)?;
         let focus_path = self.path_of(self.root, focus);
 
         let mut bindings = Vec::new();
         for key in self.input_map.candidate_keys() {
-            let explanation = self.explain_key(Some(focus), key)?;
+            let explanation = self.explain_key_from(focus, &focus_path, key);
             if let Some(winner) = explanation.outcome.winner() {
                 bindings.push(self.available_binding(
                     winner.node,
@@ -167,11 +175,7 @@ impl Core {
         }
         let mut mouse_bindings = Vec::new();
         for mouse in self.input_map.eligible_mouse_inputs() {
-            mouse_bindings.extend(self.winner_along_route(
-                focus,
-                mouse,
-                InputSpec::Mouse(mouse),
-            )?);
+            mouse_bindings.extend(self.mouse_winner(focus, mouse)?);
         }
 
         Ok(BindingSnapshot {
@@ -190,23 +194,58 @@ impl Core {
         })
     }
 
-    /// Return the binding that wins `spec` along the route from `focus`.
+    /// Return the key bindings `menu` would offer from a node or the current
+    /// focus, if it opened now.
+    ///
+    /// These are the winners the menu's own tier supplies, as its mode panel
+    /// lists them: a global binding on the same key wins the key, so the
+    /// menu's binding for it is left out, as routing leaves it out. A menu
+    /// that could not open now, because the open modal suspends menus or the
+    /// name is a held mode, offers nothing. The keys a menu offers depend
+    /// on its name alone, never on the menus that led to it, because routing
+    /// closes one menu before the binding that opens the next runs.
+    pub(crate) fn menu_bindings(
+        &self,
+        requested: Option<NodeId>,
+        menu: &str,
+    ) -> Result<Vec<AvailableBinding<Key>>> {
+        let focus = self.probe_focus(requested)?;
+        let Some(stack) = self.input_map.menu_stack(menu) else {
+            return Ok(Vec::new());
+        };
+        let mut bindings = Vec::new();
+        for key in self.input_map.menu_keys(menu) {
+            // The walk matches `transient_winner`, under the probe's modes.
+            let winner = self.route(focus).find_map(|(node, path)| {
+                self.input_map
+                    .candidates_in(&stack, &path, InputSpec::Key(key))
+                    .into_iter()
+                    .map(|candidate| candidate.record)
+                    .find(|record| self.binding_eligible(record, node, focus))
+                    .map(|record| (node, path, record))
+            });
+            if let Some((node, path, record)) = winner
+                && record.tier.mode() == Some(menu)
+            {
+                let id = record.id;
+                bindings.push(self.available_binding(node, key, path, id)?);
+            }
+        }
+        Ok(bindings)
+    }
+
+    /// Return the binding that wins `mouse` along the route from `focus`.
     ///
     /// Mouse discovery has no widget prediction, so this walk selects at each
     /// route node as mouse routing does. Key discovery uses
     /// [`Core::explain_key`].
-    fn winner_along_route<I>(
-        &self,
-        focus: NodeId,
-        input: I,
-        spec: InputSpec,
-    ) -> Result<Option<AvailableBinding<I>>> {
+    fn mouse_winner(&self, focus: NodeId, mouse: Mouse) -> Result<Option<AvailableBinding<Mouse>>> {
         let winner = self.route(focus).find_map(|(node, path)| {
-            self.select_binding(node, &path, spec, focus, &[])
+            self.select_binding(node, &path, InputSpec::Mouse(mouse), focus, &[])
                 .map(|record| (node, path, record.id))
         });
         winner
-            .map(|(node, path, id)| self.available_binding(node, input, path, id))
+            .map(|(node, path, id)| self.available_binding(node, mouse, path, id))
             .transpose()
     }
 
@@ -230,7 +269,7 @@ impl Core {
                     .get(call.id.0)
                     .map(|spec| {
                         CommandResolver::for_target(self, call.target_or(node))
-                            .availability_for(spec)
+                            .availability_for(spec, &call.args)
                     })
                     .transpose()?;
                 Some(BindingCommand {
@@ -249,6 +288,12 @@ impl Core {
             route_path,
             action: BindingActionKind::of(&record.action),
             intent: record.action.intent().cloned(),
+            menu: match &record.action {
+                BindingAction::Menu(menu) => Some(menu.clone()),
+                BindingAction::Script(_) | BindingAction::Command(_) | BindingAction::Intent(_) => {
+                    None
+                }
+            },
             phase: record.phase,
             command,
             source: record.source.clone(),
@@ -267,6 +312,7 @@ mod tests {
             CommandArgs, CommandCall, CommandId, CommandNode, CommandResolution, CommandStatus,
             CommandTarget,
         },
+        core::inputmap::ModeHolder,
         error::Error,
         input::{BindingAction, BindingOptions, InputSpec, ModalBindings, key::KeyCode},
         script::LuauFunctionId,
@@ -444,7 +490,7 @@ mod tests {
 
         // A mode contributes its own winner once it is active. Order follows
         // the label, so presentation is stable whatever the insertion order.
-        core.input_map.enter_mode("insert")?;
+        core.input_map.enter_mode("insert", ModeHolder::Root)?;
         let snapshot = core.available_bindings(None)?;
         assert_eq!(
             snapshot
@@ -569,7 +615,7 @@ mod tests {
             "Global",
             3,
         )?;
-        core.input_map.enter_mode("insert")?;
+        core.input_map.enter_mode("insert", ModeHolder::Root)?;
 
         let snapshot = core.available_bindings(None)?;
 
@@ -762,8 +808,11 @@ mod tests {
             1,
         )?;
         core.input_map.open_menu("go")?;
+        core.input_map.enter_mode("insert", ModeHolder::Root)?;
 
         let snapshot = core.available_bindings(None)?;
+        assert_eq!(snapshot.active_modes, ["go", "insert"]);
+        assert_eq!(snapshot.transient_mode.as_deref(), Some("go"));
         assert_eq!(
             snapshot
                 .bindings
@@ -826,6 +875,135 @@ mod tests {
         let snapshot = core.available_bindings(None)?;
         assert_eq!(snapshot.bindings.len(), 1);
         assert_eq!(snapshot.bindings[0].input.to_string(), "Ctrl+a");
+        Ok(())
+    }
+
+    /// Bind `key` in mode `mode` to open `menu`.
+    fn bind_menu(
+        core: &mut Core,
+        mode: &str,
+        key: char,
+        description: &str,
+        menu: &str,
+    ) -> Result<()> {
+        core.input_map.bind(
+            InputSpec::Key(key.into()),
+            BindingOptions {
+                show_in_help: true,
+                tier: BindingTier::Mode(mode.to_string()),
+                path: Some("leaf/".parse()?),
+                description: description.into(),
+                source: None,
+                phase: Some(BindingPhase::AfterWidget),
+            },
+            BindingAction::Menu(menu.to_string()),
+        )?;
+        Ok(())
+    }
+
+    /// Return the input and description of each binding.
+    fn rows(bindings: &[AvailableBinding<Key>]) -> Vec<(String, String)> {
+        bindings
+            .iter()
+            .map(|binding| (binding.input.to_string(), binding.description.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_closed_menu_offers_what_it_offers_once_open() -> Result<()> {
+        let mut core = Core::new();
+        let leaf = core.create_detached(Leaf)?;
+        core.attach(core.root, leaf)?;
+        core.set_focus(leaf)?;
+        let go = BindingTier::Mode("go".to_string());
+        bind(&mut core, go.clone(), 'h', "leaf/", "home", 1)?;
+        bind(&mut core, go.clone(), 'r', "leaf/", "root", 2)?;
+        // A global binding takes the key from the menu, as routing does.
+        bind(
+            &mut core,
+            BindingTier::Global,
+            'x',
+            "/root/**/",
+            "Global",
+            3,
+        )?;
+        bind(&mut core, go, 'x', "leaf/", "shadowed", 4)?;
+        bind_menu(&mut core, "go", 'o', "Order", "order")?;
+        bind(
+            &mut core,
+            BindingTier::Mode("order".to_string()),
+            'n',
+            "leaf/",
+            "by name",
+            5,
+        )?;
+        bind(&mut core, BindingTier::Default, 'q', "leaf/", "Default", 6)?;
+
+        let closed = core.menu_bindings(None, "go")?;
+        assert_eq!(
+            rows(&closed),
+            [
+                ("h".to_string(), "home".to_string()),
+                ("o".to_string(), "Order".to_string()),
+                ("r".to_string(), "root".to_string()),
+            ],
+            "only the menu's own winners, and no default or global key"
+        );
+        assert_eq!(closed[1].action, BindingActionKind::Menu);
+        assert_eq!(closed[1].menu.as_deref(), Some("order"));
+        assert_eq!(closed[0].menu, None);
+        assert_eq!(
+            rows(&core.menu_bindings(None, "order")?),
+            [("n".to_string(), "by name".to_string())],
+            "a nested menu reads alone, whatever led to it"
+        );
+
+        core.input_map.open_menu("go")?;
+        let open = core
+            .available_bindings(None)?
+            .bindings
+            .into_iter()
+            .filter(|binding| binding.tier.mode() == Some("go"))
+            .collect::<Vec<_>>();
+        assert_eq!(rows(&open), rows(&closed), "the probe agrees with routing");
+        assert_eq!(rows(&core.menu_bindings(None, "go")?), rows(&closed));
+        Ok(())
+    }
+
+    #[test]
+    fn a_menu_that_could_not_open_offers_nothing() -> Result<()> {
+        const GROUP: FrameworkBindingGroup = FrameworkBindingGroup::new("root.help");
+        let mut core = Core::new();
+        let leaf = core.create_detached(Leaf)?;
+        core.attach(core.root, leaf)?;
+        core.set_focus(leaf)?;
+        bind(
+            &mut core,
+            BindingTier::Mode("go".to_string()),
+            'h',
+            "leaf/",
+            "home",
+            1,
+        )?;
+        assert_eq!(core.menu_bindings(None, "go")?.len(), 1);
+        assert!(core.menu_bindings(None, "")?.is_empty());
+
+        core.input_map.enter_mode("go", ModeHolder::Root)?;
+        assert!(
+            core.menu_bindings(None, "go")?.is_empty(),
+            "an active mode never opens as a menu"
+        );
+        core.input_map.leave_mode("go", ModeHolder::Root)?;
+
+        core.input_map
+            .set_modal_bindings(Some(ModalBindings::Framework {
+                groups: &[GROUP],
+                intents: &[],
+            }));
+        assert!(
+            core.menu_bindings(None, "go")?.is_empty(),
+            "a framework modal suspends menus"
+        );
         Ok(())
     }
 

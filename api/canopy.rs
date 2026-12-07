@@ -4,8 +4,8 @@
 // Publish: crates.io
 // Declared features: testing
 // Workspace dependencies: canopy-derive, canopy-geom
-// Workspace dependents: canopy (dev), canopy-derive (dev), canopy-mcp, canopy-widgets, canopyctl, gyms, hello, todo
-// Unnameable: crate::core::commands::sealed::Inject, crate::core::context::sealed::Context, crate::core::context::sealed::ViewContext
+// Workspace dependents: canopy (dev), canopy-derive (dev), canopy-markdown, canopy-mcp, canopy-options, canopy-widgets, canopyctl, gyms, hello, mosaic-score, todo
+// Unnameable: crate::core::commands::sealed::Inject, crate::core::context::sealed::Context, crate::core::context::sealed::ViewContext, crate::core::world::scope::CoreOwner
 
 //! Canopy: A terminal UI library.
 //!
@@ -28,6 +28,13 @@
 //! - [`render`] - The widget renderer, frame buffers, and backends
 //! - [`runtime`] - Turns, published frames, polls, wakes, and notices
 //! - [`script`] - Luau evaluation, automation, and fixtures
+//! - [`commands`] - Command definition, arguments, and dispatch
+//! - [`error`] - The error and result types
+//! - [`path`] - Node names and path matching
+//! - [`status`] - Status items that a widget exposes for a status line
+//! - [`style`] - Styles, palettes, themes, and effects
+//! - [`terminal`] - The Crossterm run loop
+//! - [`text`] - Text measurement, wrapping, and segmentation
 //! - [`geom`] - Geometry primitives (Rect, Point, Size, etc.)
 
 use std::{
@@ -41,7 +48,8 @@ use std::{
     str::FromStr,
     sync::{
         Arc,
-        mpmc::{RecvError, SendError, TrySendError},
+        atomic::AtomicBool,
+        mpmc::{SendError, TrySendError},
     },
     time::{Duration, Instant},
 };
@@ -83,6 +91,9 @@ pub trait Context: ViewContext + Context {
     fn clear_identity(&mut self, node: NodeId) -> crate::error::Result<()>;
 
     /// Close this scope and its nested scopes after active callbacks return.
+    ///
+    /// The modal reads closed at once. Opening it again before the close
+    /// commits fails with [`Error::ModalClosing`].
     fn close_modal(&mut self, token: ModalToken) -> crate::error::Result<()>;
 
     /// Create a new widget node detached from the tree.
@@ -109,9 +120,9 @@ pub trait Context: ViewContext + Context {
     /// Run immediate mutations with structural rollback on error.
     ///
     /// Rollback restores arena metadata, topology, slots, layouts, views,
-    /// lifecycle flags, root, focus, mouse capture, focus recovery hints, exit
-    /// requests, pending styles, and diagnostic requests. Each failed nested
-    /// edit restores its own structural checkpoint.
+    /// lifecycle flags, scoped identities, modals, root, focus, mouse capture,
+    /// focus recovery hints, exit requests, and the pending theme switch.
+    /// Each failed nested edit restores its own structural checkpoint.
     ///
     /// Widget cells are shared with the checkpoint: widget-owned mutations
     /// survive. Binding registration and external effects also survive and
@@ -122,21 +133,102 @@ pub trait Context: ViewContext + Context {
         edit: &mut dyn FnMut(&mut dyn Context) -> crate::error::Result<()>,
     ) -> crate::error::Result<()>;
 
+    /// End the toast of `id` before its time, as a click on it does. The log
+    /// keeps the notice. Returns whether the toast showed.
+    fn end_toast(&mut self, id: NoticeId) -> bool;
+
+    /// Hold the keymap `mode` for this node, and make it the newest held
+    /// mode. A mode that is already held moves to the top. A widget uses this
+    /// to give keys a meaning in one state only: a key that the newest mode
+    /// does not bind falls through to the older modes, then to the default
+    /// bindings, then to the widgets.
+    ///
+    /// The mode is active while one of its holders is on the focus path. The
+    /// root's context holds a mode everywhere, as `canopy.enter_mode` does.
+    /// A removed node drops its holds.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an empty name, and for the name of a menu that waits for its
+    /// key. A failed call changes nothing.
+    fn enter_mode(&mut self, mode: &str) -> crate::error::Result<()>;
+
     /// Request a cooperative shutdown with the provided status code.
     fn exit(&mut self, code: i32);
 
     /// Focus the first focusable node within an explicit scope.
     fn focus_first(&mut self, scope: FocusScope) -> crate::error::Result<ChangeOutcome>;
 
-    /// Move focus in a direction within an explicit scope.
+    /// Move focus in a direction within an explicit scope. Focus stays where
+    /// it is when the scope has no node to move it to.
     fn focus_move(
         &mut self,
         scope: FocusScope,
         direction: FocusDirection,
     ) -> crate::error::Result<ChangeOutcome>;
 
+    /// Drop this node's hold on the keymap `mode`. The mode stays held while
+    /// another node holds it. Leaving a mode that this node does not hold
+    /// changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an empty name, and for the name of a menu that waits for
+    /// its key.
+    fn leave_mode(&mut self, mode: &str) -> crate::error::Result<()>;
+
+    /// Return the key bindings `menu` would offer from a node or the current
+    /// focus, if it opened now.
+    ///
+    /// The result is what the menu's panel would list. A menu that could not
+    /// open now offers nothing.
+    fn menu_bindings(
+        &self,
+        node: Option<NodeId>,
+        menu: &str,
+    ) -> crate::error::Result<Vec<AvailableBinding<Key>>>;
+
+    /// Post a notice to the notice log.
+    ///
+    /// The notice joins the completion queue beside posted calls and modal
+    /// closes, so a dispatch that fails drops the notices it queued. The queue
+    /// drains in order and does not roll back: a notice that it applied stays
+    /// when a later posted call fails, so queue an outcome after the work it
+    /// reports. Outside a dispatch the notice posts at once. Every notice
+    /// shows as a toast for its duration, which its level sets unless the
+    /// post names another.
+    ///
+    /// # Errors
+    ///
+    /// The queue refuses work while the tree removes a node, so a
+    /// `pre_remove` or `on_unmount` hook cannot post a notice.
+    fn notify(&mut self, post: NoticePost) -> crate::error::Result<()>;
+
+    /// Poll this widget soon whenever the scroll offset of `node` changes.
+    ///
+    /// Any change counts: a wheel or key default action, a command, a call
+    /// such as [`Self::scroll_node`], a reveal, or a layout that clamps the
+    /// offset. A scroll that moves nothing does not poll. Polls coalesce as
+    /// for [`Self::request_poll`], and the poll reads the new offset from
+    /// [`ViewContext::view_of`].
+    ///
+    /// The observation ends when either node is removed, or when this
+    /// node's widget is replaced. Observing the same node again has no
+    /// effect. Fails when `node` does not exist.
+    fn observe_scroll(&mut self, node: NodeId) -> crate::error::Result<()>;
+
     /// Open a modal that owns focus, input admission, and visual effects.
     fn open_modal(&mut self, options: ModalOptions) -> crate::error::Result<ModalToken>;
+
+    /// Make this node the owner of the overlay node `overlay`, a child of
+    /// the root. When this node is removed, or its widget replaced, the
+    /// overlay node is removed too. The root owns nothing, since it is never
+    /// removed.
+    ///
+    /// # Errors
+    ///
+    /// Fails when either node does not exist.
+    fn own_overlay(&mut self, overlay: NodeId) -> crate::error::Result<()>;
 
     /// Run `call` when the outermost dispatch completes, after every callback
     /// that led to this one has returned.
@@ -168,12 +260,12 @@ pub trait Context: ViewContext + Context {
     /// Release mouse capture if held by the current node.
     fn release_mouse(&mut self) -> crate::error::Result<ChangeOutcome>;
 
-    /// Remove the current widget incarnation after the outer dispatch succeeds.
-    /// Failed dispatches discard their requests. Missing or replaced targets
-    /// are harmless. Lifecycle hooks run after active widget cells are
-    /// restored. The shared batch accepts at most 1024 requests. Overflow
-    /// returns an error without running removals or discarding previously
-    /// accepted requests.
+    /// Remove the current incarnation of `node` after the outer dispatch
+    /// succeeds. Failed dispatches discard their requests. Missing or
+    /// replaced targets are harmless. Lifecycle hooks run after active widget
+    /// cells are restored. The shared batch accepts at most 1024 requests.
+    /// Overflow returns an error without running removals or discarding
+    /// previously accepted requests.
     fn remove_after_dispatch(&mut self, node: NodeId) -> crate::error::Result<()>;
 
     /// Remove a node and all descendants from the arena.
@@ -249,11 +341,30 @@ pub trait Context: ViewContext + Context {
     /// Focus an attached node.
     fn set_focus(&mut self, node: NodeId) -> crate::error::Result<ChangeOutcome>;
 
+    /// Set the block mosaic characters that the terminal draws well. Sizes
+    /// can depend on them, so a change lays the frame out again.
+    fn set_glyphs(&mut self, glyphs: Glyphs);
+
     /// Set a node's visibility.
     fn set_hidden(&mut self, node: NodeId, hidden: bool) -> crate::error::Result<ChangeOutcome>;
 
     /// Assign a unique identity within a containing subtree scope.
     fn set_identity(&mut self, node: NodeId, scope: NodeId, key: &str) -> crate::error::Result<()>;
+
+    /// Keep the content of `node` above `floor` while `floor` shows, or
+    /// clear the floor with `None`.
+    ///
+    /// After each layout, the bottom padding of `node` grows to cover the
+    /// rows from the top edge of `floor` to the bottom of `node`, so content
+    /// that a column aligns to the end rests just above the floor. The
+    /// padding never shrinks below the widget's own. A floor that is
+    /// detached, hidden, or empty sets no padding, and the floor follows
+    /// every change of its view. Use it for an overlay, such as a stack of
+    /// toasts, that must not cover a band of the application, such as an
+    /// editor at the bottom of the window. The floor's place must not depend
+    /// on `node`.
+    fn set_layout_floor(&mut self, node: NodeId, floor: Option<NodeId>)
+    -> crate::error::Result<()>;
 
     /// Replace persistent parent constraints without replacing widget layout
     /// fields.
@@ -263,18 +374,30 @@ pub trait Context: ViewContext + Context {
         overrides: LayoutOverride,
     ) -> crate::error::Result<()>;
 
-    /// Replace the whole style map before the next render.
-    ///
-    /// Widget style rule sets are not reapplied; prefer [`Self::set_theme`].
-    fn set_style(&mut self, style: StyleMap);
-
     /// Switch to the theme `palette` before the next render, reapplying every
     /// widget style rule set.
     fn set_theme(&mut self, palette: Palette);
 
+    /// Return the menu that waits for its key, absent while an open modal
+    /// suspends menus.
+    fn transient_mode(&self) -> Option<String>;
+
     /// Capture a thread-safe wake handle for this widget's work lifetime.
     /// Attachment handles require this node to be attached when acquired.
     fn wake_handle(&self, lifetime: PollLifetime) -> crate::error::Result<NodeWakeHandle>;
+
+    /// Wake `handle` once when the scope of `token` ends for any reason: a
+    /// close, retirement with an older modal, or removal of its owner. A
+    /// scope that is already gone wakes it at once.
+    ///
+    /// The wake follows the commit of the removal, after the dispatch that
+    /// closes the modal, so a close that a failure discards wakes nothing.
+    /// The owner reads [`ViewContext::modal_retired`] in its poll.
+    fn wake_on_modal_close(
+        &mut self,
+        token: ModalToken,
+        handle: NodeWakeHandle,
+    ) -> crate::error::Result<()>;
 
     /// Execute a closure with mutable access to a widget and its node-bound
     /// context.
@@ -283,6 +406,25 @@ pub trait Context: ViewContext + Context {
         node: NodeId,
         f: &mut dyn FnMut(&mut dyn Widget, &mut dyn Context) -> crate::error::Result<()>,
     ) -> crate::error::Result<()>;
+
+    /// Run `call` on the widget of `widget`: now if the widget is free, or
+    /// as the outermost dispatch completes if a callback on the stack holds
+    /// it. Use [`ContextExt::with_widget_mut_or_post`] for a typed call.
+    ///
+    /// A stamp that has expired, because its node is gone or holds another
+    /// widget, runs nothing and returns [`Delivery::Expired`]. A call that
+    /// runs now returns its error to the caller.
+    ///
+    /// A deferred call follows the rules of [`Self::post`]: it runs in the
+    /// event that was in scope, a failed dispatch discards it, a widget that
+    /// is gone or replaced when it would run drops it, and it counts toward
+    /// the posted call limit. Its failure stops the drain. Input and polls
+    /// show that failure as a notice, and other callers get it back.
+    fn with_widget_dyn_mut_or_post(
+        &mut self,
+        widget: WidgetStamp,
+        call: WidgetCall,
+    ) -> crate::error::Result<Delivery>;
 }
 
 /// Typed mutation and composition helpers for contexts.
@@ -303,6 +445,9 @@ pub trait ContextExt: Context + ViewContextExt {
     /// owner the current top modal admits, even when the owner is itself a
     /// modal, such as a question over a picker. Opening it shows it, and
     /// closing it hides it again.
+    ///
+    /// The calling node owns the overlay node, as [`Context::own_overlay`]
+    /// describes, so it need not remove the node itself.
     fn add_modal<W: 'static + Widget>(&mut self, widget: W) -> crate::error::Result<TypedId<W>> {}
 
     /// Add `widget` as the keyed child `K` of `parent` and return its typed
@@ -329,21 +474,26 @@ pub trait ContextExt: Context + ViewContextExt {
     ) -> Result<ArgValue, CommandError> {
     }
 
-    /// Return the keyed child `K` of `parent`, creating it with `make` when
-    /// it is missing.
-    fn get_or_create_slot<K: ChildSlot>(
-        &mut self,
-        parent: impl Into<NodeId>,
-        make: impl FnOnce() -> <K as ChildSlot>::Widget,
-    ) -> crate::error::Result<TypedId<<K as ChildSlot>::Widget>> {
-    }
-
     /// Return the typed keyed child `K` of `parent`. A missing slot is a
     /// [`Error::NotFound`] that names `K::KEY`.
     fn get_slot<K: ChildSlot>(
         &self,
         parent: impl Into<NodeId>,
     ) -> crate::error::Result<TypedId<<K as ChildSlot>::Widget>> {
+    }
+
+    /// Change a widget with a closure that needs no context and cannot fail.
+    ///
+    /// This is [`Self::with_widget_mut`] for a setter. It invalidates layout
+    /// as that call does, and fails only when the node is missing or holds
+    /// another widget type.
+    fn update<W, R>(
+        &mut self,
+        node: impl Into<NodeId>,
+        f: impl FnOnce(&mut W) -> R,
+    ) -> crate::error::Result<R>
+    where
+        W: 'static + Widget, {
     }
 
     /// Execute a closure with the typed keyed child `K` of `parent`.
@@ -376,6 +526,22 @@ pub trait ContextExt: Context + ViewContextExt {
         W: 'static + Widget, {
     }
 
+    /// Run `f` on the widget of `widget`: now if the widget is free, or as
+    /// the outermost dispatch completes if a callback on the stack holds it.
+    ///
+    /// This is the typed form of [`Context::with_widget_dyn_mut_or_post`],
+    /// which describes when a deferred call runs. A stamp that has expired
+    /// returns [`Delivery::Expired`]. A live widget of another type fails
+    /// with [`Error::NodeTypeMismatch`].
+    fn with_widget_mut_or_post<W>(
+        &mut self,
+        widget: WidgetStamp,
+        f: impl 'static + FnOnce(&mut W, &mut dyn Context) -> crate::error::Result<()>,
+    ) -> crate::error::Result<Delivery>
+    where
+        W: 'static + Widget, {
+    }
+
     /// Put `child` inside a new detached `widget` node and return the wrapper.
     ///
     /// The child keeps its identity: it is detached from its current parent
@@ -403,7 +569,8 @@ pub trait Register {
     fn register(setup: &mut Setup) -> crate::error::Result<()>;
 }
 
-/// Read-only context available to widgets during render and measure.
+/// Read-only context that Canopy gives a widget, such as during render, a
+/// read-only command, or a poll.
 ///
 /// Applications consume contexts supplied by Canopy and cannot implement this
 /// trait themselves.
@@ -437,6 +604,10 @@ pub trait ViewContext: ViewContext {
     /// `root` included.
     fn focused_within(&self, root: NodeId) -> Option<NodeId>;
 
+    /// Return the block mosaic characters that the application set, which
+    /// sizes can depend on.
+    fn glyphs(&self) -> Glyphs;
+
     /// Does the current node hold mouse capture?
     fn has_mouse_capture(&self) -> bool;
 
@@ -452,10 +623,15 @@ pub trait ViewContext: ViewContext {
     /// Is the specified node on the focus path?
     fn is_on_focus_path(&self, node: NodeId) -> bool;
 
-    /// Return a key that reaches `target` from the current focus, if any.
+    /// Return whether `node` is `root` or lies in the subtree below it.
+    fn is_within(&self, node: NodeId, root: NodeId) -> bool;
+
+    /// Return a key that reaches `target` from the focus this context
+    /// reports, if any.
     ///
     /// Discovery follows the same route as key dispatch, so a key another
-    /// binding or a widget shadows is not offered.
+    /// binding or a widget shadows is not offered. During key prediction the
+    /// route starts at the predicted focus, as [`Self::focused_node`] reports.
     fn key_for(&self, target: &BindingTarget) -> Option<Key>;
 
     /// Layout configuration for a specific node.
@@ -465,8 +641,15 @@ pub trait ViewContext: ViewContext {
     /// a new modal. Every node is admitted while no modal is open.
     fn modal_admits(&self, node: NodeId) -> bool;
 
-    /// Whether a modal remains open, including pending deferred closes.
+    /// Whether a modal is open. A modal whose close is queued reads closed
+    /// at once, though its scope stays until the dispatch that closes it
+    /// ends; a failure that discards the close gives back an open modal.
     fn modal_is_open(&self, token: ModalToken) -> bool;
+
+    /// Whether a modal's scope is gone: closed, retired with an older modal,
+    /// or retired with its owner. A modal whose close is queued is not
+    /// retired yet.
+    fn modal_retired(&self, token: ModalToken) -> bool;
 
     /// Return whether cells move: the motion settings allow motion, and the
     /// adapter shows it. Headless runs and the test harness return false
@@ -475,12 +658,13 @@ pub trait ViewContext: ViewContext {
     /// that animates by itself shows its state at rest when this is false.
     fn motion_active(&self) -> bool;
 
-    /// The node currently being rendered.
+    /// The node that the context serves: the widget being rendered, or the
+    /// one whose event, command, or poll runs.
     fn node_id(&self) -> NodeId;
 
-    /// Return the notice the application shows: the newest one, from its
-    /// record until the next input event.
-    fn notice(&self) -> Option<&Notice>;
+    /// Return the notice log, which also answers which notices show: each as
+    /// a toast in its time.
+    fn notice_log(&self) -> &NoticeLog;
 
     /// Return the time of the driver clock. A test that installs a
     /// [`ManualClock`](crate::testing::ManualClock) moves it.
@@ -504,6 +688,10 @@ pub trait ViewContext: ViewContext {
     /// scrollable target without running widget effects.
     fn scroll_outcome(&self, node: NodeId, op: ScrollOp) -> Option<ChangeOutcome>;
 
+    /// Return the status items that the widget of `node` shows, as
+    /// [`Widget::status`] reports them with a context of that node.
+    fn status_of(&self, node: NodeId) -> crate::error::Result<Vec<StatusItem>>;
+
     /// Widget type identifier for a specific node.
     fn type_id_of(&self, node: NodeId) -> Option<TypeId>;
 
@@ -512,6 +700,10 @@ pub trait ViewContext: ViewContext {
 
     /// View information for a specific node.
     fn view_of(&self, node: NodeId) -> Option<View>;
+
+    /// Stamp `node` with the widget it holds now, so later work can tell
+    /// whether that widget is still there.
+    fn widget_stamp(&self, node: NodeId) -> crate::error::Result<WidgetStamp>;
 
     /// Read a widget without extracting its slot or marking it changed.
     fn with_widget_dyn(
@@ -572,6 +764,15 @@ pub trait Widget: Any {
     /// whether they have children) when deciding whether to accept focus.
     fn accept_focus(&self, _ctx: &dyn ViewContext) -> bool {}
 
+    /// Return whether a pointer event stops at this widget.
+    ///
+    /// Hit testing skips a widget that returns false, but still tests its
+    /// children. A pointer event over the widget's own area then reaches the
+    /// nodes beneath it, so a layer that only places its children, such as a
+    /// full-size overlay, does not take clicks from what it covers. Focus,
+    /// keys, and mouse capture do not change.
+    fn accept_pointer(&self, _ctx: &dyn ViewContext) -> bool {}
+
     /// Return whether this widget consumes `intent` in its current state.
     ///
     /// This is a pure promise. When it returns true, the next routed
@@ -587,6 +788,18 @@ pub trait Widget: Any {
     ///
     /// `content` is this node's content size (outer minus padding).
     fn canvas(&self, content: Size, _ctx: &CanvasContext<'_>) -> Size {}
+
+    /// Return the descendant that takes this widget's focus, for a widget
+    /// that takes none itself.
+    ///
+    /// A focus that rests on a widget that refuses it moves on when the
+    /// runtime repairs it. The repair goes to the returned node, or to its
+    /// first descendant that takes focus. With no such node, as by default,
+    /// it goes to the next node in pre-order that takes focus, which is
+    /// usually the widget's first focusable descendant. A container uses this
+    /// to give its keys to the child that has them, wherever a host focuses
+    /// it.
+    fn focus_target(&self, _ctx: &dyn ViewContext) -> Option<NodeId> {}
 
     /// Predict this widget's result for `key` without changing any state.
     ///
@@ -709,10 +922,26 @@ pub trait Widget: Any {
     /// marks.
     fn scroll_marks(&self, _axis: ScrollAxis, _content: Size) -> Vec<ScrollMark> {}
 
+    /// Return the node whose view `nav` scrolls in place of this node's view,
+    /// when this widget declines `nav`.
+    ///
+    /// `None`, the default, scrolls this node's own view. A pane that holds
+    /// the keyboard can name a scrolling view inside it. The intent is a
+    /// parameter, so a pane can forward some intents and keep others. When
+    /// the target cannot move, the route offers the intent to the next node.
+    fn scroll_target(&self, _nav: NavIntent, _ctx: &dyn ViewContext) -> Option<NodeId> {}
+
     /// Describe application semantics for one publication through read-only
     /// access. Sensitive values must be omitted; this hook does not
     /// serialize widget state.
     fn semantics(&self, _ctx: &dyn ViewContext) -> crate::error::Result<WidgetSemantics> {}
+
+    /// Status items this widget shows in a status line that takes it as a
+    /// source.
+    ///
+    /// The line asks as it renders, so the items follow the widget's state
+    /// with no update calls. The default shows nothing.
+    fn status(&self, _ctx: &dyn ViewContext) -> Vec<StatusItem> {}
 }
 
 /// Application runtime state and renderer coordination.
@@ -720,7 +949,12 @@ pub struct Canopy {/* private fields */}
 
 impl Canopy {
     /// Advance one bounded runtime turn.
-    pub fn turn(&mut self, work: TurnInput) -> crate::error::Result<TurnOutcome>;
+    ///
+    /// The turn takes the application's exit request whether it succeeds or
+    /// fails: a success reports it in [`TurnOutcome::exit_code`], and a
+    /// failure in [`TurnError::exit_code`]. A turn refused because another
+    /// runs takes nothing.
+    pub fn turn(&mut self, work: TurnInput) -> Result<TurnOutcome, TurnError>;
 }
 
 impl Canopy {
@@ -778,8 +1012,31 @@ impl Canopy {
 }
 
 impl Canopy {
+    /// Return how many input events the runtime has taken from its input,
+    /// such as a terminal's, a count that only rises. A host that sends input
+    /// through a terminal waits for the count to rise by the events it sent.
+    /// An event counts whether a widget, a binding, or the interrupt hook
+    /// takes it. Consecutive pointer moves that arrive together count once,
+    /// and keys a script sends do not count.
+    pub fn input_count(&self) -> u64;
+
+    /// Queue an APC string, `ESC _ payload ESC \`, to follow the frame of
+    /// this turn on the terminal, and return whether a terminal adapter will
+    /// write it. Without one, as in headless automation, nothing is queued.
+    ///
+    /// The payload is 1 to 256 bytes of printable ASCII, so it cannot end the
+    /// string early or reach the terminal as a control.
+    pub fn queue_terminal_apc(&mut self, payload: &str) -> crate::error::Result<bool>;
+}
+
+impl Canopy {
     /// Return the active modes, newest first. The default mode is not listed.
     pub fn active_modes(&self) -> Vec<&str>;
+
+    /// Move the driver clock forward by `duration`, and wake the driver, so
+    /// deadlines within it fall due at once: toasts end, polls run, and
+    /// timed states settle. Scripts reach it as `canopy.advance`.
+    pub fn advance_clock(&mut self, duration: Duration) -> crate::error::Result<()>;
 
     /// Return a handle for submitting automation work to this app's UI thread.
     pub fn automation_handle(&self) -> AutomationHandle;
@@ -799,11 +1056,13 @@ impl Canopy {
     /// Return the look of each cursor role.
     pub fn cursor_looks(&self) -> &CursorLooks;
 
-    /// Make `mode` the newest active mode. A mode that is already active
-    /// moves to the top.
+    /// Make `mode` the newest active mode, held for the root, so it is
+    /// active wherever the focus is. A mode that is already active moves to
+    /// the top. A menu that waits for its key stays newer, and the mode is
+    /// the newest once the menu takes its key.
     ///
-    /// An empty name is an error, and so is entering a mode while a menu
-    /// waits for its key. A failed call changes nothing.
+    /// An empty name is an error, and so is the name of the waiting menu. A
+    /// failed call changes nothing.
     pub fn enter_mode(&mut self, mode: &str) -> crate::error::Result<()>;
 
     /// Explain where `key` would go for a node or the current focus.
@@ -817,24 +1076,44 @@ impl Canopy {
         key: Key,
     ) -> crate::error::Result<KeyRouteExplanation>;
 
-    /// Remove `mode` from the active modes, wherever it is in the stack.
+    /// Return the block mosaic characters that the terminal draws well.
+    pub fn glyphs(&self) -> Glyphs;
+
+    /// Drop the root's hold on `mode`, which removes it wherever it is in the
+    /// stack unless a widget also holds it.
     ///
-    /// Leaving a mode that is not active changes nothing. An empty name is an
-    /// error, and so is the name of a menu that waits for its key.
+    /// Leaving a mode that the root does not hold changes nothing. An empty
+    /// name is an error, and so is the name of a menu that waits for its
+    /// key.
     pub fn leave_mode(&mut self, mode: &str) -> crate::error::Result<()>;
+
+    /// Return the key bindings `menu` would offer from a node or the
+    /// current focus, if it opened now.
+    pub fn menu_bindings(
+        &self,
+        focus: Option<NodeId>,
+        menu: &str,
+    ) -> crate::error::Result<Vec<AvailableBinding<Key>>>;
 
     /// Return the newest active mode, or the empty string for the default
     /// mode.
     pub fn mode(&self) -> &str;
 
-    /// Return the retained notices, oldest first.
+    /// Return the notice log, which also answers which notices show.
+    pub fn notice_log(&self) -> &NoticeLog;
+
+    /// Return the notice log's entries, oldest first.
     ///
-    /// A failure from an input binding, a widget handler, or a poll that
+    /// The log keeps the newest 100 notices of every level. A failure from an
+    /// input binding, a widget handler, or a poll that
     /// [`Error::is_notice`](crate::error::Error::is_notice) classifies as a
-    /// notice is recorded here while the application keeps running. The
-    /// newest notice is shown until the next input event. The queue keeps the
-    /// newest 32.
+    /// notice is recorded here as an error while the application keeps
+    /// running, and shows as a toast. A widget posts other notices with
+    /// [`Context::notify`](crate::Context::notify).
     pub fn notices(&self) -> &[Notice];
+
+    /// Post a notice now, as a script does.
+    pub fn notify(&mut self, post: NoticePost);
 
     /// Return the palette of the active theme.
     pub fn palette(&self) -> &Palette;
@@ -856,6 +1135,10 @@ impl Canopy {
     /// Replace parts of a cursor role's look, in this theme and every later
     /// one.
     pub fn set_cursor_look(&mut self, role: &str, patch: CursorLookPatch);
+
+    /// Set the block mosaic characters that the terminal draws well. Sizes
+    /// can depend on them, so a change lays the frame out again.
+    pub fn set_glyphs(&mut self, glyphs: Glyphs);
 
     /// Switch to the theme `palette`, reapplying every widget style rule set.
     pub fn set_theme(&mut self, palette: Palette);
@@ -1015,6 +1298,19 @@ impl ChangeOutcome {
     pub fn changed(self) -> bool;
 }
 
+/// What became of a call to a widget that may be busy, from
+/// [`ContextExt::with_widget_mut_or_post`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Delivery {
+    /// The call ran at once.
+    Ran,
+    /// The widget was busy, and the call runs as the outermost dispatch
+    /// completes.
+    Posted,
+    /// The stamp had expired, so the call did not run.
+    Expired,
+}
+
 /// The result of an event handler.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EventOutcome {
@@ -1022,6 +1318,68 @@ pub enum EventOutcome {
     Handle,
     /// The event was not handled and will bubble up the tree.
     Ignore,
+}
+
+/// What a widget builds when it mounts, held with what it builds it from.
+///
+/// A widget that builds children or other parts in
+/// [`Widget::on_mount`] keeps them in one `Mount`. The pending value `P`
+/// holds what the mount needs, such as options and callbacks; the mounted
+/// value `M` holds what the mount built, such as child node ids. The mount
+/// keeps `P`, so a widget mounts again from it after an unmount. Callbacks
+/// that a mount used to move out of the widget belong in `P` as shared
+/// values (`Rc`), or are rebuilt from it.
+///
+/// A widget value can mount more than once: a failed tree edit runs
+/// [`Widget::on_unmount`] on the widgets it mounted, and a retained widget
+/// mounts again when it is next attached. Each widget's `on_unmount` calls
+/// [`Mount::unmount`], so the next mount starts from the pending value.
+///
+/// A pending value that the mount consumes, such as an `Option` it takes,
+/// builds only once. Such a widget mounts once, and its next mount reports
+/// the missing value as an error.
+///
+/// The value is in one of two states: pending, with only `P`, or mounted,
+/// with `P` and `M`.
+#[derive(Clone, Debug)]
+pub struct Mount<P, M> {/* private fields */}
+
+impl<P, M> Mount<P, M> {
+    /// Return whether the parts are mounted.
+    pub fn is_mounted(&self) -> bool;
+
+    /// Build the mounted parts with `f`, from the pending value.
+    ///
+    /// A failure leaves the value pending, so a later mount can try again. A
+    /// value that is already mounted is an error, and stays as it is.
+    pub fn mount(
+        &mut self,
+        f: impl FnOnce(&mut P) -> crate::error::Result<M>,
+    ) -> crate::error::Result<()>;
+
+    /// Return the mounted parts, or an error that the widget is not mounted.
+    pub fn mounted(&self) -> crate::error::Result<&M>;
+
+    /// Return the mounted parts mutably, or an error that the widget is not
+    /// mounted.
+    pub fn mounted_mut(&mut self) -> crate::error::Result<&mut M>;
+
+    /// Hold `pending` until the widget mounts.
+    pub fn new(pending: P) -> Self;
+
+    /// Return the pending value, in either state.
+    pub fn pending(&self) -> &P;
+
+    /// Return the pending value mutably, in either state.
+    pub fn pending_mut(&mut self) -> &mut P;
+
+    /// Return the pending value and the mounted parts together, or an error
+    /// that the widget is not mounted.
+    pub fn split_mut(&mut self) -> crate::error::Result<(&mut P, &mut M)>;
+
+    /// Drop the mounted parts and return to pending. A pending value stays
+    /// as it is.
+    pub fn unmount(&mut self);
 }
 
 /// Opaque identifier for a node in an application tree.
@@ -1037,11 +1395,14 @@ impl FromArgValue for NodeId {}
 impl ToArgValue for NodeId {}
 
 /// A node name, which consists of lowercase ASCII alphanumeric characters, plus
-/// underscores.
+/// underscores. A clone shares the name's text.
 #[derive(Clone, Debug, Display, Eq, Hash, PartialEq, PartialEq<&str>)]
 pub struct NodeName {/* private fields */}
 
 impl NodeName {
+    /// Return the name's text.
+    pub fn as_str(&self) -> &str;
+
     /// Takes a string and munges it into a valid node name. It does this by
     /// first converting the string to snake case, then removing all invalid
     /// characters.
@@ -1143,13 +1504,14 @@ impl Setup {
         hook: fn(_: &mut dyn Context) -> crate::error::Result<()>,
     );
 
-    /// Register a hook that runs against the root context whenever the shown
-    /// notice changes: after a notice is recorded, before the next frame, and
-    /// when input dismisses it, before that input routes.
+    /// Register a hook that runs against the root context before the next
+    /// frame whenever the notice log changes: after a notice is recorded, and
+    /// when a toast ends early. A toast that ends on its time changes nothing
+    /// here; its widget polls the clock.
     ///
-    /// A hook reads the shown notice with
-    /// [`ViewContext::notice`](crate::ViewContext::notice). Registering a name
-    /// again replaces its hook. Hooks run in name order.
+    /// A hook reads the notices with
+    /// [`ViewContext::notice_log`](crate::ViewContext::notice_log). Registering
+    /// a name again replaces its hook. Hooks run in name order.
     pub fn register_notice_hook(
         &mut self,
         name: &'static str,
@@ -1162,6 +1524,9 @@ impl Setup {
     /// frame preparation, before the user and project `init.luau` modules.
     pub fn register_startup_script(&mut self, name: &str, source: &str)
     -> crate::error::Result<()>;
+
+    /// Set the block mosaic characters that the terminal draws well.
+    pub fn set_glyphs(&mut self, glyphs: Glyphs);
 
     /// Replace the motion settings.
     pub fn set_motion(&mut self, settings: MotionSettings);
@@ -1186,18 +1551,37 @@ impl !Sync for Setup {}
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TypedId<T> {/* private fields */}
 
+/// A call on a widget and its context, which
+/// [`Context::with_widget_dyn_mut_or_post`] runs now or later.
+pub type WidgetCall =
+    Box<dyn FnOnce(&mut dyn Widget, &mut dyn Context) -> crate::error::Result<()>>;
+
+/// A widget node and the incarnation it held when the stamp was taken.
+///
+/// A node keeps its ID when its widget is replaced, so work that belongs to
+/// one widget checks the stamp: a stamp of a node that is gone, or that holds
+/// another widget now, has expired.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct WidgetStamp {/* private fields */}
+
+impl WidgetStamp {
+    /// Return the node.
+    #[must_use]
+    pub const fn node(self) -> NodeId;
+}
+
 /// Build a [`Color`](crate::style::Color) from a `#RRGGBB` or `RRGGBB` literal
 /// at compile time.
 #[macro_export]
 macro_rules! rgb {
     ($hex:literal) => { ... };
 }
-/// Define a typed slot for slots.
+/// Define a typed key for a keyed child.
 ///
 /// # Examples
 ///
 /// ```
-/// use canopy::{ChildSlot, Widget, slot};
+/// use canopy::{Widget, slot, tree::ChildSlot};
 ///
 /// slot!(Editor);
 /// impl Widget for Editor {}
@@ -1215,7 +1599,6 @@ macro_rules! slot {
     ($vis:vis $name:ident : $widget:ty) => { ... };
 }
 pub mod commands {
-    //! Keyed child collection helpers.
     //! Command definition and dispatch.
 
     pub use ruau::declaration;
@@ -1314,13 +1697,13 @@ pub mod commands {
 
     impl FromArgValue for usize {}
 
-    impl<T> FromArgValue for BTreeMap<String, T> where T: FromArgValue {}
+    impl<T: FromArgValue> FromArgValue for BTreeMap<String, T> {}
 
-    impl<T> FromArgValue for HashMap<String, T> where T: FromArgValue {}
+    impl<T: FromArgValue> FromArgValue for HashMap<String, T> {}
 
     impl<T> FromArgValue for Option<T> where T: FromArgValue {}
 
-    impl<T> FromArgValue for T where T: CommandArg {}
+    impl<T> FromArgValue for T where T: crate::commands::CommandArg {}
 
     impl<T> FromArgValue for Vec<T> where T: FromArgValue {}
 
@@ -1377,9 +1760,9 @@ pub mod commands {
 
     impl ToArgValue for usize {}
 
-    impl<T> ToArgValue for BTreeMap<String, T> where T: ToArgValue {}
+    impl<T: ToArgValue> ToArgValue for BTreeMap<String, T> {}
 
-    impl<T> ToArgValue for HashMap<String, T> where T: ToArgValue {}
+    impl<T: ToArgValue> ToArgValue for HashMap<String, T> {}
 
     impl<T> ToArgValue for Option<T> where T: ToArgValue {}
 
@@ -1651,7 +2034,7 @@ pub mod commands {
 
     impl CommandRequirement {
         /// Return the stable scripting label.
-        pub fn as_str(self) -> &'static str;
+        pub fn label(self) -> &'static str;
     }
 
     /// Resolution of a command dispatch target.
@@ -1796,19 +2179,16 @@ pub mod commands {
         args: &CommandArgs,
     ) -> Result<ArgValue, CommandError>;
 
-    /// Wrapper for fallible serde argument conversion.
-    pub struct SerdeArg<T>(pub T);
-
-    impl<T> SerdeArg<T>
-    where
-        T: Serialize,
-    {
-        /// Encode a serde argument into ArgValue, returning conversion errors.
-        pub fn try_to_arg_value(self) -> Result<ArgValue, CommandError>;
-    }
-
     /// Read-only, erased command eligibility hook.
-    pub type StatusFn = fn(_: &dyn Any, _: &dyn ViewContext) -> crate::error::Result<CommandStatus>;
+    ///
+    /// The hook gets the arguments of the call it judges. A hook that reads them
+    /// decodes them as the command does; the arguments of a listing that names no
+    /// call are empty.
+    pub type StatusFn = fn(
+        _: &dyn Any,
+        _: &dyn ViewContext,
+        _: &CommandArgs,
+    ) -> crate::error::Result<CommandStatus>;
 
     /// Normalize named argument keys for lookup.
     #[doc(hidden)]
@@ -1905,6 +2285,10 @@ pub mod error {
          a widget notifies its host with Context::post"
         )]
         WidgetRunning(NodeId),
+        /// A modal opened on the subtree or region of a modal whose close is
+        /// queued. The close commits when the dispatch that queued it ends.
+        #[error("the modal is closing: open it again after the dispatch that closes it")]
+        ModalClosing,
         /// Node-bound widget operation failure with its original source.
         #[error("{kind} {operation} for node {node:?} at {path}: {source}")]
         NodeOperation {
@@ -1920,10 +2304,14 @@ pub mod error {
             #[source]
             source: Box<Self>,
         },
-        /// Invalid input or operation.
+        /// Invalid input or operation. This is a fatal runtime error: a poll or
+        /// a handler that returns it ends the run. An application's own failure
+        /// is [`Error::app`], which the runtime reports as a notice.
         #[error("invalid: {0}")]
         Invalid(String),
-        /// Requested item was not found.
+        /// Requested item was not found. This is a fatal runtime error: a poll or
+        /// a handler that returns it ends the run. An application's own failure
+        /// is [`Error::app`], which the runtime reports as a notice.
         #[error("not found: {0}")]
         NotFound(String),
         /// A live node stores a different widget type than requested.
@@ -2014,6 +2402,11 @@ pub mod error {
     }
 
     impl Error {
+        /// Wrap an application's own failure, as [`Self::App`].
+        ///
+        /// A caller converts a foreign error with `.map_err(Error::app)`.
+        pub fn app(error: impl Into<Box<dyn Send + std::error::Error + Sync>>) -> Self;
+
         /// Return whether this failure is a notice: an operation's own failure,
         /// which the runtime reports while the application keeps running.
         ///
@@ -2041,7 +2434,7 @@ pub mod error {
 
     impl From<ParseError> for Error {}
 
-    impl From<RecvError> for Error {}
+    impl From<TurnError> for Error {}
 
     impl From<canopy_geom::Error> for Error {}
 
@@ -2164,7 +2557,7 @@ pub mod error {
 
     impl ScriptErrorKind {
         /// Return the stable protocol label for this category.
-        pub const fn as_str(self) -> &'static str;
+        pub const fn label(self) -> &'static str;
     }
 
     impl JsonSchema for ScriptErrorKind {}
@@ -2198,6 +2591,8 @@ pub mod input {
         pub action: BindingActionKind,
         /// Intent name, present when the action is an intent.
         pub intent: Option<IntentName>,
+        /// Menu name, present when the action opens a menu.
+        pub menu: Option<String>,
         /// Phase relative to widget input handling.
         pub phase: BindingPhase,
         /// Declarative command details, absent for opaque script callbacks and
@@ -2294,6 +2689,24 @@ pub mod input {
         pub phase: Option<BindingPhase>,
     }
 
+    impl BindingOptions {
+        /// Leave the binding out of shortcut help. Routing is unaffected.
+        #[must_use]
+        pub fn hidden(self) -> Self;
+
+        /// Options for a binding in `tier`, shown in help, with no path, phase,
+        /// or source.
+        pub fn new(tier: BindingTier, description: impl Into<String>) -> Self;
+
+        /// Match only routes that `path` selects.
+        #[must_use]
+        pub fn with_path(self, path: PathFilter) -> Self;
+
+        /// Run in `phase` relative to the widget.
+        #[must_use]
+        pub fn with_phase(self, phase: BindingPhase) -> Self;
+    }
+
     /// Binding phase relative to widget input handling.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub enum BindingPhase {
@@ -2305,11 +2718,11 @@ pub mod input {
     }
 
     impl BindingPhase {
+        /// Parse a scripting label into a binding phase.
+        pub fn from_label(value: &str) -> Option<Self>;
+
         /// Return a stable scripting and diagnostic label.
         pub fn label(&self) -> &'static str;
-
-        /// Parse a scripting label into a binding phase.
-        pub fn parse(value: &str) -> Option<Self>;
     }
 
     /// Owned snapshot of the effective bindings for one focus context.
@@ -2543,6 +2956,20 @@ pub mod input {
             /// Exact intent names the modal admits from application bindings.
             intents: &'static [&'static str],
         },
+        /// Admit these framework groups first, then every global binding, the
+        /// application bindings scoped to the owner's subtree, and the bindings
+        /// of a transient mode, on the bounded modal route.
+        ///
+        /// A binding is scoped to the owner's subtree when it names a path that
+        /// does not also match the path enclosing the owner. A host's menu keys
+        /// scoped to the owner reach the modal, and so do the keys of a menu they
+        /// open, while bindings with no path, or with a path that names a region
+        /// around the owner, stay out. A modal that takes ordinary keys, such as
+        /// a table's arrows and letters, uses this to keep a host's menus.
+        Scoped {
+            /// Framework groups the modal admits, the owner's first.
+            groups: &'static [FrameworkBindingGroup],
+        },
         /// Admit ordinary application bindings on the bounded modal route.
         Application,
     }
@@ -2560,6 +2987,54 @@ pub mod input {
         pub dim_target: Option<NodeId>,
         /// Binding ownership admitted by this scope.
         pub bindings: ModalBindings,
+    }
+
+    /// An owner's record of its modal, of kind `K`.
+    #[derive(Clone, Debug, Default, Eq, PartialEq)]
+    pub enum ModalSession<K> {
+        /// No modal is open.
+        Closed,
+        /// A modal is open.
+        Open {
+            /// The modal's scope.
+            token: ModalToken,
+            /// What the modal is for.
+            kind: K,
+        },
+        /// A close was queued, and the scope is not gone yet.
+        Closing {
+            /// The modal's scope.
+            token: ModalToken,
+        },
+    }
+
+    impl<K> ModalSession<K> {
+        /// Reconcile, then return whether a new modal may open.
+        pub fn can_open(&mut self, ctx: &(impl ?Sized + ViewContext)) -> bool;
+
+        /// Queue the close of the open modal. On success the session is
+        /// `Closing`, and the kind is returned; on failure it stays `Open`.
+        pub fn close(
+            &mut self,
+            ctx: &mut (impl ?Sized + Context),
+        ) -> crate::error::Result<Option<K>>;
+
+        /// Whether a modal is open, and not closing.
+        pub fn is_open(&self) -> bool;
+
+        /// The open modal's kind.
+        pub fn kind(&self) -> Option<&K>;
+
+        /// Record a modal that opened. The owner checks [`Self::can_open`]
+        /// first.
+        pub fn opened(&mut self, token: ModalToken, kind: K);
+
+        /// Return to `Closed` when the modal's scope is gone, and move an open
+        /// session whose close another route queued to `Closing`.
+        pub fn reconcile(&mut self, ctx: &(impl ?Sized + ViewContext));
+
+        /// The token of a modal that is open or closing.
+        pub fn token(&self) -> Option<ModalToken>;
     }
 
     /// Opaque identity of one modal, unique across applications.
@@ -2602,6 +3077,15 @@ pub mod input {
         /// Return the intent name, such as `canopy.nav.up`.
         #[must_use]
         pub const fn name(self) -> &'static str;
+
+        /// Return the scroll this intent makes in a view that does not hold a
+        /// cursor.
+        ///
+        /// `Up`, `Down`, `Left`, and `Right` scroll one line, `PageUp` and
+        /// `PageDown` one page, and `First` and `Last` to the top and the
+        /// bottom.
+        #[must_use]
+        pub const fn scroll_op(self) -> ScrollOp;
     }
 
     /// What would act first on a key.
@@ -2707,7 +3191,6 @@ pub mod input {
     }
 
     pub mod key {
-        //! Keyboard event types.
         //! This module contains the core primitives to represent keyboard input.
 
         /// Alt-only modifier state.
@@ -3007,6 +3490,12 @@ pub mod layout {
         End,
     }
 
+    impl Align {
+        /// Return the offset of `content` aligned within `available`. Content
+        /// that does not fit starts at zero.
+        pub fn offset(self, content: u32, available: u32) -> u32;
+    }
+
     /// Child layout results for canvas computations.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct CanvasChild {
@@ -3031,8 +3520,15 @@ pub mod layout {
         /// Extent of children outer rects.
         pub fn children_extent(&self) -> Size;
 
-        /// Construct a canvas context from a child slice.
-        pub fn new(children: &'a [CanvasChild]) -> Self;
+        /// The block mosaic characters that the terminal draws well, as
+        /// [`MeasureConstraints::glyphs`] carries them. A widget whose canvas
+        /// depends on its symbols reads them here, so that its canvas matches
+        /// what it renders.
+        pub fn glyphs(&self) -> Glyphs;
+
+        /// Construct a canvas context from a child slice and the terminal's
+        /// glyphs.
+        pub fn new(children: &'a [CanvasChild], glyphs: Glyphs) -> Self;
     }
 
     /// Content-box measurement constraints.
@@ -3049,6 +3545,9 @@ pub mod layout {
     impl Constraint {
         /// Return true if this constraint is exact.
         pub fn is_exact(self) -> bool;
+
+        /// Return the bound of `AtMost` or `Exact`, or `None` when unbounded.
+        pub fn limit(self) -> Option<u32>;
     }
 
     /// Stack direction for children.
@@ -3160,6 +3659,16 @@ pub mod layout {
         /// For columns this aligns the complete child group on the main axis. For
         /// rows it aligns each child on the cross axis. Stacks align each child.
         pub align_vertical: Align,
+        /// Start each child where its natural width would sit centered, and
+        /// extend it to the end of the content area.
+        ///
+        /// A child's natural width is its measured width under an unbounded
+        /// width. Content at the child's left edge then reads centered, while the
+        /// child still reaches the right edge of the content area, where its
+        /// scrollbar sits. A child that measures zero, which has no natural
+        /// width, and a child at least as wide as the content area fill it. This
+        /// replaces `align_horizontal` in columns and stacks, and a row rejects it.
+        pub center_natural: bool,
     }
 
     impl Layout {
@@ -3175,6 +3684,11 @@ pub mod layout {
         #[must_use]
         pub fn align_vertical(self, align: Align) -> Self;
 
+        /// Set whether each child starts where its natural width would sit
+        /// centered, and extends to the end, as the field of that name says.
+        #[must_use]
+        pub fn center_natural(self, center: bool) -> Self;
+
         /// Column layout with measured sizing on both axes.
         pub fn column() -> Self;
 
@@ -3185,11 +3699,19 @@ pub mod layout {
         /// Fill available space with flex sizing on both axes.
         pub fn fill() -> Self;
 
-        /// Convenience: fixed outer height without a `Fixed` enum.
+        /// Fix the outer height at `n`: set both height bounds, and measure the
+        /// height.
+        ///
+        /// A fixed axis is never a flex axis, so a flex parent gives it exactly
+        /// `n`.
         #[must_use]
         pub fn fixed_height(self, n: u32) -> Self;
 
-        /// Convenience: fixed outer width without a `Fixed` enum.
+        /// Fix the outer width at `n`: set both width bounds, and measure the
+        /// width.
+        ///
+        /// A fixed axis is never a flex axis, so a flex parent gives it exactly
+        /// `n`.
         #[must_use]
         pub fn fixed_width(self, n: u32) -> Self;
 
@@ -3289,17 +3811,32 @@ pub mod layout {
         pub align_horizontal: Option<Align>,
         /// Override for [`Layout::align_vertical`].
         pub align_vertical: Option<Align>,
+        /// Override for [`Layout::center_natural`].
+        pub center_natural: Option<bool>,
     }
 
     impl LayoutOverride {
         /// Apply constraints and validate both the widget and resulting layout.
         pub fn apply(self, base: Layout) -> Result<Layout, LayoutValidationError>;
 
-        /// Set both outer height bounds.
+        /// Set whether each child starts where its natural width would sit
+        /// centered, as [`Layout::center_natural`] does.
+        #[must_use]
+        pub fn center_natural(self, center: bool) -> Self;
+
+        /// Fix the outer height at `value`: set both height bounds, and measure the
+        /// height.
+        ///
+        /// A fixed axis is never a flex axis, so a flex parent gives it exactly
+        /// `value`.
         #[must_use]
         pub fn fixed_height(self, value: u32) -> Self;
 
-        /// Set both outer width bounds.
+        /// Fix the outer width at `value`: set both width bounds, and measure the
+        /// width.
+        ///
+        /// A fixed axis is never a flex axis, so a flex parent gives it exactly
+        /// `value`.
         #[must_use]
         pub fn fixed_width(self, value: u32) -> Self;
 
@@ -3346,6 +3883,10 @@ pub mod layout {
             /// Padding axis name.
             axis: &'static str,
         },
+        /// A row centers its children's natural widths, which only a column or a
+        /// stack can.
+        #[error("a row cannot center its children's natural widths")]
+        CenterNaturalRow,
         /// A fraction bound lies outside `(0, 1]`.
         #[error("{axis} fraction {numerator}/{denominator} must lie in (0, 1]")]
         InvalidFraction {
@@ -3365,6 +3906,10 @@ pub mod layout {
         pub width: Constraint,
         /// Height constraint.
         pub height: Constraint,
+        /// The block mosaic characters that the terminal draws well. A widget
+        /// whose size depends on its symbols, such as big text, reads them here,
+        /// so that it measures as it renders.
+        pub glyphs: Glyphs,
     }
 
     impl MeasureConstraints {
@@ -3380,6 +3925,9 @@ pub mod layout {
 
         /// Return the main axis constraint.
         pub fn main(&self, direction: Direction) -> Constraint;
+
+        /// Constraints on width and height, with the default glyphs.
+        pub fn new(width: Constraint, height: Constraint) -> Self;
 
         /// Containers: request wrapping.
         pub fn wrap(&self) -> Measurement;
@@ -3417,8 +3965,9 @@ pub mod layout {
         /// and use `Nearest` on the others.
         Center,
         /// Place the rectangle's start `context` cells past the viewport origin,
-        /// clamping to the scrollable range. Text reads top to bottom, so only
-        /// the vertical axis offsets; the horizontal axis uses `Nearest`.
+        /// reducing context to keep a fitting rectangle visible in the settled
+        /// viewport, and clamping to the scrollable range. Only the vertical axis
+        /// offsets; the horizontal axis uses `Nearest`.
         Top(u32),
     }
 
@@ -3491,6 +4040,10 @@ pub mod layout {
         /// that axis less one line, so consecutive pages keep one line of
         /// overlap.
         Pages(ScrollDirection, u32),
+        /// Scroll to the top of the canvas, and keep the horizontal offset.
+        Top,
+        /// Scroll to the bottom of the canvas, and keep the horizontal offset.
+        Bottom,
     }
 
     impl ScrollOp {
@@ -3598,7 +4151,7 @@ pub mod path {
         /// Construct an empty path.
         pub fn empty() -> Self;
 
-        /// Construct a path from a slice of components.
+        /// Construct a path from its components.
         pub fn new<I>(v: I) -> Self
         where
             I: IntoIterator,
@@ -3727,6 +4280,35 @@ pub mod render {
         pub fn rendered_text(&self) -> String;
     }
 
+    /// The block mosaic characters that the terminal draws well.
+    ///
+    /// Which characters a terminal draws cleanly depends on the terminal and its
+    /// font, and Canopy cannot detect it. An application sets it, and widgets
+    /// that draw pictures or large text, such as image views, font banners, and
+    /// big text, choose their symbols from it.
+    #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+    pub enum Glyphs {
+        /// The block elements, plus the octants, sextants, bars, and smooth
+        /// mosaics of Symbols for Legacy Computing. It draws the best pictures,
+        /// and it is the default. Some fonts lack these mosaics.
+        #[default]
+        Full,
+        /// The block elements, U+2580 to U+259F, except the shades. Nearly every
+        /// terminal font has them, so this is the fallback for a font that lacks
+        /// the mosaics of the full set.
+        Blocks,
+    }
+
+    impl Glyphs {
+        /// Every setting.
+        pub const ALL: [Self; 2] = _;
+        /// The setting with a name, as [`Self::name`] gives it.
+        pub fn from_name(name: &str) -> Option<Self>;
+
+        /// The name of the setting, in lower case.
+        pub fn name(self) -> &'static str;
+    }
+
     /// Global motion settings.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub struct MotionSettings {
@@ -3734,8 +4316,13 @@ pub mod render {
         pub enabled: bool,
         /// Most samples a second of motion that changes continuously.
         pub max_fps: u32,
-        /// Time without input after which repeating motion pauses at rest.
+        /// Time without input after which repeating motion pauses at rest, so an
+        /// application left open wakes for nothing. It is long, because an
+        /// operator who reads or thinks gives no input and still watches.
         pub idle_pause: Duration,
+        /// Time without input after which the primary cursor stops blinking and
+        /// shows steady, as desktop cursors do.
+        pub blink_pause: Duration,
     }
 
     /// A render backend that discards all output.
@@ -3774,6 +4361,10 @@ pub mod render {
         /// Fill a rectangle with a specified character. Writes out of bounds will
         /// be clipped.
         pub fn fill(&mut self, style: &str, r: Rect, c: char) -> crate::error::Result<()>;
+
+        /// The block mosaic characters that the terminal draws well, as the
+        /// application set them.
+        pub fn glyphs(&self) -> Glyphs;
 
         /// Push a style layer.
         pub fn push_layer(&mut self, name: &str);
@@ -3821,12 +4412,12 @@ pub mod render {
             ch: char,
         ) -> crate::error::Result<()>;
 
+        /// Resolve a style by name without the effect stack. A widget that
+        /// applies the effects itself, after its own drawing, starts here.
+        pub fn resolve_base_style(&self, name: &str) -> Style;
+
         /// Resolve a style by name and apply the current effect stack.
         pub fn resolve_style(&self, name: &str) -> Style;
-
-        /// Apply a named style to the painted grapheme at a point, preserving its
-        /// text.
-        pub fn restyle(&mut self, style: &str, point: Point);
 
         /// Paint styled runs left to right from the start of `l`, clipped to it.
         ///
@@ -3843,7 +4434,27 @@ pub mod render {
         /// Print text in the specified line. If the text is wider than the
         /// rectangle, it will be truncated; if it is shorter, it will be padded.
         pub fn text(&mut self, style: &str, l: Line, txt: &str) -> crate::error::Result<()>;
+
+        /// Run `paint` with `effect` on top of the effect stack, so every style
+        /// that it resolves takes the effect too.
+        pub fn with_effect<R>(
+            &mut self,
+            effect: Effect,
+            paint: impl FnOnce(&mut Render<'_>) -> R,
+        ) -> R;
+
+        /// Run `paint` on a renderer whose point zero lies at `origin` of this
+        /// one. Its drawing clips to this renderer's visible cells at or past
+        /// `origin`, so a widget can paint a part of its view through code that
+        /// draws from point zero.
+        pub fn with_origin<R>(
+            &mut self,
+            origin: Point,
+            paint: impl FnOnce(&mut Render<'_>) -> R,
+        ) -> R;
     }
+
+    impl !Sync for Render {}
 
     /// Limits for a materialized visible render target.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -3946,7 +4557,6 @@ pub mod render {
     }
 
     pub mod cursor {
-        //! Cursor and position helpers.
         //! Soft cursors: roles, looks, and the declarations widgets make while they
         //! render.
         //!
@@ -4126,6 +4736,33 @@ pub mod render {
 pub mod runtime {
     //! The runtime: turns, published frames, polls and wakes, and notices.
 
+    /// Maximum toasts that show at once. A newer toast ends the oldest early.
+    pub const TOAST_LIMIT: usize = 4;
+
+    /// Tells a worker that a newer request or a cancel replaced its job.
+    #[derive(Clone, Debug)]
+    pub struct CancelToken {/* private fields */}
+
+    impl CancelToken {
+        /// Return the flag under the token, for an API that takes an
+        /// `Arc<AtomicBool>`.
+        pub fn flag(&self) -> Arc<AtomicBool>;
+
+        /// Return whether a newer request or a cancel replaced the job.
+        pub fn is_cancelled(&self) -> bool;
+    }
+
+    /// What the runtime knows about a failure it caught.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct Failure {
+        /// Stable failure category, as script error payloads report it.
+        pub kind: ScriptErrorKind,
+        /// Where the failure arose.
+        pub source: NoticeSource,
+        /// Node the binding, handler, or poll ran on, when known.
+        pub node: Option<NodeId>,
+    }
+
     /// Identifier of an immutable publication.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct FrameId(pub u64);
@@ -4150,6 +4787,17 @@ pub mod runtime {
         pub fn size(&self) -> Size;
     }
 
+    /// A request that a worker took from a [`request_slot`].
+    #[derive(Debug)]
+    pub struct Job<T> {
+        /// The request.
+        pub request: T,
+        /// The generation that [`SlotSender::send`] returned for the request.
+        pub generation: u64,
+        /// Set when a newer request or a cancel replaces the job.
+        pub cancel: CancelToken,
+    }
+
     /// Owned identity, geometry, and semantics for one live arena node.
     #[derive(Clone, Debug, PartialEq)]
     pub struct NodeSnapshot {
@@ -4160,7 +4808,7 @@ pub mod runtime {
         /// Children in source order.
         pub children: Vec<NodeId>,
         /// Widget path name.
-        pub name: String,
+        pub name: NodeName,
         /// Explicit application identity.
         pub identity: Option<NodeIdentity>,
         /// Whether the root tree contains this node.
@@ -4185,24 +4833,134 @@ pub mod runtime {
     pub struct NodeWakeHandle {/* private fields */}
 
     impl NodeWakeHandle {
+        /// Return whether the registered lifetime of this handle has ended, so
+        /// that a wake would report [`WakeOutcome::Expired`]. The lifetime ends
+        /// when its node is removed or replaced, when a node-and-attachment
+        /// lifetime's node detaches, or when the runtime is gone. A poisoned
+        /// registry counts as ended: its application has panicked.
+        ///
+        /// The query queues nothing, so a holder of many handles, such as a
+        /// list of widgets to notify, can prune the ended ones without waking
+        /// the live ones.
+        pub fn is_expired(&self) -> bool;
+
         /// Queue one owner poll, coalesce with existing work, or report expiration.
         pub fn wake(&self) -> crate::error::Result<WakeOutcome>;
     }
 
-    /// A recoverable failure, reported to the user and to scripts.
+    /// One entry in the notice log.
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct Notice {
-        /// Human-readable failure message.
+        /// Identity of this entry.
+        pub id: NoticeId,
+        /// Human-readable message.
         pub message: String,
-        /// Stable failure category, as script error payloads report it.
-        pub kind: ScriptErrorKind,
-        /// Where the failure arose.
-        pub source: NoticeSource,
-        /// Node the binding, handler, or poll ran on, when known.
-        pub node: Option<NodeId>,
+        /// How the notice reads and shows.
+        pub level: NoticeLevel,
+        /// Driver clock time of the latest post this entry holds.
+        pub at: Instant,
+        /// How long the notice shows as a toast after `at`.
+        pub duration: Duration,
+        /// How many posts this entry holds: 1 for a notice posted once.
+        pub repeats: u32,
+        /// The caught failure, for a failure the runtime recorded.
+        pub failure: Option<Failure>,
+        /* private fields */
     }
 
-    /// Where a notice arose.
+    impl Notice {
+        /// Return the count a repeated notice shows after its message, such as
+        /// "×3", or `None` for a notice posted once. A view styles the count apart
+        /// from the message.
+        pub fn count_label(&self) -> Option<String>;
+
+        /// Return when the notice's toast time ends.
+        pub fn ends(&self) -> Instant;
+    }
+
+    /// Identity of one entry in the notice log, unique for the life of the
+    /// runtime.
+    #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+    pub struct NoticeId(_);
+
+    impl NoticeId {
+        /// Return the number scripts see.
+        pub fn get(self) -> u64;
+    }
+
+    /// How a notice reads, and how it shows.
+    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+    pub enum NoticeLevel {
+        /// An outcome, such as an entry moved to the trash.
+        Info,
+        /// A refusal that needs no action, such as a key with nothing to act on.
+        Warning,
+        /// A failure.
+        Error,
+    }
+
+    impl NoticeLevel {
+        /// Return how long a toast of this level shows unless its post names
+        /// another duration: longer for worse news.
+        pub const fn default_duration(self) -> Duration;
+
+        /// Return the level a scripting label names.
+        pub fn from_label(label: &str) -> Option<Self>;
+
+        /// Return a stable scripting label.
+        pub fn label(self) -> &'static str;
+    }
+
+    /// The notice log, and which of its notices show.
+    #[derive(Debug, Default)]
+    pub struct NoticeLog {/* private fields */}
+
+    impl NoticeLog {
+        /// Return the retained notices, oldest first.
+        pub fn entries(&self) -> &[Notice];
+
+        /// Return whether `notice` shows at `now`, as a toast in its time.
+        pub fn is_live(&self, notice: &Notice, now: Instant) -> bool;
+
+        /// Return the toasts that show at `now`, oldest first.
+        pub fn live_toasts(&self, now: Instant) -> Vec<&Notice>;
+
+        /// Return when the next live toast ends, if one shows at `now`.
+        pub fn next_toast_end(&self, now: Instant) -> Option<Instant>;
+    }
+
+    /// A notice that a widget or script asks to show.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct NoticePost {/* private fields */}
+
+    impl NoticePost {
+        /// Return how long the notice shows as a toast.
+        pub fn duration(&self) -> Duration;
+
+        /// Post a failure.
+        pub fn error(message: impl Into<String>) -> Self;
+
+        /// Post an outcome, such as an entry moved to the trash.
+        pub fn info(message: impl Into<String>) -> Self;
+
+        /// Return the level.
+        pub fn level(&self) -> NoticeLevel;
+
+        /// Return the message.
+        pub fn message(&self) -> &str;
+
+        /// Post a notice of `level`.
+        pub fn new(level: NoticeLevel, message: impl Into<String>) -> Self;
+
+        /// Post a refusal that needs no action.
+        pub fn warning(message: impl Into<String>) -> Self;
+
+        /// Show the toast for `duration` in place of its level's default.
+        #[must_use]
+        pub fn with_duration(self, duration: Duration) -> Self;
+    }
+
+    /// Where a failure arose.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum NoticeSource {
         /// A binding's command or callback failed.
@@ -4226,6 +4984,71 @@ pub mod runtime {
         Node,
         /// End when the widget is detached, replaced, or removed.
         Attachment,
+    }
+
+    /// What a poll of a [`Worker`] found.
+    #[derive(Debug, Default)]
+    pub struct Replies<R> {
+        /// The replies that arrived since the last poll, oldest first.
+        pub replies: Vec<R>,
+        /// Whether the thread has gone: it returned or panicked, and sends no
+        /// more replies.
+        pub gone: bool,
+    }
+
+    /// The receiver has gone, so the slot takes no request.
+    #[derive(Clone, Copy, Debug, Display, Eq, PartialEq, std::error::Error)]
+    pub struct SlotClosed;
+
+    /// The receiving half of a [`request_slot`], which a worker thread holds.
+    ///
+    /// Dropping the receiver cancels the running job, and each later
+    /// [`SlotSender::send`] fails.
+    #[derive(Debug)]
+    pub struct SlotReceiver<T> {/* private fields */}
+
+    impl<T> SlotReceiver<T> {
+        /// Wait for the next request. Return `None` when every sender is gone.
+        pub fn recv(&self) -> Option<Job<T>>;
+    }
+
+    impl<T> Drop for SlotReceiver<T> {}
+
+    /// The sending half of a [`request_slot`].
+    ///
+    /// Dropping the last sender cancels the running job and ends the worker's
+    /// [`SlotReceiver::recv`].
+    #[derive(Clone, Debug)]
+    pub struct SlotSender<T> {/* private fields */}
+
+    impl<T> SlotSender<T> {
+        /// Drop the waiting request, cancel the running job, and advance the
+        /// generation, so a late result of the running job is no longer current.
+        /// Return the new generation.
+        pub fn cancel(&self) -> u64;
+
+        /// Return the current generation.
+        pub fn generation(&self) -> u64;
+
+        /// Put `request` in the box, cancel the running job, and return the
+        /// generation of the new request.
+        pub fn send(&self, request: T) -> Result<u64, SlotClosed>;
+    }
+
+    impl<T> Drop for SlotSender<T> {}
+
+    /// A turn that failed, with the exit that the turn requested before it
+    /// failed.
+    ///
+    /// A turn takes the exit request on every path, so no request survives into
+    /// the next turn. `?` converts it to [`Error`], keeping the inner error and
+    /// dropping the code; a host that exits on request reads `exit_code` first.
+    #[derive(Debug, Display, std::error::Error)]
+    pub struct TurnError {
+        /// The failure.
+        pub error: Error,
+        /// Exit status requested in the turn, if any.
+        pub exit_code: Option<i32>,
     }
 
     /// One runtime input.
@@ -4263,6 +5086,12 @@ pub mod runtime {
         pub exit_code: Option<i32>,
     }
 
+    /// Wakes the owner when a worker thread ends, by return or by panic.
+    #[derive(Debug)]
+    pub struct WakeOnExit(pub NodeWakeHandle);
+
+    impl Drop for WakeOnExit {}
+
     /// Result of requesting a poll through a node wake handle.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum WakeOutcome {
@@ -4293,6 +5122,44 @@ pub mod runtime {
         pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>>;
     }
 
+    /// A shared value with a revision. Each update wakes the widgets that watch it.
+    ///
+    /// A producer, often a background thread, changes the value with
+    /// [`update`](Self::update). A widget calls [`watch`](Self::watch) in
+    /// `on_mount`, keeps the revision it returns, and compares it with
+    /// [`changed`](Self::changed) in `poll`. Only the latest value matters: two
+    /// updates between polls wake the widget once, and it reads the second value.
+    #[derive(Clone, Debug, Default)]
+    pub struct Watch<T> {/* private fields */}
+
+    impl<T> Watch<T> {
+        /// Return whether the revision moved past `seen`, and set `seen` to it.
+        pub fn changed(&self, seen: &mut u64) -> bool;
+
+        /// Change the value without a new revision or a wake, as a reader that
+        /// drains part of it.
+        pub fn drain<R>(&self, f: impl FnOnce(&mut T) -> R) -> R;
+
+        /// Hold `value` at revision 0, with no watchers.
+        pub fn new(value: T) -> Self;
+
+        /// Read the value.
+        pub fn read<R>(&self, f: impl FnOnce(&T) -> R) -> R;
+
+        /// Return the current revision.
+        pub fn revision(&self) -> u64;
+
+        /// Change the value, advance the revision, and wake each watcher.
+        pub fn update<R>(&self, f: impl FnOnce(&mut T) -> R) -> R;
+
+        /// Wake `handle` on each update, and return the current revision. A second
+        /// handle for the same widget replaces the first.
+        ///
+        /// The revision comes from the same lock as the registration, so an update
+        /// either shows in the returned revision or wakes `handle`.
+        pub fn watch(&self, handle: NodeWakeHandle) -> u64;
+    }
+
     /// Optional application observations, without arbitrary widget serialization.
     #[derive(Clone, Debug, Default, PartialEq)]
     pub struct WidgetSemantics {
@@ -4312,6 +5179,85 @@ pub mod runtime {
         pub activation_status: Option<CommandStatus>,
     }
 
+    /// One background thread with a request slot and a channel of replies.
+    ///
+    /// A widget keeps the worker and polls it from `Widget::poll`. A request
+    /// replaces a waiting one and cancels a running one. Each reply wakes the
+    /// owner of the worker's wake handle, and so does the end of the thread, by
+    /// return or by panic, so the owner's next poll sees a worker that has gone
+    /// and can start another. Dropping the worker closes its slot, which ends
+    /// the thread once its job returns.
+    #[derive(Debug)]
+    pub struct Worker<Q, R> {/* private fields */}
+
+    impl<Q, R> Worker<Q, R> {
+        /// Cancel the running job and drop the waiting request, and return the
+        /// new generation.
+        pub fn cancel(&self) -> u64;
+
+        /// Make a worker of the two ends that a thread would hold the others
+        /// of, as a test does to stand in for the thread.
+        pub fn from_parts(requests: SlotSender<Q>, replies: std::sync::mpsc::Receiver<R>) -> Self;
+
+        /// Return the generation of the last send or cancel. A reply is current
+        /// while its job's generation equals it.
+        pub fn generation(&self) -> u64;
+
+        /// Take every reply that waits, and say whether the thread has gone.
+        pub fn poll(&self) -> Replies<R>;
+
+        /// Queue `request`, replacing a waiting one and cancelling a running
+        /// one, and return its generation.
+        ///
+        /// # Errors
+        ///
+        /// Fails when the thread has gone.
+        pub fn send(&self, request: Q) -> Result<u64, SlotClosed>;
+    }
+
+    impl<Q: 'static + Send, R: 'static + Send> Worker<Q, R> {
+        /// Start a thread that serves each job with `serve` and sends the reply
+        /// it returns, if any, as [`Self::spawn`] does. The thread ends when the
+        /// worker drops, or when nobody reads its replies.
+        ///
+        /// # Errors
+        ///
+        /// Fails when the thread cannot start.
+        pub fn serve(
+            name: impl Into<String>,
+            wake: NodeWakeHandle,
+            capacity: usize,
+            serve: impl 'static + FnMut(Job<Q>) -> Option<R> + Send,
+        ) -> std::io::Result<Self>;
+
+        /// Start a thread named `name` that runs `run` with the receiving half
+        /// of the request slot and a sender of replies. Each reply wakes the
+        /// owner of `wake`, and at most `capacity` replies wait at once. The
+        /// thread ends when `run` returns, which it should do once
+        /// [`SlotReceiver::recv`] returns `None` or a send fails.
+        ///
+        /// # Errors
+        ///
+        /// Fails when the thread cannot start.
+        pub fn spawn(
+            name: impl Into<String>,
+            wake: NodeWakeHandle,
+            capacity: usize,
+            run: impl 'static + FnOnce(SlotReceiver<Q>, WakeSender<R>) + Send,
+        ) -> std::io::Result<Self>;
+    }
+
+    impl !Sync for Worker {}
+
+    /// Create a request box that holds at most one request: a new request
+    /// replaces a waiting one and cancels a running one.
+    ///
+    /// A widget keeps the sender and a worker thread loops on
+    /// [`SlotReceiver::recv`]. Each send and cancel advances the generation, so a
+    /// result is current only while its job's generation equals
+    /// [`SlotSender::generation`].
+    pub fn request_slot<T>() -> (SlotSender<T>, SlotReceiver<T>);
+
     /// Create a bounded channel whose sends poll the owner of `handle`.
     ///
     /// `capacity` bounds the values in flight; a full channel blocks `send`
@@ -4322,17 +5268,13 @@ pub mod runtime {
     ) -> (WakeSender<T>, std::sync::mpsc::Receiver<T>);
 }
 
-#[expect(
-    clippy::multiple_inherent_impl,
-    reason = "LuauHost methods are split by compilation and detached invocation concerns."
-)]
 pub mod script {
     //! Scripting support.
 
-    /// Base `canopy` scripting API declarations and native registration.
+    /// Callback marshalled onto the UI thread for live automation.
     pub type AutomationCallback = Box<dyn FnOnce(&mut Canopy) + Send + 'static>;
 
-    /// Base `canopy` scripting API declarations and native registration.
+    /// Handle for submitting automation work to a live canopy runloop.
     #[derive(Clone)]
     pub struct AutomationHandle {/* private fields */}
 
@@ -4352,11 +5294,11 @@ pub mod script {
         pub fn submit_eval(&self, request: EvalRequest) -> crate::error::Result<EvalTicket>;
     }
 
-    /// Base `canopy` scripting API declarations and native registration.
+    /// Globally unique evaluation identifier, never reused by another application.
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub struct EvalId(pub u64);
 
-    /// Base `canopy` scripting API declarations and native registration.
+    /// Completed script value or failure.
     pub struct EvalOutcome {
         /// Evaluation that completed.
         pub id: EvalId,
@@ -4376,7 +5318,7 @@ pub mod script {
         pub fn into_result(self) -> crate::error::Result<ArgValue>;
     }
 
-    /// Base `canopy` scripting API declarations and native registration.
+    /// One top-level script request. An evaluation's origin is always the root.
     #[derive(Clone, Debug)]
     pub struct EvalRequest {
         /// Owned Luau source.
@@ -4394,7 +5336,12 @@ pub mod script {
         pub fn timeout(self, timeout: Duration) -> Self;
     }
 
-    /// Base `canopy` scripting API declarations and native registration.
+    /// Completion receiver that is awaited outside the UI thread.
+    ///
+    /// The public receiver is intentionally the futures oneshot type: evaluation
+    /// completion is a single-consumer event, and wrapping it would duplicate the
+    /// same polling and cancellation contract. Dropping the completion receiver
+    /// cancels queued or active evaluation work on its next driver turn.
     pub struct EvalTicket {
         /// Accepted queue identity, including failed admission results.
         pub id: EvalId,
@@ -4402,7 +5349,7 @@ pub mod script {
         pub completion: futures_channel::oneshot::Receiver<EvalOutcome>,
     }
 
-    /// Base `canopy` scripting API declarations and native registration.
+    /// A named, reproducible application state.
     #[derive(Clone)]
     pub struct Fixture {
         /// Fixture name.
@@ -4424,7 +5371,7 @@ pub mod script {
         ) -> Self;
     }
 
-    /// Base `canopy` scripting API declarations and native registration.
+    /// Serializable metadata about a registered fixture.
 #[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize)]
     pub struct FixtureInfo {
         /// Fixture name.
@@ -4486,9 +5433,6 @@ pub mod script {
 
         /// Return true when the result contains failing diagnostics.
         pub fn has_errors(&self) -> bool;
-
-        /// Consume the result and return its diagnostics.
-        pub fn into_diagnostics(self) -> Vec<ScriptCheckDiagnostic>;
     }
 
     /// Severity of a checked Luau source diagnostic.
@@ -4503,7 +5447,7 @@ pub mod script {
 
     impl JsonSchema for ScriptCheckSeverity {}
 
-    /// Base `canopy` scripting API declarations and native registration.
+    /// Record of one script evaluation.
     #[derive(Clone, Debug)]
     pub struct ScriptJournalEntry {
         /// Monotonic journal id.
@@ -4524,7 +5468,7 @@ pub mod script {
         pub duration_ms: u64,
     }
 
-    /// Base `canopy` scripting API declarations and native registration.
+    /// Typed source of one script-journal entry.
     #[derive(Clone, Debug, Display, Eq, PartialEq)]
     pub enum ScriptOrigin {
         /// Top-level application evaluation.
@@ -4539,7 +5483,7 @@ pub mod script {
         DefaultBindings(String),
     }
 
-    /// Base `canopy` scripting API declarations and native registration.
+    /// Authority granted to scripts loaded from an application-declared root.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub enum ScriptTrust {
         /// Do not mount, inspect, require, or execute this root.
@@ -4550,14 +5494,105 @@ pub mod script {
     }
 }
 
+pub mod status {
+    //! Status items: the styled runs a widget exposes for a status line.
+    //!
+    //! A widget describes its status with
+    //! [`Widget::status`](crate::Widget::status), and a status line asks its
+    //! sources for their items as it renders, so the line follows their state with
+    //! no update calls. Each run names a style path, which resolves under the layer
+    //! of the line that draws it, so a host styles status through its ordinary
+    //! rules.
+
+    /// One unit of status: a group of runs that shows, shortens, or hides as a
+    /// whole.
+    ///
+    /// When a line cannot fit every item, it shortens the item of lowest priority
+    /// that has a compact form, and otherwise hides it, until the rest fit.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct StatusItem {
+        /// Stable identity, for scripts and tests.
+        pub id: Cow<'static, str>,
+        /// The end of the line the item gathers at.
+        pub side: StatusSide,
+        /// How long the item keeps its place: a line short of room shortens and
+        /// hides items of lower priority first.
+        pub priority: i32,
+        /// The runs the item shows.
+        pub spans: Vec<StatusSpan>,
+        /// Shorter runs the item shows before it hides, when the full ones do not
+        /// fit.
+        pub compact: Option<Vec<StatusSpan>>,
+    }
+
+    impl StatusItem {
+        /// Gather the item at the end of the line.
+        #[must_use]
+        pub fn at_end(self) -> Self;
+
+        /// Set the shorter runs the item shows before it hides.
+        #[must_use]
+        pub fn compact(self, spans: impl IntoIterator<Item = StatusSpan>) -> Self;
+
+        /// Return whether the item shows nothing.
+        pub fn is_empty(&self) -> bool;
+
+        /// An empty item at the start of the line, of priority zero.
+        pub fn new(id: impl Into<Cow<'static, str>>) -> Self;
+
+        /// Set the item's priority.
+        #[must_use]
+        pub fn priority(self, priority: i32) -> Self;
+
+        /// Append a run that resolves `style`.
+        #[must_use]
+        pub fn span(self, style: impl Into<Cow<'static, str>>, text: impl Into<String>) -> Self;
+
+        /// Append runs.
+        #[must_use]
+        pub fn spans(self, spans: impl IntoIterator<Item = StatusSpan>) -> Self;
+    }
+
+    /// The end of a status line an item gathers at.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub enum StatusSide {
+        /// The start of the line, after the items before it.
+        #[default]
+        Start,
+        /// The end of the line, before the items after it.
+        End,
+    }
+
+    /// One styled run of status text.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct StatusSpan {
+        /// Style path the run resolves, under the drawing line's layer.
+        pub style: Cow<'static, str>,
+        /// Text the run shows.
+        pub text: String,
+    }
+
+    impl StatusSpan {
+        /// A run that resolves `style`.
+        pub fn new(style: impl Into<Cow<'static, str>>, text: impl Into<String>) -> Self;
+
+        /// A run in the line's own text style.
+        pub fn plain(text: impl Into<String>) -> Self;
+
+        /// Return the columns the run takes.
+        pub fn width(&self) -> u32;
+    }
+
+    /// Return the columns `spans` take.
+    pub fn spans_width(spans: &[StatusSpan]) -> u32;
+}
+
 pub mod style {
     //! Styling and color helpers.
 
     /// Colors over time: stops over one run, a run length, and a repeat.
     #[derive(Clone, Debug, PartialEq)]
     pub struct Animation {
-        /// Colors over one run, as gradient stops are colors over space.
-        pub stops: Vec<GradientStop>,
         /// Length of one run.
         pub duration: Duration,
         /// What follows one run.
@@ -4593,6 +5628,9 @@ pub mod style {
         /// Return the color that frames show at rest: the last stop of a single
         /// run, and the first stop of a repeating one.
         pub fn rest(&self) -> Color;
+
+        /// The stops in offset order. An animation always has at least one.
+        pub fn stops(&self) -> &[GradientStop];
 
         /// Replace the easing.
         #[must_use]
@@ -4831,14 +5869,13 @@ pub mod style {
     pub struct GradientSpec {
         /// Gradient angle in degrees (0 = left to right, 90 = top to bottom).
         pub angle_deg: f32,
-        /// Ordered list of gradient stops.
-        pub stops: Vec<GradientStop>,
         /// The space that mixes colors between stops.
         pub mix: Mix,
         /// How the gradient moves across its rectangle. `None` holds it still.
         pub drift: Option<Drift>,
         /// When a drifting gradient holds at rest.
         pub pause: Pause,
+        /* private fields */
     }
 
     impl GradientSpec {
@@ -4848,6 +5885,9 @@ pub mod style {
         /// Map all colors in this gradient through a transform.
         #[must_use]
         pub fn map_colors(&self, f: impl Fn(Color) -> Color) -> Self;
+
+        /// The stops in offset order. A gradient always has at least one.
+        pub fn stops(&self) -> &[GradientStop];
 
         /// Move the gradient across its rectangle.
         #[must_use]
@@ -4919,6 +5959,13 @@ pub mod style {
         /// Resolve the paint at a location, at rest.
         pub fn resolve(&self, rect: Rect, point: Point) -> Color;
 
+        /// Resolve the paint at `(x, y)` within `rect`, in cells from its top
+        /// left corner, at rest. Unlike [`Self::resolve`], which takes the middle
+        /// of a cell, the position can fall anywhere, so a gradient resolves finer
+        /// than a cell. A position outside `rect` takes the color at its nearest
+        /// end.
+        pub fn resolve_within(&self, rect: Rect, x: f32, y: f32) -> Color;
+
         /// Construct a solid paint.
         pub fn solid(color: Color) -> Self;
 
@@ -4968,8 +6015,9 @@ pub mod style {
     /// When repeating motion holds at rest.
     #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
     pub enum Pause {
-        /// While the operator is idle or the terminal lacks focus. Decoration
-        /// pauses so, and costs nothing while nobody watches it.
+        /// While the terminal lacks focus, or after the operator has given no
+        /// input for the idle pause, minutes by default. Decoration pauses so,
+        /// and costs nothing while nobody watches it.
         #[default]
         Idle,
         /// Never. A busy indicator moves for as long as it shows, so that the
@@ -5049,7 +6097,7 @@ pub mod style {
         /// # Example
         ///
         /// ```
-        /// use canopy::style::{StyleMap, solarized};
+        /// use canopy::style::{Color, StyleMap};
         ///
         /// let mut style_map = StyleMap::new();
         /// style_map
@@ -5122,6 +6170,9 @@ pub mod style {
         Disabled,
         /// The widget is pressed or explicitly active.
         Pressed,
+        /// The widget holds a value its owner cannot use, such as an expression
+        /// that does not compile.
+        Invalid,
     }
 
     impl WidgetState {
@@ -5136,18 +6187,7 @@ pub mod style {
     #[doc(hidden)]
     pub const fn hex_byte(high: u8, low: u8) -> u8;
 
-    pub mod animation {
-        //! Colors that change over time.
-        //!
-        //! An [`Animation`] is to time what a gradient is to space: colors at stops
-        //! over one run. Canopy renders every animation at rest, and evaluates it only
-        //! when it emits cells to the terminal.
-
-        pub use crate::style::{Animation, AnimationStart, Easing, Pause, Repeat};
-    }
-
     pub mod effects {
-        //! Style effects system.
         //! Style effects system for transforming styles during rendering.
         //!
         //! Effects are transformations applied to styles that inherit through the node
@@ -5264,6 +6304,10 @@ pub mod style {
             pub frame_title: Color,
             /// Primary accent: focus and selection.
             pub accent: Color,
+            /// The box around the pane with focus among panes side by side, whose
+            /// ground leans toward it. It stays apart from the accent, which marks
+            /// selections inside the pane.
+            pub focus: Color,
             /// Foreground on panel backgrounds, one step away from `fg`.
             pub muted_fg: Color,
             /// Quiet foreground a step below `muted_fg`: placeholders, gutters, and
@@ -5299,8 +6343,8 @@ pub mod style {
 
         impl Palette {
             /// Return the ground of a pane that holds focus: the background tinted
-            /// toward the accent, so the pane that takes keys stands out among panes
-            /// side by side without a border.
+            /// faintly toward the focus colour, so the pane that takes keys stands
+            /// out among panes side by side.
             pub fn focus_bg(&self) -> Color;
 
             /// Build the shared rule set for this palette.
@@ -5371,6 +6415,16 @@ pub mod terminal {
 pub mod text {
     //! Text utilities.
 
+    /// The extended grapheme clusters of a string, from [`graphemes`].
+    ///
+    /// An ASCII byte before another ASCII byte is a cluster of its own, so only
+    /// the stretches around other characters go through Unicode segmentation.
+    pub struct Graphemes<'a> {/* private fields */}
+
+    impl<'a> Iterator for Graphemes<'a> {
+        type Item = &'a str;
+    }
+
     /// Which end of a string a truncation drops when it does not fit.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub enum Truncate {
@@ -5386,6 +6440,28 @@ pub mod text {
         pub fn apply(self, s: &str, budget: usize) -> Cow<'_, str>;
     }
 
+    /// How [`wrap_with`] breaks text into lines.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct WrapOptions {
+        /// Break a word at its hyphens, as `textwrap` does by default.
+        pub break_hyphens: bool,
+        /// Wrap each line of the text as its own paragraph, so a line break
+        /// always starts a new line, and a blank line gives an empty line.
+        pub paragraphs: bool,
+        /// At most this many lines. The last line of a text that does not fit
+        /// ends with ` …`.
+        pub max_lines: Option<usize>,
+    }
+
+    impl WrapOptions {
+        /// Hyphen breaks, no paragraphs, and no line limit: the defaults of
+        /// `textwrap`.
+        pub const PLAIN: Self = _;
+        /// Paragraphs, no hyphen breaks, and no line limit: the form of prose in
+        /// a view.
+        pub const PROSE: Self = _;
+    }
+
     /// Return the cells one grapheme occupies at `column`, expanding a tab to the
     /// next multiple of `tab_stop`.
     pub fn cell_width(grapheme: &str, column: usize, tab_stop: usize) -> usize;
@@ -5393,12 +6469,36 @@ pub mod text {
     /// Expand tabs into spaces using the configured tab stop.
     pub fn expand_tabs(s: &str, tab_stop: usize) -> Cow<'_, str>;
 
+    /// Split `s` into extended grapheme clusters with their byte offsets, as
+    /// `UnicodeSegmentation::grapheme_indices(s, true)` does, but faster for
+    /// text that is mostly ASCII.
+    pub fn grapheme_indices(s: &str) -> impl Iterator<Item = (usize, &str)>;
+
     /// Return the display width of a grapheme cluster, capped at terminal cell
     /// widths.
     pub fn grapheme_width(grapheme: &str) -> usize;
 
+    /// Split `s` into extended grapheme clusters, as
+    /// `UnicodeSegmentation::graphemes(s, true)` does, but faster for text that
+    /// is mostly ASCII.
+    pub fn graphemes(s: &str) -> Graphemes<'_>;
+
+    /// Return whether `s` is printable ASCII, which is one grapheme and one
+    /// column per byte. The check is a byte scan, so the common case avoids
+    /// grapheme segmentation.
+    pub fn printable_ascii(s: &str) -> bool;
+
     /// Slice a string by display columns, returning the substring and its width.
     pub fn slice_by_columns(s: &str, start: usize, max: usize) -> (&str, usize);
+
+    /// Return the kept head and the marker that shorten `s` to `budget` display
+    /// columns by dropping its tail.
+    ///
+    /// The head borrows from `s`, so a caller can tell where it ends, as a row
+    /// painted in styled runs needs. Text that fits keeps no marker. A budget of
+    /// one or two columns holds the marker alone, as [`split_start`] describes.
+    #[must_use]
+    pub fn split_end(s: &str, budget: usize) -> (&str, &'static str);
 
     /// Return the marker and the kept tail that shorten `s` to `budget` display
     /// columns by dropping its head.
@@ -5433,12 +6533,25 @@ pub mod text {
     /// This is the one width measure: layout, measurement, and painting agree on
     /// it because it counts grapheme widths as rendering does.
     pub fn width(s: &str) -> u32;
+
+    /// Wrap `s` with [`WrapOptions::PROSE`].
+    #[must_use]
+    pub fn wrap(s: &str, width: u32) -> Vec<String>;
+
+    /// Wrap `s` at word boundaries to lines of at most `width` columns, as
+    /// `options` says.
+    ///
+    /// A `width` of zero counts as one. A word wider than `width` breaks across
+    /// lines. An empty text gives one empty line, and a trailing line break adds
+    /// no line. The function does not expand tabs.
+    #[must_use]
+    pub fn wrap_with(s: &str, width: u32, options: WrapOptions) -> Vec<String>;
 }
 
 pub mod tree {
     //! Tree structure: slots, identities, and focus traversal.
 
-    /// A typed slot for slots.
+    /// A typed key for a keyed child.
     ///
     /// This trait associates a string key with a specific widget type, providing
     /// compile-time type safety for keyed child access.
@@ -5446,7 +6559,7 @@ pub mod tree {
     /// Use the [`crate::slot!`] macro to define keys:
     ///
     /// ```
-    /// use canopy::{ChildSlot, Widget, slot};
+    /// use canopy::{Widget, slot, tree::ChildSlot};
     ///
     /// pub struct Modal;
     /// impl Widget for Modal {}

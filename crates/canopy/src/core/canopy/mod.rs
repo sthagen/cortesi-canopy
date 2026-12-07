@@ -8,16 +8,18 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, mpsc},
     thread::{self, ThreadId},
+    time::Duration,
 };
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
 use super::{
     inputmap,
-    notice::{Notice, NoticeSource},
-    poll::Poller,
+    notice::{Notice, NoticeLog, NoticePost, NoticeSource},
+    poll::{Clock, Poller, SystemClock},
     snapshot::FrameSnapshot,
     termbuf::{RenderLimits, TermBuf},
+    world::CoreOwner,
 };
 
 mod builder;
@@ -28,6 +30,10 @@ pub use motion::MotionSettings;
 mod leave_tests;
 #[cfg(test)]
 mod motion_tests;
+#[cfg(test)]
+mod observe_tests;
+#[cfg(test)]
+mod pointer_tests;
 mod rendering;
 #[cfg(test)]
 mod rendering_tests;
@@ -42,13 +48,15 @@ pub use setup::{Register, Setup};
 mod post_tests;
 #[cfg(test)]
 mod snapshot_tests;
+mod sync;
 #[cfg(any(test, feature = "testing"))]
 mod testing;
 #[cfg(test)]
 mod tests;
 mod turn;
 pub use turn::{
-    EvalId, EvalOutcome, EvalRequest, EvalTicket, FrameId, TurnInput, TurnOutcome, TurnSelector,
+    EvalId, EvalOutcome, EvalRequest, EvalTicket, FrameId, TurnError, TurnInput, TurnOutcome,
+    TurnSelector,
 };
 #[cfg(test)]
 mod turn_cleanup_tests;
@@ -63,6 +71,7 @@ use crate::{
     error::Result,
     geom::{PointI32, Size},
     input::{Event, key::Key},
+    render::Glyphs,
     style::{
         StyleMap, WidgetStyles,
         themes::{self, Palette},
@@ -134,7 +143,7 @@ pub struct Canopy {
     mode_hooks: Hooks,
     /// Hooks run when a binding or the mode stack changes.
     binding_hooks: Hooks,
-    /// Hooks run after the shown notice changes.
+    /// Hooks run after the notice log changes.
     notice_hooks: Hooks,
     /// Trace for the most recent key or mouse routing pass.
     route_trace: Vec<RouteTraceEntry>,
@@ -172,6 +181,8 @@ pub struct Canopy {
     motion: motion::MotionState,
     /// Hook that takes Ctrl+C before the terminal adapter exits on it.
     interrupt_hook: Option<InterruptHook>,
+    /// Progress that automation observes through a terminal.
+    terminal_sync: sync::TerminalSync,
 }
 
 /// Frame geometry and the buffers the frame pipeline owns.
@@ -185,6 +196,18 @@ struct FrameState {
     snapshot: Option<Arc<FrameSnapshot>>,
     /// Last successfully emitted terminal frame, invalidated by output failure.
     emitted_buf: Option<Arc<TermBuf>>,
+    /// A retired frame buffer that no one shares, which the next render
+    /// paints over instead of allocating.
+    spare_buf: Option<TermBuf>,
+}
+
+impl FrameState {
+    /// Keep `buffer` for the next render, if nothing else holds it.
+    fn retire(&mut self, buffer: Arc<TermBuf>) {
+        if let Ok(buffer) = Arc::try_unwrap(buffer) {
+            self.spare_buf = Some(buffer);
+        }
+    }
 }
 
 /// Callback marshalled onto the UI thread for live automation.
@@ -245,7 +268,9 @@ impl AutomationHandle {
         self.submit(Box::new(move |canopy| {
             let _ignored = tx.send(callback(canopy));
         }))?;
-        rx.recv()?
+        rx.recv().map_err(|_| {
+            error::Error::Driver("the UI thread dropped the automation request".into())
+        })?
     }
 }
 
@@ -256,8 +281,12 @@ impl Canopy {
         let (automation_tx, automation_rx) = mpsc::sync_channel(AUTOMATION_QUEUE_CAPACITY);
         let mut core = Core::new();
         core.invalidate(crate::Invalidation::Paint);
+        // The poller and the core share one clock, so advancing it moves both
+        // the deadlines and the time that widgets read.
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock::default());
+        core.clock = Arc::clone(&clock);
         Self {
-            poller: Poller::new(),
+            poller: Poller::with_clock(clock),
             driver: turn::Driver::new(tx.clone()),
             event_tx: tx,
             event_rx: Some(rx),
@@ -280,8 +309,18 @@ impl Canopy {
             cursor_patches: Vec::new(),
             motion: motion::MotionState::default(),
             interrupt_hook: None,
+            terminal_sync: sync::TerminalSync::default(),
             core,
         }
+    }
+
+    /// Move the driver clock forward by `duration`, and wake the driver, so
+    /// deadlines within it fall due at once: toasts end, polls run, and
+    /// timed states settle. Scripts reach it as `canopy.advance`.
+    pub fn advance_clock(&mut self, duration: Duration) -> Result<()> {
+        self.core.clock.advance(duration)?;
+        let _receiver_closed = self.event_tx.unbounded_send(AdapterEvent::Wake);
+        Ok(())
     }
 
     /// Return a handle for submitting automation work to this app's UI thread.
@@ -295,7 +334,7 @@ impl Canopy {
 
     /// Return the root node ID.
     pub fn root_id(&self) -> NodeId {
-        self.core.root_id()
+        self.core.root
     }
 
     /// Replace the root widget while preserving its stable node ID.
@@ -307,8 +346,8 @@ impl Canopy {
         W: Widget + 'static,
     {
         let root = self.root_id();
+        // The tree edit invalidates layout, which repaints.
         self.with_dispatch_boundary(|canopy| canopy.core.replace_subtree(root, widget))?;
-        self.core.invalidate(crate::Invalidation::Paint);
         Ok(TypedId::new(root))
     }
 
@@ -329,6 +368,20 @@ impl Canopy {
     /// Return the palette of the active theme.
     pub fn palette(&self) -> &Palette {
         &self.palette
+    }
+
+    /// Return the block mosaic characters that the terminal draws well.
+    pub fn glyphs(&self) -> Glyphs {
+        self.core.glyphs
+    }
+
+    /// Set the block mosaic characters that the terminal draws well. Sizes
+    /// can depend on them, so a change lays the frame out again.
+    pub fn set_glyphs(&mut self, glyphs: Glyphs) {
+        if self.core.glyphs != glyphs {
+            self.core.glyphs = glyphs;
+            self.core.invalidate(crate::Invalidation::Layout);
+        }
     }
 
     /// Switch to the theme `palette`, reapplying every widget style rule set.
@@ -369,7 +422,6 @@ impl Canopy {
     /// Apply cursor look rules to the current looks, and again after every
     /// theme switch.
     pub(crate) fn add_cursor_rules(&mut self, rules: CursorRules) {
-        rules(&self.palette, &mut self.cursor_looks);
         self.cursor_rules.push(rules);
         self.rebuild_cursor_looks();
         self.core.invalidate(crate::Invalidation::Paint);
@@ -420,7 +472,7 @@ impl Canopy {
                 operation: "prepare",
             });
         }
-        self.prepare_frame(false).map(|_| ())
+        self.prepare_frame(false)
     }
 
     /// Run a closure against the root context.
@@ -428,7 +480,7 @@ impl Canopy {
         &mut self,
         f: impl FnOnce(&mut dyn crate::Context) -> Result<R>,
     ) -> Result<R> {
-        self.with_context(self.core.root_id(), f)
+        self.with_context(self.core.root, f)
     }
 
     /// Run a closure against a mutable context bound to a node.
@@ -438,9 +490,7 @@ impl Canopy {
         f: impl FnOnce(&mut dyn crate::Context) -> Result<R>,
     ) -> Result<R> {
         let node = node.into();
-        if !self.core.nodes.contains_key(node) {
-            return Err(error::Error::NodeNotFound(node));
-        }
+        self.core.nodes.require(node)?;
         self.with_dispatch_boundary(|canopy| {
             canopy.core.invalidate(crate::Invalidation::Layout);
             let mut context = crate::core::context::CoreContext::new(&mut canopy.core, node);
@@ -454,9 +504,9 @@ impl Canopy {
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<R>,
     ) -> Result<R> {
-        let checkpoint = self.core.begin_dispatch();
-        let result = f(self);
-        let completion = self.core.finish_dispatch(checkpoint, result.is_ok());
+        let mut scope = self.enter_dispatch();
+        let result = f(&mut scope);
+        let completion = scope.finish(result.is_ok());
         result.and_then(|value| completion.map(|()| value))
     }
 
@@ -476,23 +526,23 @@ impl Canopy {
         node: Option<NodeId>,
         f: impl FnOnce(&mut Self) -> Result<R>,
     ) -> Result<R> {
-        let checkpoint = self.core.begin_dispatch();
-        let result = f(self);
-        let completion = self.core.finish_dispatch(checkpoint, result.is_ok());
+        let mut scope = self.enter_dispatch();
+        let result = f(&mut scope);
+        let completion = scope.finish_drain(result.is_ok());
         let value = result?;
         if let Err(error) = completion {
-            let (node, source) = match self.core.take_failed_post() {
+            let (node, source) = match error.post {
                 Some(post) => (Some(post.origin), post.source.unwrap_or(source)),
                 None => (node, source),
             };
-            self.notice_or_fail(error, source, node)?;
+            self.notice_or_fail(error.source, source, node)?;
         }
         Ok(value)
     }
 
     /// Run a closure against an immutable view of the root context.
     pub fn with_root_view<R>(&self, f: impl FnOnce(&dyn crate::ViewContext) -> R) -> R {
-        let context = crate::core::context::CoreViewContext::new(&self.core, self.core.root_id());
+        let context = crate::core::context::CoreViewContext::new(&self.core, self.core.root);
         f(&context)
     }
 
@@ -533,21 +583,29 @@ impl Canopy {
         self.core.input_map.mode()
     }
 
-    /// Make `mode` the newest active mode. A mode that is already active
-    /// moves to the top.
+    /// Make `mode` the newest active mode, held for the root, so it is
+    /// active wherever the focus is. A mode that is already active moves to
+    /// the top. A menu that waits for its key stays newer, and the mode is
+    /// the newest once the menu takes its key.
     ///
-    /// An empty name is an error, and so is entering a mode while a menu
-    /// waits for its key. A failed call changes nothing.
+    /// An empty name is an error, and so is the name of the waiting menu. A
+    /// failed call changes nothing.
     pub fn enter_mode(&mut self, mode: &str) -> Result<()> {
-        self.core.input_map.enter_mode(mode)
+        self.core
+            .input_map
+            .enter_mode(mode, inputmap::ModeHolder::Root)
     }
 
-    /// Remove `mode` from the active modes, wherever it is in the stack.
+    /// Drop the root's hold on `mode`, which removes it wherever it is in the
+    /// stack unless a widget also holds it.
     ///
-    /// Leaving a mode that is not active changes nothing. An empty name is an
-    /// error, and so is the name of a menu that waits for its key.
+    /// Leaving a mode that the root does not hold changes nothing. An empty
+    /// name is an error, and so is the name of a menu that waits for its
+    /// key.
     pub fn leave_mode(&mut self, mode: &str) -> Result<()> {
-        self.core.input_map.leave_mode(mode)
+        self.core
+            .input_map
+            .leave_mode(mode, inputmap::ModeHolder::Root)
     }
 
     /// Return the active modes, newest first. The default mode is not listed.
@@ -555,7 +613,7 @@ impl Canopy {
         self.core.input_map.active_modes()
     }
 
-    /// Return whether the mode stack, the bindings, or the shown notice
+    /// Return whether the mode stack, the bindings, or the notice log
     /// changed since their hooks last ran.
     pub(super) fn state_hooks_pending(&self) -> bool {
         self.mode_hooks
@@ -567,6 +625,8 @@ impl Canopy {
     }
 
     /// Run the mode, binding, and notice hooks once for the current state.
+    ///
+    /// Every due hook runs, and the first failure is the result.
     pub(super) fn run_state_hooks(&mut self) -> Result<()> {
         let mut hooks = self
             .mode_hooks
@@ -576,21 +636,40 @@ impl Canopy {
                 .take_due(self.core.input_map.input_generation()),
         );
         hooks.extend(self.notice_hooks.take_due(self.core.notices.generation()));
+        // Each due hook runs once for its generation, even after another
+        // fails; the first failure is the result, and none runs again until
+        // its state changes.
+        let mut result = Ok(());
         for hook in hooks {
-            self.with_root_context(hook)?;
+            let ran = self.with_root_context(hook);
+            if result.is_ok() {
+                result = ran;
+            }
         }
-        Ok(())
+        result
     }
 
-    /// Return the retained notices, oldest first.
+    /// Return the notice log's entries, oldest first.
     ///
-    /// A failure from an input binding, a widget handler, or a poll that
+    /// The log keeps the newest 100 notices of every level. A failure from an
+    /// input binding, a widget handler, or a poll that
     /// [`Error::is_notice`](crate::error::Error::is_notice) classifies as a
-    /// notice is recorded here while the application keeps running. The
-    /// newest notice is shown until the next input event. The queue keeps the
-    /// newest 32.
+    /// notice is recorded here as an error while the application keeps
+    /// running, and shows as a toast. A widget posts other notices with
+    /// [`Context::notify`](crate::Context::notify).
     pub fn notices(&self) -> &[Notice] {
         self.core.notices.entries()
+    }
+
+    /// Return the notice log, which also answers which notices show.
+    pub fn notice_log(&self) -> &NoticeLog {
+        &self.core.notices
+    }
+
+    /// Post a notice now, as a script does.
+    pub fn notify(&mut self, post: NoticePost) {
+        let now = self.core.clock.now();
+        self.core.notices.post(post, None, now);
     }
 
     /// Record a notice-class failure, or return any other failure.
@@ -603,19 +682,8 @@ impl Canopy {
         if !error.is_notice() {
             return Err(error);
         }
-        self.core.notices.record(Notice::new(&error, source, node));
-        Ok(())
-    }
-
-    /// Stop showing the newest notice because input arrived, and sync its
-    /// hooks at once, so an overlay that showed it hides before hit testing.
-    fn dismiss_notice(&mut self) -> Result<()> {
-        if !self.core.notices.dismiss() {
-            return Ok(());
-        }
-        for hook in self.notice_hooks.take_due(self.core.notices.generation()) {
-            self.with_root_context(hook)?;
-        }
+        let now = self.core.clock.now();
+        self.core.notices.record_failure(&error, source, node, now);
         Ok(())
     }
 
@@ -638,6 +706,16 @@ impl Canopy {
         focus: Option<NodeId>,
     ) -> Result<super::help::BindingSnapshot> {
         self.core.available_bindings(focus)
+    }
+
+    /// Return the key bindings `menu` would offer from a node or the
+    /// current focus, if it opened now.
+    pub fn menu_bindings(
+        &self,
+        focus: Option<NodeId>,
+        menu: &str,
+    ) -> Result<Vec<super::help::AvailableBinding<Key>>> {
+        self.core.menu_bindings(focus, menu)
     }
 
     /// Explain where `key` would go for a node or the current focus.

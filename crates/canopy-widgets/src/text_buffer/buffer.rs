@@ -1,11 +1,11 @@
 use std::{
+    borrow::Cow,
     mem,
     ops::{Deref, DerefMut},
 };
 
 use canopy::text;
-use ropey::Rope;
-use unicode_segmentation::UnicodeSegmentation;
+use ropey::{Rope, RopeSlice};
 
 use super::{
     Selection, TextPosition, TextRange,
@@ -61,10 +61,7 @@ impl TextBuffer {
         let rope = Rope::from_str(&text);
         let line_count = rope.len_lines();
         let last_line = line_count.saturating_sub(1);
-        let mut last_len = rope.line(last_line).len_chars();
-        if last_line + 1 < line_count {
-            last_len = last_len.saturating_sub(1);
-        }
+        let last_len = rope.line(last_line).len_chars();
         let selection = Selection::caret(TextPosition::new(last_line, last_len));
         Self {
             rope,
@@ -80,6 +77,18 @@ impl TextBuffer {
     /// Return the current buffer revision.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Continue the revisions of a buffer that this one replaces: the
+    /// revision becomes one past `previous`.
+    pub(crate) fn follow_revision(&mut self, previous: u64) {
+        self.revision = previous.saturating_add(1);
+    }
+
+    /// Estimate retained rope text and tree storage for worker preparation.
+    /// Rope capacity scans chunks; the factor covers tree metadata and slack.
+    pub(crate) fn storage_bytes(&self) -> usize {
+        self.rope.capacity().saturating_mul(2)
     }
 
     /// Return the current selection.
@@ -110,6 +119,23 @@ impl TextBuffer {
         self.rope.to_string()
     }
 
+    /// Return the position of the character that holds UTF-8 byte
+    /// `offset`. An offset past the end clamps to the end, and an offset in a
+    /// line's separator clamps to the end of that line.
+    pub fn position_of_offset(&self, offset: usize) -> TextPosition {
+        let index = self.rope.byte_to_char(offset.min(self.rope.len_bytes()));
+        let line = self.rope.char_to_line(index);
+        self.clamp_position(TextPosition::new(
+            line,
+            index - self.rope.line_to_char(line),
+        ))
+    }
+
+    /// Return the UTF-8 byte offset of `position`, clamped to the text.
+    pub fn offset_of_position(&self, position: TextPosition) -> usize {
+        self.rope.char_to_byte(self.position_to_char(position))
+    }
+
     /// Return the total number of logical lines.
     pub fn line_count(&self) -> usize {
         self.rope.len_lines()
@@ -117,44 +143,30 @@ impl TextBuffer {
 
     /// Return the line length in chars, excluding any trailing newline.
     pub fn line_char_len(&self, line: usize) -> usize {
-        let line = line.min(self.line_count().saturating_sub(1));
-        self.line_char_len_at(line)
+        self.line_slice(line).len_chars()
     }
 
-    /// Return the line length in chars without clamping the line index.
-    fn line_char_len_at(&self, line: usize) -> usize {
-        let slice = self.rope.line(line);
-        slice.len_chars() - self.line_separator_len(line)
+    /// Return a logical line without its separator. An index past the end
+    /// clamps to the last line.
+    fn line_slice(&self, line: usize) -> RopeSlice<'_> {
+        let last = self.line_count().saturating_sub(1);
+        let line = line.min(last);
+        without_separator(self.rope.line(line), line == last)
     }
 
-    /// Return the trailing separator length without changing stored bytes.
-    fn line_separator_len(&self, line: usize) -> usize {
-        if line + 1 == self.line_count() {
-            return 0;
-        }
-        let slice = self.rope.line(line);
-        let len = slice.len_chars();
-        if len >= 2 && slice.char(len - 2) == '\r' && slice.char(len - 1) == '\n' {
-            2
-        } else {
-            1
-        }
+    /// Return the text of each logical line in order, without its
+    /// separator, borrowed where the rope holds it in one piece.
+    pub fn lines(&self) -> impl Iterator<Item = Cow<'_, str>> {
+        let count = self.line_count();
+        self.rope
+            .lines()
+            .enumerate()
+            .map(move |(index, slice)| Cow::from(without_separator(slice, index + 1 == count)))
     }
 
     /// Return the text of a logical line without a trailing newline.
     pub fn line_text(&self, line: usize) -> String {
-        let line = line.min(self.line_count().saturating_sub(1));
-        self.line_text_at(line)
-    }
-
-    /// Return the text of a logical line without clamping the line index.
-    fn line_text_at(&self, line: usize) -> String {
-        let slice = self.rope.line(line);
-        let mut text = slice.to_string();
-        for _ in 0..self.line_separator_len(line) {
-            let _ = text.pop();
-        }
-        text
+        self.line_slice(line).to_string()
     }
 
     /// Take the pending line change, if any.
@@ -180,10 +192,10 @@ impl TextBuffer {
         let Some(mut transaction) = self.transaction.take() else {
             return;
         };
-        if transaction.is_empty() {
+        if transaction.edits.is_empty() {
             return;
         }
-        transaction.finish(self.selection);
+        transaction.after = self.selection;
         self.undo.push(transaction);
         self.redo.clear();
     }
@@ -194,8 +206,10 @@ impl TextBuffer {
         TextTransaction { buffer: self }
     }
 
-    /// Undo the most recent transaction.
+    /// Undo the most recent transaction. An open transaction commits first,
+    /// so its edits are the ones that go.
     pub fn undo(&mut self) -> bool {
+        self.commit_transaction();
         let Some(transaction) = self.undo.pop() else {
             return false;
         };
@@ -207,8 +221,11 @@ impl TextBuffer {
         true
     }
 
-    /// Redo the most recently undone transaction.
+    /// Redo the most recently undone transaction. An open transaction
+    /// commits first: one with edits starts a new history, which has
+    /// nothing to redo.
     pub fn redo(&mut self) -> bool {
+        self.commit_transaction();
         let Some(transaction) = self.redo.pop() else {
             return false;
         };
@@ -236,8 +253,8 @@ impl TextBuffer {
         self.rope.remove(start_char..end_char);
         self.rope.insert(start_char, text);
 
-        let edit = Edit::new(range, deleted, text.to_string());
-        let new_cursor = advance_position(range.start, text);
+        let edit = Edit::new(start_char, deleted, text.to_string());
+        let new_cursor = self.char_to_position(start_char.saturating_add(text.chars().count()));
         self.selection = Selection::caret(new_cursor);
         self.record_edit(edit, before);
         self.bump_revision(range, text);
@@ -252,23 +269,10 @@ impl TextBuffer {
         }
 
         let cursor = self.selection.head();
-        if cursor.column == 0 {
-            if !allow_line_wrap || cursor.line == 0 {
-                return false;
-            }
-            let prev_line = cursor.line.saturating_sub(1);
-            let prev_len = self.line_char_len(prev_line);
-            let start = TextPosition::new(prev_line, prev_len);
-            let end = TextPosition::new(cursor.line, 0);
-            self.replace_range(TextRange::new(start, end), "");
-            return true;
-        }
-
-        let line_text = self.line_text(cursor.line);
-        let prev = prev_grapheme_boundary(&line_text, cursor.column);
-        let start = TextPosition::new(cursor.line, prev);
-        let end = cursor;
-        self.replace_range(TextRange::new(start, end), "");
+        let Some(start) = self.step_left(cursor, allow_line_wrap) else {
+            return false;
+        };
+        self.replace_range(TextRange::new(start, cursor), "");
         true
     }
 
@@ -282,14 +286,8 @@ impl TextBuffer {
         from: TextPosition,
         allow_line_wrap: bool,
     ) -> Option<TextRange> {
-        if from.column >= self.line_char_len(from.line) {
-            if !allow_line_wrap || from.line + 1 >= self.line_count() {
-                return None;
-            }
-            return Some(TextRange::new(from, TextPosition::new(from.line + 1, 0)));
-        }
-        let next = next_grapheme_boundary(&self.line_text(from.line), from.column);
-        Some(TextRange::new(from, TextPosition::new(from.line, next)))
+        self.step_right(from, allow_line_wrap)
+            .map(|end| TextRange::new(from, end))
     }
 
     /// Delete the selection or the grapheme after the cursor.
@@ -309,37 +307,49 @@ impl TextBuffer {
 
     /// Move the cursor left by one grapheme.
     pub fn move_left(&mut self, allow_line_wrap: bool) -> bool {
-        let cursor = self.selection.head();
-        if cursor.column == 0 {
-            if !allow_line_wrap || cursor.line == 0 {
-                return false;
-            }
-            let prev_line = cursor.line - 1;
-            let prev_len = self.line_char_len(prev_line);
-            self.selection = Selection::caret(TextPosition::new(prev_line, prev_len));
-            return true;
-        }
-        let line_text = self.line_text(cursor.line);
-        let prev = prev_grapheme_boundary(&line_text, cursor.column);
-        self.selection = Selection::caret(TextPosition::new(cursor.line, prev));
-        true
+        self.move_to(self.step_left(self.selection.head(), allow_line_wrap))
     }
 
     /// Move the cursor right by one grapheme.
     pub fn move_right(&mut self, allow_line_wrap: bool) -> bool {
-        let cursor = self.selection.head();
-        let line_len = self.line_char_len(cursor.line);
-        if cursor.column >= line_len {
-            if !allow_line_wrap || cursor.line + 1 >= self.line_count() {
-                return false;
-            }
-            self.selection = Selection::caret(TextPosition::new(cursor.line + 1, 0));
-            return true;
-        }
-        let line_text = self.line_text(cursor.line);
-        let next = next_grapheme_boundary(&line_text, cursor.column);
-        self.selection = Selection::caret(TextPosition::new(cursor.line, next));
+        self.move_to(self.step_right(self.selection.head(), allow_line_wrap))
+    }
+
+    /// Put a caret at `position`, when there is one, and return whether the
+    /// cursor moved.
+    fn move_to(&mut self, position: Option<TextPosition>) -> bool {
+        let Some(position) = position else {
+            return false;
+        };
+        self.selection = Selection::caret(position);
         true
+    }
+
+    /// Return the position one grapheme before `from`, or the end of the line
+    /// before when `allow_line_wrap` is set, or `None` at the start.
+    fn step_left(&self, from: TextPosition, allow_line_wrap: bool) -> Option<TextPosition> {
+        if from.column == 0 {
+            if !allow_line_wrap || from.line == 0 {
+                return None;
+            }
+            let line = from.line - 1;
+            return Some(TextPosition::new(line, self.line_char_len(line)));
+        }
+        let column = prev_grapheme_boundary(&self.line_text(from.line), from.column);
+        Some(TextPosition::new(from.line, column))
+    }
+
+    /// Return the position one grapheme after `from`, or the start of the
+    /// next line when `allow_line_wrap` is set, or `None` at the end.
+    fn step_right(&self, from: TextPosition, allow_line_wrap: bool) -> Option<TextPosition> {
+        if from.column >= self.line_char_len(from.line) {
+            if !allow_line_wrap || from.line + 1 >= self.line_count() {
+                return None;
+            }
+            return Some(TextPosition::new(from.line + 1, 0));
+        }
+        let column = next_grapheme_boundary(&self.line_text(from.line), from.column);
+        Some(TextPosition::new(from.line, column))
     }
 
     /// Move the cursor to the start of the current line.
@@ -353,17 +363,6 @@ impl TextBuffer {
         let cursor = self.selection.head();
         let line_len = self.line_char_len(cursor.line);
         self.selection = Selection::caret(TextPosition::new(cursor.line, line_len));
-    }
-
-    /// Move the cursor to the first non-whitespace character in the line.
-    pub fn move_line_first_non_ws(&mut self) {
-        let cursor = self.selection.head();
-        let column = self
-            .line_text(cursor.line)
-            .chars()
-            .take_while(|ch| ch.is_whitespace())
-            .count();
-        self.selection = Selection::caret(TextPosition::new(cursor.line, column));
     }
 
     /// Return the display column for a position.
@@ -406,7 +405,7 @@ impl TextBuffer {
         } else {
             let mut transaction = Transaction::new(before);
             transaction.edits.push(edit);
-            transaction.finish(self.selection);
+            transaction.after = self.selection;
             self.undo.push(transaction);
             self.redo.clear();
         }
@@ -425,6 +424,16 @@ impl TextBuffer {
         let line = pos.line.min(self.line_count().saturating_sub(1));
         let column = pos.column.min(self.line_char_len(line));
         TextPosition::new(line, column)
+    }
+
+    /// Convert a rope char index to a text position. An index inside the
+    /// break of a line, as between the two chars of a CRLF pair, maps to the
+    /// end of the line.
+    fn char_to_position(&self, char: usize) -> TextPosition {
+        let char = char.min(self.rope.len_chars());
+        let line = self.rope.char_to_line(char);
+        let column = char - self.rope.line_to_char(line);
+        TextPosition::new(line, column.min(self.line_char_len(line)))
     }
 
     /// Convert a text position to a rope char index.
@@ -460,10 +469,8 @@ impl TextBuffer {
             EditDirection::Redo => (edit.deleted.as_str(), edit.inserted.as_str()),
         };
 
-        let start = edit.range.start;
-        let end = advance_position(start, remove_text);
-        let start_char = self.position_to_char(start);
-        let end_char = self.position_to_char(end);
+        let start_char = edit.start;
+        let end_char = start_char.saturating_add(remove_text.chars().count());
         self.rope.remove(start_char..end_char);
         self.rope.insert(start_char, insert_text);
         self.revision = self.revision.saturating_add(1);
@@ -506,26 +513,25 @@ enum EditDirection {
     Redo,
 }
 
-/// Advance a position by the text contents.
-fn advance_position(start: TextPosition, text: &str) -> TextPosition {
-    let mut line = start.line;
-    let mut column = start.column;
-    for (idx, part) in text.split('\n').enumerate() {
-        if idx == 0 {
-            column = column.saturating_add(part.chars().count());
-        } else {
-            line = line.saturating_add(1);
-            column = part.chars().count();
-        }
-    }
-    TextPosition::new(line, column)
+/// Return a rope line without its separator: none on the `last` line, CRLF
+/// where the line ends with it, and one char otherwise.
+fn without_separator(slice: RopeSlice<'_>, last: bool) -> RopeSlice<'_> {
+    let len = slice.len_chars();
+    let separator = if last {
+        0
+    } else if len >= 2 && slice.char(len - 2) == '\r' && slice.char(len - 1) == '\n' {
+        2
+    } else {
+        1
+    };
+    slice.slice(..len - separator.min(len))
 }
 
 /// Convert a char index to a display column.
 fn column_for_char(line: &str, column: usize, tab_stop: usize) -> usize {
     let mut col = 0usize;
     let mut consumed = 0usize;
-    for grapheme in line.graphemes(true) {
+    for grapheme in text::graphemes(line) {
         let grapheme_chars = grapheme.chars().count();
         if consumed >= column {
             break;
@@ -541,7 +547,7 @@ fn column_for_char(line: &str, column: usize, tab_stop: usize) -> usize {
 fn char_for_column(line: &str, column: usize, tab_stop: usize) -> usize {
     let mut col = 0usize;
     let mut chars = 0usize;
-    for grapheme in line.graphemes(true) {
+    for grapheme in text::graphemes(line) {
         let width = text::cell_width(grapheme, col, tab_stop);
         if col + width > column {
             break;
@@ -557,6 +563,19 @@ mod tests {
     use proptest::{char, prelude::*};
 
     use super::*;
+    use crate::text_buffer::{lines, offset_of_position, position_of_offset};
+
+    #[test]
+    fn lines_match_each_line_text() {
+        for text in ["", "a", "a\n", "a\r\nb\n\nc", "\r\n\r\n", "x\ry\nz"] {
+            let buf = TextBuffer::new(text);
+            let lines: Vec<String> = buf.lines().map(String::from).collect();
+            let each: Vec<String> = (0..buf.line_count())
+                .map(|line| buf.line_text(line))
+                .collect();
+            assert_eq!(lines, each, "{text:?}");
+        }
+    }
 
     #[test]
     fn insert_and_delete_roundtrip() {
@@ -614,6 +633,28 @@ mod tests {
         assert!(buf.undo());
         assert_eq!(buf.text(), "abc");
         assert!(buf.redo());
+        assert_eq!(buf.text(), "abcd");
+    }
+
+    #[test]
+    fn undo_commits_an_open_transaction_first() {
+        // Regression: undo popped an older step while newer edits stayed
+        // open, and replayed it by char offset on the wrong text.
+        let mut buf = TextBuffer::new("");
+        buf.insert_text("abc");
+        buf.begin_transaction();
+        for _ in 0..3 {
+            buf.delete_backward(true);
+        }
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "abc");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "");
+        assert!(buf.redo());
+        assert_eq!(buf.text(), "abc");
+        buf.begin_transaction();
+        buf.insert_text("d");
+        assert!(!buf.redo(), "new edits start a new history");
         assert_eq!(buf.text(), "abcd");
     }
 
@@ -678,6 +719,31 @@ mod tests {
     }
 
     #[test]
+    fn byte_offsets_and_positions_convert_both_ways() {
+        let buffer = TextBuffer::new("aé\r\nb🙂c\nd");
+        let cases = [
+            (0, TextPosition::new(0, 0)),
+            (1, TextPosition::new(0, 1)),
+            (3, TextPosition::new(0, 2)),
+            (5, TextPosition::new(1, 0)),
+            (6, TextPosition::new(1, 1)),
+            (10, TextPosition::new(1, 2)),
+            (12, TextPosition::new(2, 0)),
+        ];
+        for (offset, position) in cases {
+            assert_eq!(buffer.position_of_offset(offset), position, "{offset}");
+            assert_eq!(buffer.offset_of_position(position), offset, "{position:?}");
+        }
+        // A byte inside a character, a separator, or past the end clamps.
+        assert_eq!(buffer.position_of_offset(2), TextPosition::new(0, 1));
+        assert_eq!(buffer.position_of_offset(4), TextPosition::new(0, 2));
+        assert_eq!(buffer.position_of_offset(99), TextPosition::new(2, 1));
+        assert_eq!(buffer.offset_of_position(TextPosition::new(0, 9)), 3);
+        assert_eq!(buffer.offset_of_position(TextPosition::new(9, 0)), 12);
+        assert_eq!(buffer.offset_of_position(TextPosition::new(9, 9)), 13);
+    }
+
+    #[test]
     fn crlf_lines_exclude_both_separator_characters() {
         let mut buffer = TextBuffer::new("a\r\nb");
         assert_eq!(buffer.line_text(0), "a");
@@ -697,7 +763,122 @@ mod tests {
         assert_eq!(TextBuffer::new("\r\n").line_text(0), "");
     }
 
+    #[test]
+    fn undo_restores_a_carriage_return_that_a_line_break_joined() {
+        // Found by the `vi_keys` fuzz target: a line break after a final
+        // carriage return makes a CRLF pair, and undo at the old line and
+        // column removed the carriage return too.
+        let mut buffer = TextBuffer::new("ab\r");
+        buffer.set_cursor(TextPosition::new(0, 3));
+        buffer.insert_text("\nx");
+        assert_eq!(buffer.text(), "ab\r\nx");
+        assert_eq!(buffer.line_text(0), "ab");
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "ab\r");
+        assert!(buffer.redo());
+        assert_eq!(buffer.text(), "ab\r\nx");
+    }
+
+    #[test]
+    fn a_delete_that_makes_a_crlf_pair_leaves_the_cursor_in_the_line() {
+        // Found by the `vi_keys` fuzz target: deleting the char between a
+        // carriage return and a line break left the cursor between the two.
+        let mut buffer = TextBuffer::new("ab\rx\ny");
+        buffer.set_cursor(TextPosition::new(0, 4));
+        assert!(buffer.delete_backward(true));
+        assert_eq!(buffer.text(), "ab\r\ny");
+        assert_eq!(buffer.line_text(0), "ab");
+        assert_eq!(buffer.cursor(), TextPosition::new(0, 2));
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "ab\rx\ny");
+    }
+
+    #[test]
+    fn only_lf_and_crlf_break_lines() {
+        // A form feed typed in a vi editor once started a line in the rope
+        // that the buffer's positions did not count.
+        let text = "a\u{c}b\u{b}c\u{85}d\u{2028}e\u{2029}f\rg";
+        let mut buffer = TextBuffer::new(text);
+        assert_eq!(buffer.line_count(), 1);
+        assert_eq!(buffer.line_text(0), text);
+        buffer.set_cursor(TextPosition::new(0, 2));
+        buffer.insert_text("x\u{c}\ry");
+        assert_eq!(buffer.cursor(), TextPosition::new(0, 6));
+        assert_eq!(buffer.line_count(), 1);
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), text);
+        let crlf = TextBuffer::new("a\r\nb\nc");
+        assert_eq!(crlf.line_count(), 3);
+        assert_eq!(crlf.line_text(0), "a");
+    }
+
+    #[test]
+    fn text_positions_agree_with_the_buffer_over_crlf() {
+        let text = "ab\r\nc界\nd\re\r\n";
+        let buffer = TextBuffer::new(text);
+        // Bytes: `ab` 0-1, CRLF 2-3, `c` 4, `界` 5-7, LF 8, `d` 9, a lone CR
+        // 10, `e` 11, CRLF 12-13.
+        let expect = [
+            (0, TextPosition::new(0, 0)),
+            (2, TextPosition::new(0, 2)),
+            (3, TextPosition::new(0, 2)),
+            (4, TextPosition::new(1, 0)),
+            (5, TextPosition::new(1, 1)),
+            (7, TextPosition::new(1, 1)),
+            (8, TextPosition::new(1, 2)),
+            (10, TextPosition::new(2, 1)),
+            (12, TextPosition::new(2, 3)),
+            (13, TextPosition::new(2, 3)),
+            (99, TextPosition::new(3, 0)),
+        ];
+        for (offset, position) in expect {
+            assert_eq!(
+                position_of_offset(text, offset),
+                position,
+                "offset {offset}"
+            );
+            assert_eq!(
+                buffer.position_of_offset(offset),
+                position,
+                "offset {offset}"
+            );
+        }
+        let offsets = [
+            (TextPosition::new(0, 9), 2),
+            (TextPosition::new(1, 2), 8),
+            (TextPosition::new(2, 1), 10),
+            (TextPosition::new(2, 9), 12),
+            (TextPosition::new(9, 0), text.len()),
+        ];
+        for (position, offset) in offsets {
+            assert_eq!(offset_of_position(text, position), offset, "{position:?}");
+            assert_eq!(buffer.offset_of_position(position), offset, "{position:?}");
+        }
+        assert_eq!(lines(text).collect::<Vec<_>>(), ["ab", "c界", "d\re", ""]);
+        assert_eq!(lines("").collect::<Vec<_>>(), [""]);
+    }
+
     proptest! {
+        #[test]
+        fn text_positions_match_the_buffer(
+            text in crlf_text_strategy(),
+            offset in 0usize..=60,
+            line in 0usize..8,
+            column in 0usize..12,
+        ) {
+            let buffer = TextBuffer::new(text.as_str());
+            prop_assert_eq!(
+                lines(&text).collect::<Vec<_>>(),
+                buffer.lines().collect::<Vec<_>>()
+            );
+            prop_assert_eq!(position_of_offset(&text, offset), buffer.position_of_offset(offset));
+            let position = TextPosition::new(line, column);
+            prop_assert_eq!(
+                offset_of_position(&text, position),
+                buffer.offset_of_position(position)
+            );
+        }
+
         #[test]
         fn replace_range_matches_string(
             text in text_strategy(),
@@ -726,6 +907,20 @@ mod tests {
             prop_assert!(buf.undo());
             prop_assert_eq!(buf.text(), original);
         }
+    }
+
+    /// Text with LF and CRLF breaks, lone CRs, and wide chars.
+    fn crlf_text_strategy() -> impl Strategy<Value = String> {
+        let pieces = prop_oneof![
+            Just("\n"),
+            Just("\r\n"),
+            Just("\r"),
+            Just("é"),
+            Just("界"),
+            Just("a"),
+            Just("b"),
+        ];
+        prop::collection::vec(pieces, 0..30).prop_map(|items| items.concat())
     }
 
     fn text_strategy() -> impl Strategy<Value = String> {

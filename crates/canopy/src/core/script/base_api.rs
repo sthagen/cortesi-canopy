@@ -21,20 +21,22 @@ use ruau::{
 
 use super::{
     ArgValue, Canopy, ChangeOutcome, CommandSet, Context, CoreContext, CoreViewContext, FocusScope,
-    NodeId, PathFilter, Pin, Point, RectI32, ReentrantCanopyGuard, Result, ScriptCommandCall,
-    ScriptMenu, ViewContext, available_bindings_to_arg, base_api, binding_info_to_arg,
-    command_call_from_value, command_call_type, command_info_to_arg, commands, defs,
-    dispatch_command, dispatch_explicit, error, fixtures_to_arg, host_return, host_value, inputmap,
-    key, key_explanation_to_arg, luau_global_owner_name, menu_from_value, menu_type, mouse,
-    node_handle_type, node_id_from_value, node_info_to_arg, node_list_to_arg, notices_to_arg,
-    owned_truthy, ret_arg, ret_none, ret_one, route_trace_to_arg, screen_capture, screen_text,
-    screen_text_for_rect, script_callback_label, script_journal_to_arg, snapshot_to_arg,
-    validate_node_handle, values_to_args, with_current_canopy,
+    NodeId, PathFilter, Point, RectI32, ReentrantCanopyGuard, Result, ScriptCommandCall,
+    ScriptMenu, available_bindings_to_arg, base_api, binding_id_arg, binding_info_to_arg,
+    command_info_to_arg, commands, defs, dispatch_command, dispatch_explicit, display_type, error,
+    fixtures_to_arg, host_return, host_unit, host_value, inputmap, key, key_explanation_to_arg,
+    luau_global_owner_name, menu_bindings_to_arg, mouse, node_handle_type, node_id_from_value,
+    node_info_to_arg, node_list_to_arg, notices_to_arg, owned_truthy, ret_arg, ret_none, ret_one,
+    route_trace_to_arg, screen_capture, screen_text, screen_text_for_rect, script_callback_label,
+    script_journal_to_arg, snapshot_to_arg, userdata_clone, validate_node_handle, values_to_args,
+    with_current_canopy,
 };
 use crate::{
     core::{context::matching_nodes, inputmap::IntentCatalog},
     geom::PointI32,
     input::{BindingId, BindingTarget, KeyExpectation},
+    render::Glyphs,
+    runtime::{NoticeLevel, NoticePost},
     style::Color,
     tree::FocusDirection,
 };
@@ -270,6 +272,31 @@ const CANOPY_FUNCTIONS: &[BaseFunction] = &[
         handler: Handler::Sync(host_commands),
     },
     BaseFunction {
+        name: "input_count",
+        docs: Some(
+            "Return how many input events turns have dispatched from their input, such as a \
+             terminal's. A host that sends keys through a terminal waits for the count to rise \
+             by the keys it sent. Keys a script sends do not count.",
+        ),
+        signature: || FunctionSignature::new().ret(Type::Number),
+        handler: Handler::Sync(host_input_count),
+    },
+    BaseFunction {
+        name: "terminal_apc",
+        docs: Some(
+            "Queue an APC string, ESC _ payload ESC \\, to follow this turn's frame on the \
+             terminal, and return whether a terminal will receive it. The payload is 1 to 256 \
+             bytes of printable ASCII. A terminal that recognizes the string has read every \
+             frame before it.",
+        ),
+        signature: || {
+            FunctionSignature::new()
+                .param(("payload", Type::String))
+                .ret(Type::Boolean)
+        },
+        handler: Handler::Sync(host_terminal_apc),
+    },
+    BaseFunction {
         name: "mode",
         docs: Some("Return the newest active mode. The default mode is the empty string."),
         signature: || FunctionSignature::new().ret(Type::String),
@@ -278,7 +305,7 @@ const CANOPY_FUNCTIONS: &[BaseFunction] = &[
     BaseFunction {
         name: "enter_mode",
         docs: Some(
-            "Make `mode` the newest active mode. A mode that is already active moves to the top. An empty name is an error, and so is entering a mode while a menu waits for its key.",
+            "Make `mode` the newest active mode. A mode that is already active moves to the top. A menu that waits for its key stays newer, and the mode is the newest once the menu takes its key. An empty name is an error, and so is the name of the waiting menu.",
         ),
         signature: || FunctionSignature::new().param(("mode", Type::String)),
         handler: Handler::Sync(host_enter_mode),
@@ -326,6 +353,28 @@ const CANOPY_FUNCTIONS: &[BaseFunction] = &[
         docs: Some("Replace the given motion settings. Omitted fields keep their values."),
         signature: || FunctionSignature::new().param(("options", Type::named("MotionOptions"))),
         handler: Handler::Sync(host_set_motion),
+    },
+    BaseFunction {
+        name: "glyphs",
+        docs: Some(
+            "Return the block mosaic characters that the terminal draws well: `full`, the \
+             default, which adds the octants, sextants, bars, and smooth mosaics of Symbols \
+             for Legacy Computing to the block elements, or `blocks`, the block elements \
+             alone.",
+        ),
+        signature: || FunctionSignature::new().ret(Type::literals(["full", "blocks"])),
+        handler: Handler::Sync(host_glyphs),
+    },
+    BaseFunction {
+        name: "set_glyphs",
+        docs: Some(
+            "Set the block mosaic characters that the terminal draws well. Image views, font \
+             banners, and big text choose their symbols from them, and the frame lays out again.",
+        ),
+        signature: || {
+            FunctionSignature::new().param(("glyphs", Type::literals(["full", "blocks"])))
+        },
+        handler: Handler::Sync(host_set_glyphs),
     },
     BaseFunction {
         name: "snapshot",
@@ -377,11 +426,25 @@ const CANOPY_FUNCTIONS: &[BaseFunction] = &[
     BaseFunction {
         name: "notices",
         docs: Some(
-            "Return the retained notices, oldest first: failures from input bindings, widget \
-             handlers, and polls that the application reported and survived.",
+            "Return the notice log, oldest first: the newest 100 notices of every level. \
+             Errors include the failures from input bindings, widget handlers, and polls \
+             that the application reported and survived.",
         ),
         signature: || FunctionSignature::new().ret(Type::named("Notice").array()),
         handler: Handler::Sync(host_notices),
+    },
+    BaseFunction {
+        name: "notify",
+        docs: Some(
+            "Post a notice, which shows as a toast for its duration: two seconds for info, \
+             four for a warning, and six for an error, unless the options name another.",
+        ),
+        signature: || {
+            FunctionSignature::new()
+                .param(("message", Type::String))
+                .param(("options", Type::named("NotifyOptions").optional()))
+        },
+        handler: Handler::Sync(host_notify),
     },
     BaseFunction {
         name: "diagnostic_dump",
@@ -405,6 +468,20 @@ const CANOPY_FUNCTIONS: &[BaseFunction] = &[
                 .ret(Type::named("BindingSnapshot"))
         },
         handler: Handler::Sync(host_available_bindings),
+    },
+    BaseFunction {
+        name: "menu_bindings",
+        docs: Some(
+            "Return the key bindings a menu would offer for a node or the current focus, \
+             if it opened now. A menu that could not open now offers none.",
+        ),
+        signature: || {
+            FunctionSignature::new()
+                .param(("menu", Type::String))
+                .param(("id", Type::named("NodeId").optional()))
+                .ret(Type::named("AvailableBinding").array())
+        },
+        handler: Handler::Sync(host_menu_bindings),
     },
     BaseFunction {
         name: "explain_key",
@@ -521,6 +598,16 @@ const CANOPY_FUNCTIONS: &[BaseFunction] = &[
         handler: Handler::Sync(host_fixtures),
     },
     BaseFunction {
+        name: "advance",
+        docs: Some(
+            "Move the clock of the runtime forward by a number of milliseconds, so deadlines \
+             within that time fall due at once: toasts end, polls run, and timed states \
+             settle. Background work outside the runtime keeps its own time.",
+        ),
+        signature: || FunctionSignature::new().param(("ms", Type::Number)),
+        handler: Handler::Sync(host_advance),
+    },
+    BaseFunction {
         name: "wait_for",
         docs: Some("Wait until a predicate returns a truthy value."),
         signature: || {
@@ -557,8 +644,8 @@ pub(super) fn register(builder: &mut module::Builder, action_type: &Type) {
     builder.borrowed_function(
         "bind",
         Binding::library("canopy", Type::func(bind_signature(action_type))).doc(
-            "Bind a key spec to a CommandCall, a function, or a registered intent name, \
-             with required discovery metadata.",
+            "Bind a key spec to a CommandCall, a MenuAction, a function, or a registered \
+             intent name, with required discovery metadata.",
         ),
         host_bind,
     );
@@ -585,6 +672,16 @@ fn optional_string_field<'s>(
     }
 }
 
+/// Fields of `BindOptions`.
+const BIND_OPTIONS: [&str; 6] = [
+    "description",
+    "mode",
+    "path",
+    "phase",
+    "tier",
+    "show_in_help",
+];
+
 /// Parse `BindOptions` from a required script table.
 fn parse_bind_options<'s>(
     scope: &Scope<'s>,
@@ -593,6 +690,7 @@ fn parse_bind_options<'s>(
     let Some(options) = options else {
         return Err(RuntimeError::runtime("binding options table is required"));
     };
+    option_fields(scope, &options, "binding options", &BIND_OPTIONS)?;
     let field = |name: &str| optional_string_field(scope, &options, name);
     // `InputMap::bind` rejects a blank description on
     // the next step.
@@ -617,7 +715,7 @@ fn parse_bind_options<'s>(
     let phase = match field("phase")?.as_deref() {
         None => None,
         Some(label) => Some(
-            inputmap::BindingPhase::parse(label)
+            inputmap::BindingPhase::from_label(label)
                 .ok_or_else(|| RuntimeError::runtime(format!("unknown binding phase: {label}")))?,
         ),
     };
@@ -644,6 +742,7 @@ fn parse_unbind_selector<'s>(
     let Some(options) = options else {
         return Ok(ScriptUnbindSelector::default());
     };
+    option_fields(scope, &options, "unbind selector", &["mode", "path"])?;
     let field = |name: &str| optional_string_field(scope, &options, name);
     Ok(ScriptUnbindSelector {
         mode: field("mode")?.filter(|mode| !mode.is_empty()),
@@ -692,20 +791,6 @@ fn option_string<'s>(
     }
 }
 
-/// Parse a `#rrggbb` color.
-fn parse_hex_color(text: &str) -> Option<Color> {
-    let digits = text.strip_prefix('#')?;
-    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let byte = |at: usize| u8::from_str_radix(&digits[at..at + 2], 16).ok();
-    Some(Color::Rgb {
-        r: byte(0)?,
-        g: byte(2)?,
-        b: byte(4)?,
-    })
-}
-
 /// `canopy.set_cursor_look`: replace parts of a cursor role's look.
 fn host_set_cursor_look<'s>(
     scope: &Scope<'s>,
@@ -727,7 +812,7 @@ fn host_set_cursor_look<'s>(
             ("motion", "blink") => patch.motion = Some(CursorMotion::BLINK),
             ("motion", "pulse") => patch.motion = Some(CursorMotion::PULSE),
             ("color", color) => {
-                patch.color = Some(parse_hex_color(color).ok_or_else(|| {
+                patch.color = Some(Color::from_hex(color).ok_or_else(|| {
                     RuntimeError::runtime(format!(
                         "cursor look color must be #rrggbb, got `{color}`"
                     ))
@@ -740,11 +825,38 @@ fn host_set_cursor_look<'s>(
             }
         }
     }
-    with_current_canopy(scope, |canopy, _| {
+    host_unit(scope, |canopy, _| {
         canopy.set_cursor_look(&role, patch);
         Ok(())
+    })
+}
+
+/// `canopy.glyphs`: return the block mosaic characters the terminal draws.
+fn host_glyphs<'s>(
+    scope: &Scope<'s>,
+    _args: MultiValue<'s>,
+) -> StdResult<MultiValue<'s>, RuntimeError> {
+    host_value(scope, |canopy, _| {
+        Ok(ArgValue::String(canopy.glyphs().name().to_string()))
+    })
+}
+
+/// `canopy.set_glyphs`: set the block mosaic characters the terminal draws.
+fn host_set_glyphs<'s>(
+    scope: &Scope<'s>,
+    args: MultiValue<'s>,
+) -> StdResult<MultiValue<'s>, RuntimeError> {
+    let mut args = HostArgCursor::new(scope, args);
+    let name = args.required::<String>("glyphs")?;
+    let glyphs = Glyphs::from_name(&name).ok_or_else(|| {
+        RuntimeError::runtime(format!(
+            "glyphs must be \"full\" or \"blocks\", got {name:?}"
+        ))
     })?;
-    Ok(ret_none())
+    host_unit(scope, |canopy, _| {
+        canopy.set_glyphs(glyphs);
+        Ok(())
+    })
 }
 
 /// `canopy.set_motion`: replace the given motion settings.
@@ -755,7 +867,12 @@ fn host_set_motion<'s>(
     const OWNER: &str = "motion options";
     let mut args = HostArgCursor::new(scope, args);
     let options = args.required::<Table<'_>>("options")?;
-    let fields = option_fields(scope, &options, OWNER, &["enabled", "max_fps", "idle_ms"])?;
+    let fields = option_fields(
+        scope,
+        &options,
+        OWNER,
+        &["enabled", "max_fps", "idle_ms", "blink_ms"],
+    )?;
     let number = |name: &str, value: ScopedValue<'s>| match value {
         ScopedValue::Integer(_) | ScopedValue::Number(_) => {
             let number = f64::from_lua(value, scope)?;
@@ -775,6 +892,11 @@ fn host_set_motion<'s>(
     let mut enabled = None;
     let mut max_fps = None;
     let mut idle = None;
+    let mut blink = None;
+    // A pause too long for a duration saturates, and so never begins.
+    let millis = |name: &str, value| -> StdResult<Duration, RuntimeError> {
+        Ok(Duration::try_from_secs_f64(number(name, value)? / 1000.0).unwrap_or(Duration::MAX))
+    };
     for (name, value) in fields {
         match name.as_str() {
             "enabled" => match value {
@@ -795,18 +917,19 @@ fn host_set_motion<'s>(
                 }
                 max_fps = Some(fps.min(f64::from(u32::MAX)) as u32);
             }
-            _ => idle = Some(Duration::from_secs_f64(number(&name, value)? / 1000.0)),
+            "idle_ms" => idle = Some(millis(&name, value)?),
+            _ => blink = Some(millis(&name, value)?),
         }
     }
-    with_current_canopy(scope, |canopy, _| {
+    host_unit(scope, |canopy, _| {
         let mut settings = canopy.motion();
         settings.enabled = enabled.unwrap_or(settings.enabled);
         settings.max_fps = max_fps.unwrap_or(settings.max_fps);
         settings.idle_pause = idle.unwrap_or(settings.idle_pause);
+        settings.blink_pause = blink.unwrap_or(settings.blink_pause);
         canopy.set_motion(settings);
         Ok(())
-    })?;
-    Ok(ret_none())
+    })
 }
 
 /// Read a required node-id argument, validating the handle against the live
@@ -816,14 +939,8 @@ pub(super) fn read_node_id<'s>(
     args: &mut HostArgCursor<'_, 's>,
     name: &str,
 ) -> StdResult<NodeId, RuntimeError> {
-    let value = args
-        .raw()
-        .ok_or_else(|| RuntimeError::runtime(format!("argument `{name}` is required")))?;
-    let node_id = node_id_from_value(scope, value)?;
-    with_current_canopy(scope, |canopy, _| {
-        validate_node_handle(&canopy.core, node_id).map(|()| node_id)
-    })
-    .map_err(RuntimeError::from)
+    read_opt_node_id(scope, args)?
+        .ok_or_else(|| RuntimeError::runtime(format!("argument `{name}` is required")))
 }
 
 /// Read an optional node-id argument, validating a present handle against the
@@ -834,14 +951,17 @@ fn read_opt_node_id<'s>(
 ) -> StdResult<Option<NodeId>, RuntimeError> {
     match args.raw() {
         None | Some(ScopedValue::Nil) => Ok(None),
-        Some(value) => {
-            let node_id = node_id_from_value(scope, value)?;
-            with_current_canopy(scope, |canopy, _| {
-                validate_node_handle(&canopy.core, node_id).map(|()| Some(node_id))
-            })
-            .map_err(RuntimeError::from)
-        }
+        Some(value) => live_node(scope, node_id_from_value(scope, value)?).map(Some),
     }
+}
+
+/// Return `node` when the live tree still holds it, the one check that every
+/// node handle a script passes in takes.
+fn live_node(scope: &Scope<'_>, node: NodeId) -> StdResult<NodeId, RuntimeError> {
+    with_current_canopy(scope, |canopy, _| {
+        validate_node_handle(&canopy.core, node).map(|()| node)
+    })
+    .map_err(RuntimeError::from)
 }
 
 /// Parsed arguments for `canopy.wait_for`.
@@ -864,11 +984,6 @@ impl<'s> FromLuaMulti<'s> for WaitForArgs {
     }
 }
 
-/// Build a timeout error for an async wait helper.
-fn wait_timeout(timeout_ms: u64) -> RuntimeError {
-    RuntimeError::from(error::Error::ScriptTimeout { timeout_ms })
-}
-
 /// Borrow the active Canopy context from a live scope.
 fn canopy_context<'a, 's>(scope: &'a Scope<'s>) -> StdResult<ContextMut<'a, Canopy>, RuntimeError> {
     scope
@@ -876,17 +991,13 @@ fn canopy_context<'a, 's>(scope: &'a Scope<'s>) -> StdResult<ContextMut<'a, Cano
         .ok_or_else(|| RuntimeError::runtime("no active canopy context"))
 }
 
-/// Poll app state and a predicate until it succeeds or times out.
-async fn wait_until<F>(
+/// Async implementation of `canopy.wait_for`: poll app state and the
+/// predicate until it succeeds or times out.
+async fn wait_for_predicate(
     ctx: AsyncHostContext,
-    timeout_ms: Option<u64>,
-    mut ready: F,
-) -> StdResult<HostReturn, RuntimeError>
-where
-    F: FnMut(
-        AsyncHostContext,
-    ) -> Pin<Box<dyn Future<Output = StdResult<bool, RuntimeError>> + Send>>,
-{
+    args: WaitForArgs,
+) -> StdResult<HostReturn, RuntimeError> {
+    let timeout_ms = args.timeout_ms;
     let observed = Arc::new(Mutex::new(None));
     let delivered = Arc::clone(&observed);
     ctx.scope(move |scope| {
@@ -913,8 +1024,17 @@ where
     loop {
         // Capture before checking the predicate; poll_changed rechecks before
         // parking.
-        let generation = watch.generation();
-        if ready(ctx.clone()).await? {
+        let changes = watch.changes();
+        let ready = match ctx.call_protected(&args.predicate, ()).await? {
+            Ok(values) => owned_truthy(values.values.first()),
+            Err(error) => {
+                return Err(RuntimeError::runtime(format!(
+                    "wait predicate failed: {}",
+                    error.value().display_lua()
+                )));
+            }
+        };
+        if ready {
             return Ok(host_return(true));
         }
         if let (Some(deadline), Some(timeout_ms)) = (deadline, timeout_ms) {
@@ -925,31 +1045,11 @@ where
                 })
                 .await?;
             if expired {
-                return Err(wait_timeout(timeout_ms));
+                return Err(error::Error::ScriptTimeout { timeout_ms }.into());
             }
         }
-        poll_fn(|cx| watch.poll_changed(generation, deadline, cx)).await;
+        poll_fn(|cx| watch.poll_changed(changes, deadline, cx)).await;
     }
-}
-
-/// Async implementation of `canopy.wait_for`.
-async fn wait_for_predicate(
-    ctx: AsyncHostContext,
-    args: WaitForArgs,
-) -> StdResult<HostReturn, RuntimeError> {
-    wait_until(ctx, args.timeout_ms, move |ctx| {
-        let predicate = args.predicate.clone();
-        Box::pin(async move {
-            match ctx.call_protected(&predicate, ()).await? {
-                Ok(values) => Ok(owned_truthy(values.values.first())),
-                Err(error) => Err(RuntimeError::runtime(format!(
-                    "wait predicate failed: {}",
-                    error.value().display_lua()
-                ))),
-            }
-        })
-    })
-    .await
 }
 
 /// A plain-function canopy host handler.
@@ -975,11 +1075,11 @@ fn install_binding(
     target: inputmap::BindingAction,
     input: inputmap::InputSpec,
     options: &inputmap::BindingOptions,
-) -> StdResult<i64, RuntimeError> {
+) -> StdResult<BindingId, RuntimeError> {
     with_current_canopy(scope, |canopy, _| {
         let (binding_id, removed) = canopy.core.input_map.bind(input, options.clone(), target)?;
         canopy.release_removed_bindings(removed);
-        Ok(binding_id.as_u64() as i64)
+        Ok(binding_id)
     })
     .map_err(RuntimeError::from)
 }
@@ -991,7 +1091,7 @@ fn install_function_binding<'s>(
     function: Function<'s>,
     input: inputmap::InputSpec,
     options: &inputmap::BindingOptions,
-) -> StdResult<i64, RuntimeError> {
+) -> StdResult<BindingId, RuntimeError> {
     let stashed = scope.stash_function(function)?;
     let function_id = with_current_canopy(scope, |canopy, _| {
         canopy.script.host.store_function(stashed)
@@ -1037,7 +1137,7 @@ fn parse_command_target<'s>(
     match (kind.as_str(), node) {
         ("focus", None) => Ok(commands::CommandTarget::Focus),
         ("exact" | "from", Some(ArgValue::Node(node))) => {
-            with_current_canopy(scope, |canopy, _| validate_node_handle(&canopy.core, node))?;
+            live_node(scope, node)?;
             Ok(if kind == "exact" {
                 commands::CommandTarget::Exact(node)
             } else {
@@ -1134,11 +1234,10 @@ fn host_log<'s>(
     let mut args = HostArgCursor::new(scope, args);
     let message = args.raw().unwrap_or(ScopedValue::Nil).display(scope);
     tracing::info!("{message}");
-    with_current_canopy(scope, |canopy, _| {
+    host_unit(scope, |canopy, _| {
         canopy.script.host.push_log(message);
         Ok(())
-    })?;
-    Ok(ret_none())
+    })
 }
 
 /// `canopy.assert`: record an assertion and fail the script when false.
@@ -1174,7 +1273,7 @@ fn host_root<'s>(
     scope: &Scope<'s>,
     _args: MultiValue<'s>,
 ) -> StdResult<MultiValue<'s>, RuntimeError> {
-    host_value(scope, |canopy, _| Ok(ArgValue::Node(canopy.core.root_id())))
+    host_value(scope, |canopy, _| Ok(ArgValue::Node(canopy.core.root)))
 }
 
 /// `canopy.focused`: return the focused node id, or nil.
@@ -1185,7 +1284,7 @@ fn host_focused<'s>(
     host_value(scope, |canopy, _| {
         Ok(canopy
             .core
-            .focus_id()
+            .focus
             .map(ArgValue::Node)
             .unwrap_or(ArgValue::Null))
     })
@@ -1212,12 +1311,11 @@ fn host_find_identity<'s>(
     let key = args.required::<String>("key")?;
     let requested_scope = read_opt_node_id(scope, &mut args)?;
     host_value(scope, |canopy, _| {
-        let root = canopy.core.root_id();
-        let context = CoreViewContext::new(&canopy.core, root);
-        Ok(context
-            .find_identity(requested_scope.unwrap_or(root), &key)?
-            .map(ArgValue::Node)
-            .unwrap_or(ArgValue::Null))
+        canopy.with_root_view(|context| {
+            Ok(context
+                .find_identity(requested_scope.unwrap_or_else(|| context.root_id()), &key)?
+                .map_or(ArgValue::Null, ArgValue::Node))
+        })
     })
 }
 
@@ -1230,7 +1328,7 @@ fn host_find_node<'s>(
     let pattern = args.required::<String>("pattern")?;
     host_value(scope, |canopy, _| {
         let filter = PathFilter::normalized(&pattern)?;
-        let root_ctx = CoreViewContext::new(&canopy.core, canopy.core.root_id());
+        let root_ctx = CoreViewContext::new(&canopy.core, canopy.core.root);
         Ok(matching_nodes(&root_ctx, &filter)
             .next()
             .map(ArgValue::Node)
@@ -1247,7 +1345,7 @@ fn host_find_nodes<'s>(
     let pattern = args.required::<String>("pattern")?;
     host_value(scope, |canopy, _| {
         let filter = PathFilter::normalized(&pattern)?;
-        let root_ctx = CoreViewContext::new(&canopy.core, canopy.core.root_id());
+        let root_ctx = CoreViewContext::new(&canopy.core, canopy.core.root);
         Ok(node_list_to_arg(
             matching_nodes(&root_ctx, &filter).collect::<Vec<_>>(),
         ))
@@ -1262,25 +1360,11 @@ fn host_set_focus<'s>(
     let mut args = HostArgCursor::new(scope, args);
     let node_id = read_node_id(scope, &mut args, "id")?;
     let focused = with_current_canopy(scope, |canopy, _| {
-        let root_id = canopy.core.root_id();
+        let root_id = canopy.core.root;
         let mut ctx = CoreContext::new(&mut canopy.core, root_id);
         ctx.set_focus(node_id).map(ChangeOutcome::changed)
     })?;
     Ok(ret_one(ScopedValue::Boolean(focused)))
-}
-
-/// Move root focus in one direction.
-fn host_focus_move<'s>(
-    scope: &Scope<'s>,
-    direction: FocusDirection,
-) -> StdResult<MultiValue<'s>, RuntimeError> {
-    with_current_canopy(scope, |canopy, _| {
-        let root_id = canopy.core.root_id();
-        let mut ctx = CoreContext::new(&mut canopy.core, root_id);
-        ctx.focus_move(FocusScope::Root, direction)?;
-        Ok(())
-    })?;
-    Ok(ret_none())
 }
 
 /// `canopy.move_focus`: move focus in a direction.
@@ -1290,9 +1374,14 @@ fn host_move_focus<'s>(
 ) -> StdResult<MultiValue<'s>, RuntimeError> {
     let mut args = HostArgCursor::new(scope, args);
     let dir = args.required::<String>("dir")?;
-    let dir = commands::FromArgValue::from_arg_value(&ArgValue::String(dir))
+    let dir: FocusDirection = commands::FromArgValue::from_arg_value(&ArgValue::String(dir))
         .map_err(|error| RuntimeError::runtime(error.to_string()))?;
-    host_focus_move(scope, dir)
+    host_unit(scope, |canopy, _| {
+        let root_id = canopy.core.root;
+        let mut ctx = CoreContext::new(&mut canopy.core, root_id);
+        ctx.focus_move(FocusScope::Root, dir)?;
+        Ok(())
+    })
 }
 
 /// `canopy.send_key`: inject a key event.
@@ -1302,12 +1391,11 @@ fn host_send_key<'s>(
 ) -> StdResult<MultiValue<'s>, RuntimeError> {
     let mut args = HostArgCursor::new(scope, args);
     let key_spec = args.required::<String>("key")?;
-    with_current_canopy(scope, |canopy, _| {
+    host_unit(scope, |canopy, _| {
         let key = key::Key::parse_spec(&key_spec)?;
         let _reentrant = ReentrantCanopyGuard::push(canopy);
         canopy.key(Some(scope), key)
-    })?;
-    Ok(ret_none())
+    })
 }
 
 /// `canopy.send_key_checked`: inject a key only when its route is expected.
@@ -1319,12 +1407,11 @@ fn host_send_key_checked<'s>(
     let key_spec = args.required::<String>("key")?;
     let expectation = args.required::<Table<'_>>("expectation")?;
     let expectation = parse_key_expectation(scope, ScopedValue::Table(expectation))?;
-    with_current_canopy(scope, |canopy, _| {
+    host_unit(scope, |canopy, _| {
         let key = key::Key::parse_spec(&key_spec)?;
         let _reentrant = ReentrantCanopyGuard::push(canopy);
         canopy.key_checked(Some(scope), key, expectation)
-    })?;
-    Ok(ret_none())
+    })
 }
 
 /// Parse one `KeyExpectation` table.
@@ -1356,7 +1443,7 @@ fn parse_key_expectation<'s>(
         return Err(RuntimeError::runtime("unknown expectation field"));
     }
     if let KeyExpectation::Widget(node) = expectation {
-        with_current_canopy(scope, |canopy, _| validate_node_handle(&canopy.core, node))?;
+        live_node(scope, node)?;
     }
     Ok(expectation)
 }
@@ -1365,11 +1452,19 @@ fn parse_key_expectation<'s>(
 fn expectation_binding(
     fields: &mut BTreeMap<String, ArgValue>,
 ) -> StdResult<BindingId, RuntimeError> {
-    match fields.remove("binding") {
-        Some(ArgValue::UInt(id)) => Ok(BindingId::from_u64(id)),
-        Some(ArgValue::Int(id)) if id >= 0 => Ok(BindingId::from_u64(id as u64)),
+    binding_id_from_arg(fields.remove("binding").as_ref())
+}
+
+/// Read a binding identifier that a script passes back. Luau holds it as a
+/// number, which converts to a non-negative integer.
+fn binding_id_from_arg(value: Option<&ArgValue>) -> StdResult<BindingId, RuntimeError> {
+    match value {
+        Some(ArgValue::UInt(id)) => Ok(BindingId::from_u64(*id)),
+        Some(ArgValue::Int(id)) => u64::try_from(*id)
+            .map(BindingId::from_u64)
+            .map_err(|_| RuntimeError::runtime("a binding id must be a binding number")),
         _ => Err(RuntimeError::runtime(
-            "expectation binding must be a binding number",
+            "a binding id must be a binding number",
         )),
     }
 }
@@ -1404,14 +1499,13 @@ fn host_send_click<'s>(
     let x = args.required::<u32>("x")?;
     let y = args.required::<u32>("y")?;
     let at = Point { x, y };
-    with_current_canopy(scope, |canopy, _| {
+    host_unit(scope, |canopy, _| {
         send_mouse_sequence(
             scope,
             canopy,
             [(mouse::Action::Down, at), (mouse::Action::Up, at)],
         )
-    })?;
-    Ok(ret_none())
+    })
 }
 
 /// `canopy.send_scroll`: inject a scroll event at screen coordinates.
@@ -1423,7 +1517,7 @@ fn host_send_scroll<'s>(
     let dir = args.required::<String>("direction")?;
     let x = args.required::<u32>("x")?;
     let y = args.required::<u32>("y")?;
-    with_current_canopy(scope, |canopy, _| {
+    host_unit(scope, |canopy, _| {
         let action = match dir.to_ascii_lowercase().as_str() {
             "up" => mouse::Action::ScrollUp,
             "down" => mouse::Action::ScrollDown,
@@ -1445,8 +1539,7 @@ fn host_send_scroll<'s>(
                 location: PointI32::try_from(Point { x, y })?,
             },
         )
-    })?;
-    Ok(ret_none())
+    })
 }
 /// `canopy.send_drag`: press at one screen cell, drag to another, and release.
 fn host_send_drag<'s>(
@@ -1462,7 +1555,7 @@ fn host_send_drag<'s>(
         x: args.required::<u32>("x2")?,
         y: args.required::<u32>("y2")?,
     };
-    with_current_canopy(scope, |canopy, _| {
+    host_unit(scope, |canopy, _| {
         send_mouse_sequence(
             scope,
             canopy,
@@ -1472,8 +1565,7 @@ fn host_send_drag<'s>(
                 (mouse::Action::Up, to),
             ],
         )
-    })?;
-    Ok(ret_none())
+    })
 }
 
 /// `canopy.bindings`: return the active binding table across all modes.
@@ -1541,6 +1633,26 @@ fn host_mode<'s>(
     Ok(ret_one(ScopedValue::String(scope.create_string(&mode)?)))
 }
 
+/// `canopy.input_count`: return how many input events turns have dispatched.
+fn host_input_count<'s>(
+    scope: &Scope<'s>,
+    _args: MultiValue<'s>,
+) -> StdResult<MultiValue<'s>, RuntimeError> {
+    let count = with_current_canopy(scope, |canopy, _| Ok(canopy.input_count()))?;
+    Ok(ret_one(ScopedValue::Number(count as f64)))
+}
+
+/// `canopy.terminal_apc`: queue an APC string to follow this turn's frame.
+fn host_terminal_apc<'s>(
+    scope: &Scope<'s>,
+    args: MultiValue<'s>,
+) -> StdResult<MultiValue<'s>, RuntimeError> {
+    let mut args = HostArgCursor::new(scope, args);
+    let payload = args.required::<String>("payload")?;
+    let queued = with_current_canopy(scope, |canopy, _| canopy.queue_terminal_apc(&payload))?;
+    Ok(ret_one(ScopedValue::Boolean(queued)))
+}
+
 /// `canopy.enter_mode`: make a mode the newest active mode.
 fn host_enter_mode<'s>(
     scope: &Scope<'s>,
@@ -1548,8 +1660,7 @@ fn host_enter_mode<'s>(
 ) -> StdResult<MultiValue<'s>, RuntimeError> {
     let mut args = HostArgCursor::new(scope, args);
     let mode = args.required::<String>("mode")?;
-    with_current_canopy(scope, |canopy, _| canopy.enter_mode(&mode))?;
-    Ok(ret_none())
+    host_unit(scope, |canopy, _| canopy.enter_mode(&mode))
 }
 
 /// `canopy.leave_mode`: remove a mode from the active modes.
@@ -1559,8 +1670,7 @@ fn host_leave_mode<'s>(
 ) -> StdResult<MultiValue<'s>, RuntimeError> {
     let mut args = HostArgCursor::new(scope, args);
     let mode = args.required::<String>("mode")?;
-    with_current_canopy(scope, |canopy, _| canopy.leave_mode(&mode))?;
-    Ok(ret_none())
+    host_unit(scope, |canopy, _| canopy.leave_mode(&mode))
 }
 
 /// `canopy.active_modes`: return the active modes, newest first.
@@ -1598,7 +1708,7 @@ fn host_menu<'s>(
 /// host stores when the binding installs.
 #[derive(Clone)]
 enum ScriptAction<'s> {
-    /// A command call or a registered intent name.
+    /// A command call, a menu, or a registered intent name.
     Target(inputmap::BindingAction),
     /// A Luau function.
     Function(Function<'s>),
@@ -1629,12 +1739,12 @@ fn action_from_value<'s>(
     scope: &Scope<'s>,
     value: ScopedValue<'s>,
 ) -> StdResult<ScriptAction<'s>, RuntimeError> {
-    if let Some(call) = command_call_from_value(scope, &value)? {
+    if let Some(call) = userdata_clone::<ScriptCommandCall>(scope, &value) {
         return Ok(ScriptAction::Target(inputmap::BindingAction::Command(
             call.0,
         )));
     }
-    if let Some(menu) = menu_from_value(scope, &value) {
+    if let Some(menu) = userdata_clone::<ScriptMenu>(scope, &value) {
         return Ok(ScriptAction::Target(inputmap::BindingAction::Menu(menu.0)));
     }
     match value {
@@ -1649,8 +1759,8 @@ fn action_from_value<'s>(
     }
 }
 
-/// Read a binding action argument: a `CommandCall`, a function, or a widget
-/// action name.
+/// Read a binding action argument: a `CommandCall`, a `MenuAction`, a
+/// function, or an intent name.
 fn read_action<'s>(
     scope: &Scope<'s>,
     args: &mut HostArgCursor<'_, 's>,
@@ -1667,7 +1777,7 @@ fn install_action_binding<'s>(
     action: ScriptAction<'s>,
     input: inputmap::InputSpec,
     options: &inputmap::BindingOptions,
-) -> StdResult<i64, RuntimeError> {
+) -> StdResult<BindingId, RuntimeError> {
     match action {
         ScriptAction::Target(target) => install_binding(scope, target, input, options),
         ScriptAction::Function(function) => {
@@ -1676,8 +1786,8 @@ fn install_action_binding<'s>(
     }
 }
 
-/// `canopy.bind`: bind a key spec to a command value, a Luau callback, or a
-/// intent.
+/// `canopy.bind`: bind a key spec to a command value, a menu, a Luau
+/// callback, or an intent.
 fn host_bind<'s>(
     scope: &Scope<'s>,
     args: MultiValue<'s>,
@@ -1688,7 +1798,7 @@ fn host_bind<'s>(
     let action = read_action(scope, &mut args)?;
     let input = inputmap::InputSpec::Key(key::Key::parse_spec(&spec).map_err(error::Error::from)?);
     let id = install_action_binding(scope, action, input, &options)?;
-    Ok(ret_one(ScopedValue::Number(id as f64)))
+    ret_arg(scope, &binding_id_arg(id))
 }
 
 /// Keymap option fields, which are the `BindOptions` fields other than
@@ -1913,7 +2023,7 @@ fn host_keymap<'s>(
     let mut ids = Vec::with_capacity(planned.len());
     for binding in planned {
         let id = install_action_binding(scope, binding.action, binding.input, &binding.options)?;
-        ids.push(ArgValue::Int(id));
+        ids.push(binding_id_arg(id));
     }
     ret_arg(scope, &ArgValue::Array(ids))
 }
@@ -1924,10 +2034,9 @@ fn host_unbind<'s>(
     args: MultiValue<'s>,
 ) -> StdResult<MultiValue<'s>, RuntimeError> {
     let mut args = HostArgCursor::new(scope, args);
-    let id = args.required::<u64>("id")?;
-    let removed = with_current_canopy(scope, |canopy, _| {
-        canopy.unbind(inputmap::BindingId::from_u64(id))
-    })?;
+    let id = args.required::<ScopedValue<'_>>("id")?;
+    let id = binding_id_from_arg(super::scoped_to_arg_value(scope, id).ok().as_ref())?;
+    let removed = with_current_canopy(scope, |canopy, _| canopy.unbind(id))?;
     Ok(ret_one(ScopedValue::Boolean(removed)))
 }
 
@@ -1939,7 +2048,7 @@ fn host_unbind_key<'s>(
     let mut args = HostArgCursor::new(scope, args);
     let key_spec = args.required::<String>("key")?;
     let options = parse_unbind_selector(scope, args.optional::<Table<'_>>("options")?)?;
-    with_current_canopy(scope, |canopy, _| {
+    host_unit(scope, |canopy, _| {
         let key = key::Key::parse_spec(&key_spec)?;
         let tier = options
             .mode
@@ -1953,8 +2062,7 @@ fn host_unbind_key<'s>(
             },
         );
         Ok(())
-    })?;
-    Ok(ret_none())
+    })
 }
 
 /// `canopy.clear_bindings`: remove every application binding and clear the
@@ -1963,11 +2071,10 @@ fn host_clear_bindings<'s>(
     scope: &Scope<'s>,
     _args: MultiValue<'s>,
 ) -> StdResult<MultiValue<'s>, RuntimeError> {
-    with_current_canopy(scope, |canopy, _| {
+    host_unit(scope, |canopy, _| {
         let _ = canopy.clear_bindings();
         Ok(())
-    })?;
-    Ok(ret_none())
+    })
 }
 
 /// `canopy.snapshot`: copy the last publication into detached Luau records.
@@ -1991,13 +2098,13 @@ fn host_capture<'s>(
     host_value(scope, |canopy, _| screen_capture(canopy))
 }
 
-/// `canopy.flush`: explicitly prepare pending changes at a host-call boundary.
+/// `canopy.prepare`: explicitly prepare pending changes at a host-call
+/// boundary.
 fn host_prepare<'s>(
     scope: &Scope<'s>,
     _args: MultiValue<'s>,
 ) -> StdResult<MultiValue<'s>, RuntimeError> {
-    with_current_canopy(scope, |canopy, _| canopy.prepare())?;
-    Ok(ret_none())
+    host_unit(scope, |canopy, _| canopy.prepare())
 }
 
 /// `canopy.screen_text`: return the published frame's text, whole or
@@ -2030,9 +2137,8 @@ fn host_screen_text<'s>(
             with_current_canopy(scope, |canopy, _| screen_text_for_rect(canopy, rect))?
         }
         Some(value) => {
-            let node_id = node_id_from_value(scope, value)?;
+            let node_id = live_node(scope, node_id_from_value(scope, value)?)?;
             with_current_canopy(scope, |canopy, _| {
-                validate_node_handle(&canopy.core, node_id)?;
                 canopy.prepare()?;
                 let view = canopy
                     .core
@@ -2055,6 +2161,68 @@ fn host_notices<'s>(
     _args: MultiValue<'s>,
 ) -> StdResult<MultiValue<'s>, RuntimeError> {
     host_value(scope, |canopy, _| Ok(notices_to_arg(canopy)))
+}
+
+/// `canopy.advance`: move the driver clock forward.
+fn host_advance<'s>(
+    scope: &Scope<'s>,
+    args: MultiValue<'s>,
+) -> StdResult<MultiValue<'s>, RuntimeError> {
+    let mut args = HostArgCursor::new(scope, args);
+    let ms = args.required::<f64>("ms")?;
+    let duration = Duration::try_from_secs_f64(ms / 1000.0)
+        .map_err(|_| RuntimeError::runtime(format!("advance takes a duration in ms, got {ms}")))?;
+    host_unit(scope, |canopy, _| canopy.advance_clock(duration))
+}
+
+/// `canopy.notify`: post a notice to the log.
+fn host_notify<'s>(
+    scope: &Scope<'s>,
+    args: MultiValue<'s>,
+) -> StdResult<MultiValue<'s>, RuntimeError> {
+    const OWNER: &str = "notify options";
+    let mut args = HostArgCursor::new(scope, args);
+    let message = args.required::<String>("message")?;
+    let mut level = NoticeLevel::Info;
+    let mut duration = None;
+    if let Some(options) = args.optional::<Table<'_>>("options")? {
+        for (name, value) in option_fields(scope, &options, OWNER, &["level", "duration"])? {
+            if name == "level" {
+                let label = option_string(scope, value, OWNER, &name)?;
+                level = NoticeLevel::from_label(&label).ok_or_else(|| {
+                    RuntimeError::runtime(format!(
+                        "{OWNER} field `level` must be info, warning, or error, got `{label}`"
+                    ))
+                })?;
+            } else {
+                let seconds = match value {
+                    ScopedValue::Integer(_) | ScopedValue::Number(_) => {
+                        f64::from_lua(value, scope)?
+                    }
+                    other => {
+                        return Err(RuntimeError::runtime(format!(
+                            "{OWNER} field `duration` must be a number, got {}",
+                            other.type_name()
+                        )));
+                    }
+                };
+                duration = Some(Duration::try_from_secs_f64(seconds).map_err(|_| {
+                    RuntimeError::runtime(format!(
+                        "{OWNER} field `duration` must be a number of seconds, got {seconds}"
+                    ))
+                })?);
+            }
+        }
+    }
+    // Without a duration of its own, the notice takes its level's.
+    let mut post = NoticePost::new(level, message);
+    if let Some(duration) = duration {
+        post = post.with_duration(duration);
+    }
+    host_unit(scope, |canopy, _| {
+        canopy.notify(post);
+        Ok(())
+    })
 }
 
 /// `canopy.route_trace`: return the most recent input route trace.
@@ -2091,6 +2259,19 @@ fn host_available_bindings<'s>(
     })
 }
 
+/// `canopy.menu_bindings`: return the key bindings a menu would offer.
+fn host_menu_bindings<'s>(
+    scope: &Scope<'s>,
+    args: MultiValue<'s>,
+) -> StdResult<MultiValue<'s>, RuntimeError> {
+    let mut args = HostArgCursor::new(scope, args);
+    let menu = args.required::<String>("menu")?;
+    let requested = read_opt_node_id(scope, &mut args)?;
+    host_value(scope, |canopy, _| {
+        menu_bindings_to_arg(canopy, requested, &menu)
+    })
+}
+
 /// `canopy.explain_key`: explain one prospective key route.
 fn host_explain_key<'s>(
     scope: &Scope<'s>,
@@ -2114,14 +2295,14 @@ fn host_key_for<'s>(
     let value = args
         .raw()
         .ok_or_else(|| RuntimeError::runtime("argument `action` is required"))?;
-    let target = match command_call_from_value(scope, &value)? {
+    let target = match userdata_clone::<ScriptCommandCall>(scope, &value) {
         Some(call) => BindingTarget::Command(call.0),
         None => BindingTarget::Intent(read_intent_name(scope, value)?),
     };
     host_value(scope, |canopy, _| {
         Ok(canopy
             .core
-            .key_for(&target)?
+            .key_for(None, &target)?
             .map_or(ArgValue::Null, |key| ArgValue::String(key.label())))
     })
 }
@@ -2151,7 +2332,7 @@ fn host_on_start<'s>(
     let mut args = HostArgCursor::new(scope, args);
     let function = args.required::<Function<'_>>("handler")?;
     let stashed = scope.stash_function(function)?;
-    with_current_canopy(scope, |canopy, _| {
+    host_unit(scope, |canopy, _| {
         let function_id = canopy.script.host.store_function(stashed)?;
         canopy
             .script
@@ -2161,8 +2342,7 @@ fn host_on_start<'s>(
             .on_start_hooks
             .push(function_id);
         Ok(())
-    })?;
-    Ok(ret_none())
+    })
 }
 
 /// `canopy.fixtures`: list all registered fixtures.
@@ -2183,11 +2363,11 @@ pub(super) fn build_base_module(actions: &IntentCatalog) -> Result<Arc<dyn Nativ
     );
     builder.host_type(
         commands::declaration::Class::new("CommandCall"),
-        Arc::new(command_call_type()),
+        Arc::new(display_type::<ScriptCommandCall>("CommandCall")),
     );
     builder.host_type(
         commands::declaration::Class::new("MenuAction"),
-        Arc::new(menu_type()),
+        Arc::new(display_type::<ScriptMenu>("MenuAction")),
     );
     base_api::register(&mut builder, &action_type);
     builder.build().map_err(|error| {
@@ -2311,8 +2491,7 @@ pub(super) fn build_owner_modules(
                 move |scope: &Scope<'_>, args: MultiValue<'_>| {
                     let mut args = HostArgCursor::new(scope, args);
                     let values = values_to_args(scope, iter::from_fn(|| args.raw()).collect())?;
-                    let node_id = with_current_canopy(scope, |_, node_id| Ok(node_id))?;
-                    let result = dispatch_command(scope, spec, node_id, values)?;
+                    let result = dispatch_command(scope, spec, values)?;
                     ret_arg(scope, &result)
                 },
             );

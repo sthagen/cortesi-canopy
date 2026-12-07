@@ -2,25 +2,24 @@
 
 use std::sync::Arc;
 
-use super::{Canopy, FrameId, motion::PrimaryCursor};
+use super::{Canopy, FrameId, motion::PrimaryCursor, scripting::Startup};
 use crate::{
     NodeId,
     core::{
         context::CoreViewContext,
         cursor::{CursorMotion, CursorSnapshot},
+        node::Node,
         notice::NoticeSource,
         render::{DeclaredCursor, RenderFrame},
         snapshot,
         termbuf::TermBuf,
         view::View,
-        world::WidgetOperation,
+        world::{CoreOwner, WidgetOperation},
     },
-    error::{Error, Result},
+    error::Result,
     geom::{Point, Rect, Size},
     render::{Render, RenderBackend},
-    style::{
-        AttrSet, Color, MotionClocks, Paint, Style, StyleChange, StyleManager, effects::Effect,
-    },
+    style::{AttrSet, Color, MotionClocks, Paint, Style, StyleManager, effects::Effect},
 };
 
 /// Rendering traversal scratch state shared across recursion.
@@ -54,25 +53,20 @@ fn effect_color(effects: &[Effect], color: Color) -> Color {
 impl Canopy {
     /// Poll one node and schedule its next callback.
     pub(crate) fn poll_node(&mut self, node_id: NodeId) -> Result<()> {
-        let lifetime = self
-            .core
-            .nodes
-            .get(node_id)
-            .ok_or(Error::NodeNotFound(node_id))?
-            .poll_lifetime;
+        let lifetime = self.core.nodes.require(node_id)?.poll_lifetime;
         let Some(stamp) = self.core.work_stamp(node_id, lifetime)? else {
             return Ok(());
         };
         // An explicit wake can arrive before the existing timer. Consume that
         // timer too, so the callback's return value decides all future polling.
         self.poller.cancel_owner(stamp.node, stamp.incarnation);
-        let sources = self.core.push_notice_source(NoticeSource::Poll);
-        let result = self.with_dispatch_boundary(|canopy| {
-            canopy
-                .core
-                .with_widget_ctx(node_id, |widget, ctx| widget.poll(ctx))?
-        });
-        self.core.pop_notice_source(sources);
+        let result = self
+            .enter_notice(NoticeSource::Poll)
+            .with_dispatch_boundary(|canopy| {
+                canopy
+                    .core
+                    .with_widget_ctx(node_id, |widget, ctx| widget.poll(ctx))?
+            });
         let next = match result {
             Ok(next) => {
                 self.poller.set_interval(stamp, next);
@@ -87,7 +81,7 @@ impl Canopy {
         if self.core.work_stamp_valid(stamp)
             && let Some(next) = next
         {
-            self.poller.schedule(stamp, next)?;
+            self.poller.schedule(stamp, next);
         }
         Ok(())
     }
@@ -113,7 +107,7 @@ impl Canopy {
                 focus_seen = true;
             }
 
-            let mounted = self.core.nodes.get(id).map(|n| n.mounted).unwrap_or(false);
+            let mounted = self.core.nodes.get(id).is_some_and(Node::is_mounted);
             if !mounted {
                 layout_dirty = true;
                 // The mount is its own boundary, so the calls its hook posts
@@ -126,27 +120,25 @@ impl Canopy {
                 }
             }
 
-            let initialized = self
+            // Only a mounted node starts polling; a node the mount left
+            // unmounted waits for its next mount.
+            let unpolled = self
                 .core
                 .nodes
                 .get(id)
-                .map(|n| n.initialized)
-                .unwrap_or(false);
-            if !initialized {
+                .is_some_and(|node| node.is_mounted() && !node.is_polled());
+            if unpolled {
                 layout_dirty = true;
                 self.poll_node(id)?;
                 if let Some(node) = self.core.nodes.get_mut(id) {
-                    node.initialized = true;
+                    node.mark_polled();
                 }
             }
 
             let Some(node) = self.core.nodes.get(id) else {
                 continue;
             };
-            let children = node.children.clone();
-            for child in children.into_iter().rev() {
-                stack.push(child);
-            }
+            stack.extend(node.children.iter().rev());
         }
 
         if !focus_seen {
@@ -173,6 +165,7 @@ impl Canopy {
 
         let mut rndr = Render::new(&self.style, styl, dest_buf, local_clip, screen_origin)
             .with_effects(effect_slice)
+            .with_glyphs(self.core.glyphs)
             .with_frame(frame);
 
         let result = self.core.with_widget_render(node_id, |widget, core| {
@@ -234,7 +227,7 @@ impl Canopy {
         }
 
         if let Some(children_clip) = view.content.intersect_rect(parent_clip) {
-            for child in &node.children {
+            for child in self.core.paint_order(node_id).iter() {
                 self.render_recursive(traversal, *child, children_clip, active_start, current_len)?;
             }
         }
@@ -250,17 +243,24 @@ impl Canopy {
         &self,
         screen_size: Size,
         clocks: MotionClocks,
+        spare: Option<TermBuf>,
     ) -> Result<(TermBuf, Vec<CursorSnapshot>)> {
         let mut styl = StyleManager::default();
 
+        let screen_clip = Rect::new(0, 0, screen_size.w, screen_size.h);
+        // The root rule may hold a gradient or an animation, so the blank
+        // screen takes its color at the top left cell.
         let def_style = styl
             .get(&self.style, "")
-            .resolve_solid()
-            .expect("default style resolves to solid colors");
-        let mut next =
-            TermBuf::new_with_limits(screen_size, ' ', def_style, self.frame.render_limits)?;
+            .resolve_at(screen_clip, Point::ZERO);
+        let mut next = TermBuf::reuse_with_limits(
+            spare,
+            screen_size,
+            ' ',
+            def_style,
+            self.frame.render_limits,
+        )?;
 
-        let screen_clip = Rect::new(0, 0, screen_size.w, screen_size.h);
         let mut effect_stack: Vec<Effect> = Vec::new();
         let mut cursors = Vec::new();
         let mut traversal = RenderTraversal {
@@ -342,8 +342,8 @@ impl Canopy {
     }
 
     /// Prepare and publish pending state without writing to a backend.
-    pub(super) fn prepare_frame(&mut self, force: bool) -> Result<bool> {
-        if !self.driver.startup_attempted {
+    pub(super) fn prepare_frame(&mut self, force: bool) -> Result<()> {
+        if self.driver.startup == Startup::Pending {
             self.run_startup_scripts()?;
         }
         if !force
@@ -351,31 +351,34 @@ impl Canopy {
             && !self.script.host.has_on_start_hooks()
             && !self.state_hooks_pending()
         {
-            return Ok(false);
+            return Ok(());
         }
         let Some(screen_size) = self.frame.screen_size else {
-            return Ok(false);
+            return Ok(());
         };
-        match self.core.pending_style.take() {
-            Some(StyleChange::Theme(palette)) => self.set_theme(palette),
-            Some(StyleChange::Map(style)) => self.style = style,
-            None => {}
+        if let Some(palette) = self.core.pending_theme.take() {
+            self.set_theme(palette);
         }
         self.run_state_hooks()?;
-        self.mount_pending()?;
+        let mut mounted = self.mount_pending()?;
         // A first poll during the sweep can record a notice, which its hooks
         // show in this frame.
         if self.state_hooks_pending() {
             self.run_state_hooks()?;
-            self.mount_pending()?;
+            mounted |= self.mount_pending()?;
         }
-        self.core.update_layout(screen_size)?;
+        // Only a change that invalidates layout moves geometry, so a frame
+        // that repaints alone keeps the views it has.
+        if mounted || self.core.changes.layout_pending() {
+            self.core.update_layout(screen_size)?;
+        }
         if self.run_on_start_hooks()? {
             self.mount_pending()?;
             self.core.update_layout(screen_size)?;
         }
         let clocks = self.motion_clocks();
-        let (next, cursors) = self.render_pass(screen_size, clocks)?;
+        let spare = self.frame.spare_buf.take();
+        let (next, cursors) = self.render_pass(screen_size, clocks, spare)?;
         let frame_id = FrameId(self.driver.publication.generation() + 1);
         let primary = cursors
             .first()
@@ -386,11 +389,15 @@ impl Canopy {
                 role: cursor.role.clone(),
             });
         let snapshot = snapshot::capture(&self.core, frame_id, Arc::new(next), cursors)?;
-        self.frame.snapshot = Some(Arc::new(snapshot));
+        if let Some(old) = self.frame.snapshot.replace(Arc::new(snapshot))
+            && let Ok(old) = Arc::try_unwrap(old)
+        {
+            self.frame.retire(old.buffer);
+        }
         self.motion.primary(primary, clocks.now);
         self.core.changes = crate::ChangeSet::default();
         self.driver.publication.publish();
-        Ok(true)
+        Ok(())
     }
 
     /// Emit published cells. After a backend failure, repaint the next frame
@@ -412,12 +419,17 @@ impl Canopy {
         } else {
             Arc::clone(&snapshot.buffer)
         };
+        // Only canonical writes build a frame, and the termbuf tests check
+        // them, so release builds skip the check of every cell.
+        if cfg!(debug_assertions) {
+            next.validate_canonical()?;
+        }
         let previous = self.frame.emitted_buf.take();
         be.reset()?;
-        if let Some(previous) = previous {
-            next.emit_diff(&previous, be)?;
+        if let Some(previous) = &previous {
+            next.write_diff(previous, be)?;
         } else {
-            next.emit(be)?;
+            next.write(be)?;
         }
         let parked = snapshot
             .cursors
@@ -427,6 +439,9 @@ impl Canopy {
         be.park_cursor(parked)?;
         be.flush()?;
         self.frame.emitted_buf = Some(next);
+        if let Some(previous) = previous {
+            self.frame.retire(previous);
+        }
         self.schedule_motion(now);
         Ok(())
     }

@@ -6,6 +6,7 @@ use canopy::{
     input::Event,
     layout::{Edges, Layout, ScrollAxis},
     render::Render,
+    style::roles,
     text,
 };
 
@@ -26,8 +27,6 @@ pub struct Frame {
     box_glyphs: BoxGlyphs,
     /// Optional title string.
     title: Option<String>,
-    /// Glyph set the scrollbars below draw with.
-    scrollbar_glyphs: ScrollbarGlyphs,
     /// Scrollbar on the right border.
     vertical: Scrollbar,
     /// Scrollbar on the bottom border.
@@ -41,7 +40,6 @@ impl Frame {
         Self {
             box_glyphs: BoxGlyphs::ROUND,
             title: None,
-            scrollbar_glyphs: ScrollbarGlyphs::THIN,
             vertical,
             horizontal,
         }
@@ -53,7 +51,6 @@ impl Frame {
     /// before mounting.
     #[must_use]
     pub fn with_scrollbar_glyphs(mut self, glyphs: ScrollbarGlyphs) -> Self {
-        self.scrollbar_glyphs = glyphs;
         (self.vertical, self.horizontal) = Self::scrollbars(glyphs);
         self
     }
@@ -125,12 +122,12 @@ impl Widget for Frame {
             && f.top.h > 0
         {
             let title_with_spaces = format!(" {title} ");
-            let title_len = text::width(&title_with_spaces);
-
-            let title_line = f.top.line(0)?;
-            let title_rect =
-                geom::Rect::new(title_line.tl.x, title_line.tl.y, title_len.min(f.top.w), 1);
-            rndr.text("frame/title", title_rect.line(0)?, &title_with_spaces)?;
+            let title_len = text::width(&title_with_spaces).min(f.top.w);
+            rndr.text(
+                &format!("frame/{}", roles::TITLE),
+                geom::Line::new(f.top.tl.x, f.top.tl.y, title_len),
+                &title_with_spaces,
+            )?;
         }
 
         let vertical = Self::track(ctx, ScrollAxis::Vertical)?;

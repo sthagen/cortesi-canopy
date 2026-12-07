@@ -1,6 +1,6 @@
 //! Command dispatch and call-into-Luau helpers.
 
-use std::{result::Result as StdResult, time::Duration};
+use std::result::Result as StdResult;
 
 use ruau::{
     session::RootHandle,
@@ -13,15 +13,14 @@ use super::{
     runtime_error_to_canopy, scoped_to_arg_value, script_error_to_canopy, with_current_canopy,
 };
 
-/// Dispatch a command positionally from `node_id` using the active script
+/// Dispatch a command positionally from the node of the active script
 /// context.
 pub(super) fn dispatch_command(
     scope: &Scope<'_>,
     spec: &'static CommandSpec,
-    node_id: NodeId,
     values: Vec<ArgValue>,
 ) -> Result<ArgValue> {
-    with_current_canopy(scope, |canopy, _| {
+    with_current_canopy(scope, |canopy, node_id| {
         let call = spec.call_with(CommandArgs::Positional(values));
         commands::dispatch(&mut canopy.core, node_id, &call).map_err(error::Error::from)
     })
@@ -35,11 +34,7 @@ pub(super) fn dispatch_explicit(
     args: CommandArgs,
 ) -> Result<ArgValue> {
     with_current_canopy(scope, |canopy, origin| {
-        let spec = canopy.core.commands.get(name).ok_or_else(|| {
-            error::Error::from(commands::CommandError::UnknownCommand {
-                id: name.to_string(),
-            })
-        })?;
+        let spec = canopy.core.commands.require(name)?;
         let call = spec.call_with(args).with_target(target);
         commands::dispatch(&mut canopy.core, origin, &call).map_err(error::Error::from)
     })
@@ -63,6 +58,18 @@ pub(super) fn host_value<'s>(
 ) -> StdResult<MultiValue<'s>, RuntimeError> {
     let value = with_current_canopy(scope, f)?;
     ret_arg(scope, &value)
+}
+
+/// Run an action against the live Canopy and return nothing to the script.
+///
+/// This is the unit twin of [`host_value`]: the action's own value stays
+/// on the Rust side.
+pub(super) fn host_unit<'s, R>(
+    scope: &Scope<'s>,
+    f: impl FnOnce(&mut Canopy, NodeId) -> Result<R>,
+) -> StdResult<MultiValue<'s>, RuntimeError> {
+    with_current_canopy(scope, f)?;
+    Ok(ret_none())
 }
 
 /// Build an empty host-call return.
@@ -108,22 +115,17 @@ pub(super) enum CallTarget {
 
 impl CallTarget {
     /// Resolve the callable inside the given scope.
-    pub(super) fn resolve<'s>(
-        &self,
-        scope: &Scope<'s>,
-        label: &str,
-        timeout: Option<Duration>,
-    ) -> Result<Function<'s>> {
+    pub(super) fn resolve<'s>(&self, scope: &Scope<'s>, label: &str) -> Result<Function<'s>> {
         match self {
             Self::Root(root) => root
                 .resolve(scope)
-                .map_err(|error| retained_runtime_error_to_canopy(&error, label, timeout)),
+                .map_err(|error| retained_runtime_error_to_canopy(&error, label, None)),
             Self::Stored(StoredFunctionTarget::Pending(stashed)) => scope
                 .fetch_function(stashed)
-                .map_err(|error| runtime_error_to_canopy(&error, label, timeout)),
+                .map_err(|error| runtime_error_to_canopy(&error, label, None)),
             Self::Stored(StoredFunctionTarget::Retained(handle)) => handle
                 .resolve(scope)
-                .map_err(|error| retained_runtime_error_to_canopy(&error, label, timeout)),
+                .map_err(|error| retained_runtime_error_to_canopy(&error, label, None)),
         }
     }
 }
@@ -133,7 +135,6 @@ pub(super) fn call_in_scope<'s>(
     scope: &Scope<'s>,
     function: Function<'s>,
     label: &str,
-    timeout: Option<Duration>,
 ) -> Result<ArgValue> {
     match scope.call_protected::<_, MultiValue>(function, ()) {
         Ok(Ok(values)) => {
@@ -145,7 +146,7 @@ pub(super) fn call_in_scope<'s>(
             scoped_to_arg_value(scope, value)
                 .map_err(|message| error::Error::script(format!("{label}: {message}")))
         }
-        Ok(Err(script_error)) => Err(script_error_to_canopy(scope, &script_error, label, timeout)),
-        Err(runtime_error) => Err(runtime_error_to_canopy(&runtime_error, label, timeout)),
+        Ok(Err(script_error)) => Err(script_error_to_canopy(scope, &script_error, label)),
+        Err(runtime_error) => Err(runtime_error_to_canopy(&runtime_error, label, None)),
     }
 }

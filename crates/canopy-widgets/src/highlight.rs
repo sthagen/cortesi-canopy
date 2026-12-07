@@ -19,10 +19,13 @@
 
 use std::{borrow::Cow, ops::Range};
 
-use canopy::{render::Render, style::Style};
+use canopy::{
+    render::Render,
+    style::{AttrSet, PartialStyle, Style, StyleRules, themes::Palette},
+};
 
 /// How a highlight span paints.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SpanStyle {
     /// A style the highlighter chose, as a syntax theme gives it.
     Fixed(Style),
@@ -30,6 +33,69 @@ pub enum SpanStyle {
     /// with a path follows a theme switch, and takes the rules its host sets
     /// for the path, such as `syntax/keyword`.
     Path(Cow<'static, str>),
+}
+
+/// Generate borrowed role paths for all syntect font-attribute combinations.
+macro_rules! palette_paths {
+    ($role:literal) => {
+        [
+            concat!("syntax/", $role, "/plain"),
+            concat!("syntax/", $role, "/bold"),
+            concat!("syntax/", $role, "/italic"),
+            concat!("syntax/", $role, "/bold-italic"),
+            concat!("syntax/", $role, "/underline"),
+            concat!("syntax/", $role, "/bold-underline"),
+            concat!("syntax/", $role, "/italic-underline"),
+            concat!("syntax/", $role, "/bold-italic-underline"),
+        ]
+    };
+}
+
+/// Shared role order used by palette registration and built-in classification.
+const PALETTE_PATHS: [[&str; 8]; 11] = [
+    palette_paths!("text"),
+    palette_paths!("keyword"),
+    palette_paths!("operator"),
+    palette_paths!("string"),
+    palette_paths!("escape"),
+    palette_paths!("constant"),
+    palette_paths!("function"),
+    palette_paths!("type"),
+    palette_paths!("variable"),
+    palette_paths!("macro"),
+    palette_paths!("comment"),
+];
+
+/// Install palette-aware syntax roles. Register with `Setup::widget_styles` so
+/// already prepared spans follow theme switches without syntax work.
+pub fn style_rules(palette: &Palette, mut rules: StyleRules<'_>) {
+    let colors = [
+        palette.fg,
+        palette.magenta,
+        palette.cyan,
+        palette.green,
+        palette.cyan,
+        palette.orange,
+        palette.blue,
+        palette.yellow,
+        palette.red,
+        palette.violet,
+        palette.muted_fg,
+    ];
+    let grounds = [palette.bg, palette.panel_bg, palette.focus_bg()];
+    for (paths, color) in PALETTE_PATHS.iter().zip(colors) {
+        let color = color.with_contrast(&grounds, 4.5);
+        for (bits, path) in paths.iter().enumerate() {
+            let attrs = AttrSet {
+                bold: bits & 1 != 0,
+                italic: bits & 2 != 0,
+                underline: bits & 4 != 0,
+                ..AttrSet::default()
+            };
+            rules = rules.style(path, PartialStyle::new().fg(color).attrs(attrs));
+        }
+    }
+    rules.apply();
 }
 
 /// A highlighted span for a single line.
@@ -61,7 +127,7 @@ impl HighlightSpan {
 
     /// Return the style of the span over the ground of `base`, with the
     /// render effects applied once.
-    pub(crate) fn paint_style(&self, render: &Render, base: &Style) -> Style {
+    fn paint_style(&self, render: &Render, base: &Style) -> Style {
         match &self.style {
             SpanStyle::Fixed(style) => {
                 let mut style = render.apply_effects(style.clone());
@@ -77,12 +143,64 @@ impl HighlightSpan {
     }
 }
 
+/// A walk over the ordered spans of one line, for graphemes that paint in
+/// order. Each span resolves its style once.
+pub(crate) struct SpanWalk<'a> {
+    /// Spans of the line, ordered by range.
+    spans: &'a [HighlightSpan],
+    /// The first span that may cover the next grapheme.
+    index: usize,
+    /// The resolved style of the span at `index`, once a grapheme needs it.
+    style: Option<Style>,
+}
+
+impl<'a> SpanWalk<'a> {
+    /// Start a walk at the first span of `spans`.
+    pub(crate) fn new(spans: &'a [HighlightSpan]) -> Self {
+        Self {
+            spans,
+            index: 0,
+            style: None,
+        }
+    }
+
+    /// Return the style of the grapheme over chars `start..end`: the style
+    /// of the span that covers it, over the ground of `base`, or `base` where
+    /// no span does.
+    pub(crate) fn style(
+        &mut self,
+        render: &Render,
+        base: &Style,
+        start: usize,
+        end: usize,
+    ) -> Style {
+        while self
+            .spans
+            .get(self.index)
+            .is_some_and(|span| span.range.end <= start)
+        {
+            self.index += 1;
+            self.style = None;
+        }
+        match self.spans.get(self.index) {
+            Some(span) if span.range.start < end => self
+                .style
+                .get_or_insert_with(|| span.paint_style(render, base))
+                .clone(),
+            _ => base.clone(),
+        }
+    }
+}
+
 /// Trait for providing syntax highlighting spans.
 pub trait Highlighter {
-    /// Adopt `text` as the source being highlighted, discarding earlier state.
+    /// Adopt `text` as the source being highlighted, replacing the previous
+    /// source.
     ///
     /// Highlighters that carry parser state between lines need the whole
-    /// source. The default implementation ignores it.
+    /// source. They can keep the state of the lines that did not change, so
+    /// an edit costs the lines after it. The default implementation ignores
+    /// the source.
     /// The editor calls this during rendering, before requesting spans, when
     /// its source or highlighter has changed.
     fn prepare(&self, text: &str) {
@@ -103,21 +221,27 @@ pub use syntect_highlighter::{DEFAULT_THEME, Grammar, SyntectHighlighter};
 mod syntect_highlighter {
     use std::{
         cell::{Cell, RefCell},
+        collections::VecDeque,
         fmt, mem,
+        ops::Range,
         path::Path,
+        ptr,
         sync::OnceLock,
     };
 
     use canopy::style::{Attr, AttrSet, Color, Paint, Style, themes};
     use syntect::{
-        easy::HighlightLines,
         highlighting,
-        highlighting::{FontStyle, Style as SyntectStyle, Theme, ThemeSet},
-        parsing::{SyntaxDefinition, SyntaxReference, SyntaxSet, SyntaxSetBuilder},
+        highlighting::{
+            FontStyle, HighlightIterator, HighlightState, Style as SyntectStyle, Theme, ThemeSet,
+        },
+        parsing::{
+            ParseState, ScopeStack, SyntaxDefinition, SyntaxReference, SyntaxSet, SyntaxSetBuilder,
+        },
     };
     use two_face::syntax::extra_newlines;
 
-    use super::{HighlightSpan, Highlighter};
+    use super::{HighlightSpan, Highlighter, PALETTE_PATHS, SpanStyle};
 
     /// Syntax colours, apart from the style palette's named colours, which are
     /// too soft to tell code apart at a glance. The colours sit near one OKLCH
@@ -145,6 +269,11 @@ mod syntect_highlighter {
         pub(super) const AQUA: Color = rgb!("#28d6df");
         /// Comments and fence markers, which recede.
         pub(super) const SLATE: Color = rgb!("#7a879c");
+
+        /// Role colors in `PALETTE_PATHS` order, after the plain text role.
+        pub(super) const ROLES: [Color; 10] = [
+            PINK, CYAN, GREEN, TEAL, ORANGE, BLUE, YELLOW, CORAL, AQUA, SLATE,
+        ];
     }
 
     /// Theme used when the caller names none, matching the Canopy style theme.
@@ -175,6 +304,22 @@ mod syntect_highlighter {
     /// render. Past this point lines highlight without the state above them.
     const MAX_STATEFUL_LINES: usize = 4_000;
 
+    /// Bytes a prepared source will walk before it stops carrying parser
+    /// state, for sources whose lines are long.
+    const MAX_STATEFUL_BYTES: usize = 512 * 1024;
+
+    /// The longest line that is highlighted.
+    ///
+    /// Grammars match each line with regular expressions whose cost grows
+    /// with the line, so one minified line of hundreds of kilobytes takes
+    /// seconds. A source with a longer line shows as plain text, since
+    /// skipping that line alone would leave the parser state wrong below it.
+    const MAX_LINE_BYTES: usize = 4_096;
+
+    /// Lines between the walk states a prepared source keeps, so a walk
+    /// over an edited source resumes near the first changed line.
+    const CHECKPOINT_LINES: usize = 8;
+
     /// A grammar: a syntax, and the set that holds it.
     ///
     /// A syntax parses only against its own set, so the two travel together.
@@ -188,6 +333,12 @@ mod syntect_highlighter {
         set: &'static SyntaxSet,
     }
 
+    impl PartialEq for Grammar {
+        fn eq(&self, other: &Self) -> bool {
+            ptr::eq(self.syntax, other.syntax) && ptr::eq(self.set, other.set)
+        }
+    }
+
     impl Grammar {
         /// Return the grammar a Markdown fence's info string names, if one
         /// covers it.
@@ -197,11 +348,7 @@ mod syntect_highlighter {
         /// extension, then as a syntax name, and a few common names such as
         /// `shell` and `golang` stand for others. Plain text names no grammar.
         pub fn for_fence(info: &str) -> Option<Self> {
-            let token = info
-                .trim_start()
-                .split(|c: char| c.is_whitespace() || c == ',')
-                .next()
-                .filter(|token| !token.is_empty())?;
+            let token = canopy_xmark::fence_language(info)?;
             let token = FENCE_ALIASES
                 .iter()
                 .find(|(alias, _)| alias.eq_ignore_ascii_case(token))
@@ -459,11 +606,22 @@ mod syntect_highlighter {
             .expect("syntect ships default themes")
     }
 
+    /// The parser and highlight state after a line.
+    #[derive(Clone, PartialEq)]
+    struct EngineState {
+        /// The parser's state.
+        parse: ParseState,
+        /// The highlighter's scope and style state.
+        highlight: HighlightState,
+    }
+
     /// A highlighter partway through a source, with the set its grammar
     /// highlights against.
     struct Engine {
-        /// The highlighter, positioned after the last line it saw.
-        lines: HighlightLines<'static>,
+        /// The theme's highlighter.
+        highlighter: highlighting::Highlighter<'static>,
+        /// The state after the last line the engine saw.
+        state: EngineState,
         /// The set that holds the highlighter's syntax.
         set: &'static SyntaxSet,
     }
@@ -471,62 +629,102 @@ mod syntect_highlighter {
     impl Engine {
         /// Start highlighting a source in `grammar` and `theme`.
         fn new(grammar: Grammar, theme: &'static Theme) -> Self {
+            let highlighter = highlighting::Highlighter::new(theme);
+            let highlight = HighlightState::new(&highlighter, ScopeStack::new());
             Self {
-                lines: HighlightLines::new(grammar.syntax, theme),
+                highlighter,
+                state: EngineState {
+                    parse: ParseState::new(grammar.syntax),
+                    highlight,
+                },
                 set: grammar.set,
             }
         }
 
         /// Highlight the next line.
         fn spans(&mut self, text: &str) -> Vec<HighlightSpan> {
-            let ranges = self
-                .lines
-                .highlight_line(text, self.set)
-                .unwrap_or_default();
+            let Ok(ops) = self.state.parse.parse_line(text, self.set) else {
+                return Vec::new();
+            };
+            let ranges: Vec<_> =
+                HighlightIterator::new(&mut self.state.highlight, &ops, text, &self.highlighter)
+                    .collect();
             spans_from(&ranges)
         }
     }
 
-    /// A fenced code block open in a Markdown source.
-    struct Fence {
-        /// The fence character, a backtick or a tilde.
-        marker: char,
-        /// The length of the opening run. A run at least this long closes the
-        /// fence.
-        len: usize,
-        /// Highlighter for the body, when a grammar covers the fence's
-        /// language.
-        engine: Option<Engine>,
+    /// The walk state before a line, from which a walk can resume.
+    struct Checkpoint {
+        /// The line the walk resumes at.
+        line: usize,
+        /// The source highlighter's state.
+        engine: EngineState,
+        /// The first fence the walk had not left.
+        next_fence: usize,
+        /// The state of the highlighter of the fence the walk was inside.
+        fence: Option<EngineState>,
     }
 
-    impl Fence {
-        /// Return the fence that `line` opens, if it opens one.
-        ///
-        /// A run of three or more backticks or tildes opens a fence. Any indent
-        /// may come before it, so a fence inside a list item opens too. The
-        /// info string after a run of backticks holds no backtick.
-        fn open(line: &str, theme: &'static Theme) -> Option<Self> {
-            let rest = line.trim_start();
-            let marker = rest.chars().next().filter(|c| matches!(c, '`' | '~'))?;
-            let len = rest.chars().take_while(|&c| c == marker).count();
-            // The marker is one byte long, so the run ends at byte `len`.
-            let info = &rest[len..];
-            if len < 3 || (marker == '`' && info.contains('`')) {
-                return None;
-            }
-            Some(Self {
-                marker,
-                len,
-                engine: Grammar::for_fence(info).map(|grammar| Engine::new(grammar, theme)),
-            })
-        }
+    /// The body of a fenced code block in a Markdown source.
+    #[derive(PartialEq)]
+    struct Fence {
+        /// The indices of the body's lines.
+        lines: Range<usize>,
+        /// The grammar the fence's language names, if one covers it.
+        grammar: Option<Grammar>,
+    }
 
-        /// Return whether `line` closes the fence.
-        fn closed_by(&self, line: &str) -> bool {
-            let rest = line.trim_start();
-            let run = rest.chars().take_while(|&c| c == self.marker).count();
-            run >= self.len && rest[run..].trim().is_empty()
-        }
+    /// The fences of a Markdown source, in order, as the Markdown parser
+    /// reads them, given the byte offset where each line starts.
+    fn fences(text: &str, starts: &[usize]) -> Vec<Fence> {
+        // The line that holds byte `at`.
+        let line_of = |at: usize| {
+            starts
+                .partition_point(|&start| start <= at)
+                .saturating_sub(1)
+        };
+        canopy_xmark::fenced_code(text)
+            .into_iter()
+            .map(|code| Fence {
+                lines: line_of(code.body.start)..line_of(code.body.end.saturating_sub(1)) + 1,
+                grammar: Grammar::for_fence(&code.info),
+            })
+            .collect()
+    }
+
+    /// Return the length of the longest common prefix of `a` and `b`.
+    fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+        let whole = a
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<64>().0)
+            .take_while(|(a, b)| a == b)
+            .count()
+            * 64;
+        whole
+            + a[whole..]
+                .iter()
+                .zip(&b[whole..])
+                .take_while(|(a, b)| a == b)
+                .count()
+    }
+
+    /// Return the length of the longest common suffix of `a` and `b`.
+    fn common_suffix(a: &[u8], b: &[u8]) -> usize {
+        let whole = a
+            .rchunks_exact(64)
+            .zip(b.rchunks_exact(64))
+            .take_while(|(a, b)| a == b)
+            .count()
+            * 64;
+        whole
+            + a[..a.len() - whole]
+                .iter()
+                .rev()
+                .zip(b[..b.len() - whole].iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count()
     }
 
     /// One source text and the highlighting walked over it so far.
@@ -534,42 +732,173 @@ mod syntect_highlighter {
         /// Grammar resolved for this source, including an inferred first-line
         /// hint.
         grammar: Grammar,
-        /// Lines of the source, including the trailing newline syntect expects.
-        lines: Vec<String>,
+        /// Text of the source, whose lines keep the newlines syntect expects.
+        text: String,
+        /// Byte offset where each line starts, and then the end of the text.
+        starts: Vec<usize>,
         /// Theme the spans take their styles from.
         theme: &'static Theme,
-        /// Whether the source is Markdown, whose fences highlight their bodies
-        /// in their own languages.
-        markdown: bool,
         /// Highlighter positioned after the last cached line.
         engine: Engine,
-        /// The fence the walk is inside, in a Markdown source.
-        fence: Option<Fence>,
+        /// The fences of a Markdown source, in order.
+        fences: Vec<Fence>,
+        /// The first fence the walk has not left.
+        next_fence: usize,
+        /// Highlighter for the body of the fence the walk is inside.
+        fence_engine: Option<Engine>,
         /// Spans for every line walked so far.
         spans: Vec<Vec<HighlightSpan>>,
+        /// Walk states every `CHECKPOINT_LINES` lines, in order.
+        checkpoints: Vec<Checkpoint>,
+        /// The walk from before the last edit over the lines below it, which
+        /// this walk rejoins where their states agree.
+        rejoin: Option<Rejoin>,
+    }
+
+    /// The walk over the lines below an edit, from before the edit.
+    struct Rejoin {
+        /// Lines the edit added above the walk, or removed when negative.
+        shift: isize,
+        /// The walk's checkpoints, at their lines before the edit, in order.
+        checkpoints: VecDeque<Checkpoint>,
+        /// Line before the edit of the first of `spans`.
+        first: usize,
+        /// The walk's spans from line `first` on.
+        spans: Vec<Vec<HighlightSpan>>,
+        /// The state after the walk's last line.
+        engine: EngineState,
     }
 
     impl Source {
-        /// Hold `lines` to highlight in `grammar` and `theme`.
-        fn new(grammar: Grammar, lines: Vec<String>, theme: &'static Theme) -> Self {
+        /// Hold `text` to highlight in `grammar` and `theme`.
+        fn new(grammar: Grammar, text: String, theme: &'static Theme) -> Self {
+            let mut starts: Vec<usize> = text
+                .split_inclusive('\n')
+                .scan(0, |at, line| {
+                    let start = *at;
+                    *at += line.len();
+                    Some(start)
+                })
+                .collect();
+            starts.push(text.len());
+            let markdown = grammar
+                .syntax
+                .scope
+                .build_string()
+                .starts_with("text.html.markdown");
             Self {
                 grammar,
-                lines,
+                fences: if markdown {
+                    fences(&text, &starts)
+                } else {
+                    Vec::new()
+                },
+                text,
+                starts,
                 theme,
-                markdown: grammar
-                    .syntax
-                    .scope
-                    .build_string()
-                    .starts_with("text.html.markdown"),
                 engine: Engine::new(grammar, theme),
-                fence: None,
+                next_fence: 0,
+                fence_engine: None,
                 spans: Vec::new(),
+                checkpoints: Vec::new(),
+                rejoin: None,
             }
+        }
+
+        /// Return the number of lines.
+        fn line_count(&self) -> usize {
+            self.starts.len() - 1
+        }
+
+        /// Return the line that holds byte `at`, or the line count at the end.
+        fn line_at(&self, at: usize) -> usize {
+            self.starts.partition_point(|&start| start <= at) - 1
+        }
+
+        /// Adopt `text` in `grammar` as the source. Keep the walk over the
+        /// lines above the first that changed, back to its checkpoint, and
+        /// the walk over the lines below the last that changed, to rejoin.
+        fn edit(&mut self, grammar: Grammar, text: String) {
+            if grammar == self.grammar && text == self.text {
+                return;
+            }
+            let mut next = Self::new(grammar, text, self.theme);
+            if grammar != self.grammar {
+                *self = next;
+                return;
+            }
+            let (old, new) = (self.text.as_bytes(), next.text.as_bytes());
+            let prefix = common_prefix(old, new);
+            let suffix = common_suffix(&old[prefix..], &new[prefix..]);
+            let mut keep = self.line_at(prefix).min(next.line_at(prefix));
+            // A changed fence changes the walk from where either version
+            // of it starts.
+            let fences = self.fences.len().max(next.fences.len());
+            if let Some(changed) =
+                (0..fences).find(|&index| self.fences.get(index) != next.fences.get(index))
+            {
+                for fences in [&self.fences, &next.fences] {
+                    if let Some(fence) = fences.get(changed) {
+                        keep = keep.min(fence.lines.start);
+                    }
+                }
+            }
+            if self.fences.is_empty() && next.fences.is_empty() {
+                next.rejoin = self.rejoin_after(old.len() - suffix, &next);
+            }
+            self.checkpoints
+                .retain(|checkpoint| checkpoint.line <= keep);
+            if let Some(checkpoint) = self.checkpoints.last() {
+                next.engine.state = checkpoint.engine.clone();
+                next.next_fence = checkpoint.next_fence;
+                let grammar = next
+                    .fences
+                    .get(checkpoint.next_fence)
+                    .and_then(|fence| fence.grammar);
+                next.fence_engine =
+                    checkpoint
+                        .fence
+                        .clone()
+                        .zip(grammar)
+                        .map(|(state, grammar)| Engine {
+                            state,
+                            ..Engine::new(grammar, self.theme)
+                        });
+                self.spans.truncate(checkpoint.line);
+                next.spans = mem::take(&mut self.spans);
+                next.checkpoints = mem::take(&mut self.checkpoints);
+            }
+            *self = next;
+        }
+
+        /// Split off the walk over the lines after byte `tail`, from which
+        /// the text is unchanged in `next`, for `next` to rejoin.
+        fn rejoin_after(&mut self, tail: usize, next: &Self) -> Option<Rejoin> {
+            // A line after `tail` starts after an unchanged newline, so it
+            // starts a line of `next` too.
+            let line = self.starts.partition_point(|&start| start <= tail);
+            if line >= self.line_count() {
+                return None;
+            }
+            let moved = (self.starts[line] + next.text.len()).checked_sub(self.text.len())?;
+            let new_line = next.starts.binary_search(&moved).ok()?;
+            let split = self
+                .checkpoints
+                .partition_point(|checkpoint| checkpoint.line < line);
+            let checkpoints = VecDeque::from(self.checkpoints.split_off(split));
+            let first = checkpoints.front()?.line;
+            Some(Rejoin {
+                shift: new_line as isize - line as isize,
+                spans: self.spans.split_off(first),
+                first,
+                checkpoints,
+                engine: self.engine.state.clone(),
+            })
         }
 
         /// Highlight in `theme`, walking again from the first line.
         fn restart(&mut self, theme: &'static Theme) {
-            *self = Self::new(self.grammar, mem::take(&mut self.lines), theme);
+            *self = Self::new(self.grammar, mem::take(&mut self.text), theme);
         }
 
         /// Walk forward until `line` is cached, and return its spans.
@@ -577,13 +906,52 @@ mod syntect_highlighter {
         /// Returns `None` when the line lies outside the source or beyond the
         /// stateful walking limit.
         fn spans_for(&mut self, line: usize) -> Option<Vec<HighlightSpan>> {
-            if line >= self.lines.len() {
+            if line >= self.line_count() {
                 return None;
             }
             while self.spans.len() <= line {
                 self.walk_line();
             }
             self.spans.get(line).cloned()
+        }
+
+        /// Take the rest of the walk from before the last edit, if the walk
+        /// has reached one of its checkpoints in the same state, and return
+        /// whether it did.
+        fn rejoin(&mut self) -> bool {
+            let line = self.spans.len() as isize;
+            let Some(rejoin) = &mut self.rejoin else {
+                return false;
+            };
+            while rejoin
+                .checkpoints
+                .front()
+                .is_some_and(|checkpoint| checkpoint.line as isize + rejoin.shift < line)
+            {
+                rejoin.checkpoints.pop_front();
+            }
+            let Some(checkpoint) = rejoin.checkpoints.front() else {
+                self.rejoin = None;
+                return false;
+            };
+            if checkpoint.line as isize + rejoin.shift != line
+                || checkpoint.engine != self.engine.state
+            {
+                return false;
+            }
+            let skip = checkpoint.line - rejoin.first;
+            let Some(rejoin) = self.rejoin.take() else {
+                return false;
+            };
+            self.spans.extend(rejoin.spans.into_iter().skip(skip));
+            self.spans.truncate(self.line_count());
+            self.checkpoints
+                .extend(rejoin.checkpoints.into_iter().map(|checkpoint| Checkpoint {
+                    line: (checkpoint.line as isize + rejoin.shift) as usize,
+                    ..checkpoint
+                }));
+            self.engine.state = rejoin.engine;
+            true
         }
 
         /// Highlight the next line, and cache its spans.
@@ -593,26 +961,40 @@ mod syntect_highlighter {
         /// it. The fence lines themselves, and a body in no known language,
         /// stay with the source's highlighter.
         fn walk_line(&mut self) {
-            let text = &self.lines[self.spans.len()];
-            let in_body = match &self.fence {
-                Some(fence) if fence.closed_by(text) => {
-                    self.fence = None;
-                    false
-                }
-                Some(_) => true,
-                None => {
-                    if self.markdown {
-                        self.fence = Fence::open(text, self.theme);
-                    }
-                    false
-                }
-            };
-            let engine = match &mut self.fence {
-                Some(Fence {
-                    engine: Some(engine),
-                    ..
-                }) if in_body => engine,
-                _ => &mut self.engine,
+            if self.rejoin() {
+                return;
+            }
+            let line = self.spans.len();
+            if line.is_multiple_of(CHECKPOINT_LINES) {
+                self.checkpoints.push(Checkpoint {
+                    line,
+                    engine: self.engine.state.clone(),
+                    next_fence: self.next_fence,
+                    fence: self
+                        .fence_engine
+                        .as_ref()
+                        .map(|engine| engine.state.clone()),
+                });
+            }
+            while self
+                .fences
+                .get(self.next_fence)
+                .is_some_and(|fence| fence.lines.end <= line)
+            {
+                self.next_fence += 1;
+                self.fence_engine = None;
+            }
+            let grammar = self
+                .fences
+                .get(self.next_fence)
+                .filter(|fence| fence.lines.contains(&line))
+                .and_then(|fence| fence.grammar);
+            let text = &self.text[self.starts[line]..self.starts[line + 1]];
+            let engine = match grammar {
+                Some(grammar) => self
+                    .fence_engine
+                    .get_or_insert_with(|| Engine::new(grammar, self.theme)),
+                None => &mut self.engine,
             };
             let spans = engine.spans(text);
             self.spans.push(spans);
@@ -622,11 +1004,14 @@ mod syntect_highlighter {
     /// A syntect-backed highlighter.
     ///
     /// Language detection uses the file name or extension, then the first
-    /// source line. Parser state is retained for at most 4,000 lines; later
-    /// lines highlight independently.
+    /// source line. Parser state is retained for at most 4,000 lines or
+    /// 512 KiB; later lines highlight independently. A source with a line
+    /// longer than 4 KiB, such as a minified bundle, shows as plain text.
     pub struct SyntectHighlighter {
         /// Theme used for highlighting.
         theme: &'static Theme,
+        /// Resolve built-in semantic roles through the live widget palette.
+        palette_roles: bool,
         /// Grammar selected by the file name or extension, before source
         /// detection.
         grammar: Cell<Grammar>,
@@ -640,6 +1025,7 @@ mod syntect_highlighter {
         pub fn new(extension: impl AsRef<str>) -> Self {
             let highlighter = Self {
                 theme: theme(DEFAULT_THEME),
+                palette_roles: false,
                 grammar: Cell::new(Grammar::plain()),
                 source: RefCell::new(None),
             };
@@ -658,11 +1044,43 @@ mod syntect_highlighter {
         /// Use the named theme, falling back to [`DEFAULT_THEME`].
         #[must_use]
         pub fn with_theme(mut self, name: impl AsRef<str>) -> Self {
+            self.palette_roles = false;
             self.theme = theme(name.as_ref());
             if let Some(source) = self.source.get_mut().as_mut() {
                 source.restart(self.theme);
             }
             self
+        }
+
+        /// Prepare borrowed semantic style paths using the built-in Canopy
+        /// classifier. Colors resolve through `style_rules` when
+        /// painted; bold, italic, and underline survive without
+        /// reparsing on theme changes. A later `with_theme` call
+        /// restores fixed named-theme colors.
+        #[must_use]
+        pub fn with_palette_roles(self) -> Self {
+            let mut result = self.with_theme(DEFAULT_THEME);
+            result.palette_roles = true;
+            result
+        }
+
+        /// Convert built-in fixed token identities to borrowed palette paths.
+        fn paint_spans(&self, mut spans: Vec<HighlightSpan>) -> Vec<HighlightSpan> {
+            if self.palette_roles {
+                for span in &mut spans {
+                    if let SpanStyle::Fixed(style) = &span.style {
+                        let role = code::ROLES
+                            .iter()
+                            .position(|color| Some(*color) == style.fg.solid_color())
+                            .map_or(0, |index| index + 1);
+                        let attrs = usize::from(style.attrs.bold)
+                            | usize::from(style.attrs.italic) << 1
+                            | usize::from(style.attrs.underline) << 2;
+                        span.style = SpanStyle::Path(PALETTE_PATHS[role][attrs].into());
+                    }
+                }
+            }
+            spans
         }
 
         /// Select the syntax for `extension`, discarding any prepared source.
@@ -705,7 +1123,7 @@ mod syntect_highlighter {
         }
 
         /// Install `grammar` and drop state built with the previous one.
-        fn set_grammar(&self, grammar: Grammar) {
+        pub fn set_grammar(&self, grammar: Grammar) {
             self.grammar.set(grammar);
             self.source.replace(None);
         }
@@ -716,7 +1134,9 @@ mod syntect_highlighter {
             // A plain-text syntax may still be a recognizable script, so
             // consult the first line before committing to it.
             let hint = self.grammar.get();
-            let grammar = if hint.is_plain() {
+            let grammar = if text.split('\n').any(|line| line.len() > MAX_LINE_BYTES) {
+                Grammar::plain()
+            } else if hint.is_plain() {
                 Grammar::extended(|set| {
                     set.find_syntax_by_first_line(text.lines().next().unwrap_or_default())
                 })
@@ -724,22 +1144,36 @@ mod syntect_highlighter {
             } else {
                 hint
             };
-            let lines = text
+            let mut bytes = 0;
+            let end: usize = text
                 .split_inclusive('\n')
                 .take(MAX_STATEFUL_LINES)
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            *self.source.borrow_mut() = Some(Source::new(grammar, lines, self.theme));
+                .take_while(|line| {
+                    bytes += line.len();
+                    bytes <= MAX_STATEFUL_BYTES
+                })
+                .map(str::len)
+                .sum();
+            let text = text[..end].to_string();
+            let mut source = self.source.borrow_mut();
+            match source.as_mut() {
+                Some(source) => source.edit(grammar, text),
+                None => *source = Some(Source::new(grammar, text, self.theme)),
+            }
         }
 
         fn highlight_line(&self, line: usize, text: &str) -> Vec<HighlightSpan> {
             if let Some(source) = self.source.borrow_mut().as_mut()
                 && let Some(spans) = source.spans_for(line)
             {
-                return spans;
+                return self.paint_spans(spans);
             }
-            // No prepared source, or a line beyond it: highlight on its own.
-            Engine::new(self.current_grammar(), self.theme).spans(text)
+            // No prepared source, or a line beyond it: highlight on its own,
+            // unless it is too long to.
+            if text.len() > MAX_LINE_BYTES {
+                return Vec::new();
+            }
+            self.paint_spans(Engine::new(self.current_grammar(), self.theme).spans(text))
         }
     }
 
@@ -805,8 +1239,10 @@ mod syntect_highlighter {
 
     #[cfg(test)]
     mod tests {
+        use std::borrow::Cow;
+
         use super::*;
-        use crate::highlight::SpanStyle;
+        use crate::highlight::{SpanStyle, style_rules};
 
         /// Return the foreground colors of a line's spans.
         fn colors(highlighter: &SyntectHighlighter, line: usize, text: &str) -> Vec<Paint> {
@@ -818,6 +1254,42 @@ mod syntect_highlighter {
                     SpanStyle::Path(path) => panic!("syntect spans are fixed, not {path}"),
                 })
                 .collect()
+        }
+
+        #[test]
+        fn palette_roles_preserve_font_attributes_and_leave_named_themes_fixed() {
+            let text = "# Heading\n\n**bold** and *italic*\n";
+            let fixed = SyntectHighlighter::new("md");
+            let roles = SyntectHighlighter::new("md").with_palette_roles();
+            fixed.prepare(text);
+            roles.prepare(text);
+            let mut map = themes::solarized_light().style_map();
+            style_rules(&themes::solarized_light(), map.rules());
+            for (line, text) in text.lines().enumerate() {
+                let fixed = fixed.highlight_line(line, text);
+                let roles = roles.highlight_line(line, text);
+                assert_eq!(fixed.len(), roles.len());
+                for (fixed, role) in fixed.iter().zip(&roles) {
+                    let SpanStyle::Fixed(style) = &fixed.style else {
+                        panic!("fixed theme")
+                    };
+                    let SpanStyle::Path(path) = &role.style else {
+                        panic!("palette path")
+                    };
+                    assert!(matches!(path, Cow::Borrowed(_)));
+                    assert_eq!(fixed.range, role.range);
+                    assert_eq!(style.attrs, map.resolve(path).attrs);
+                }
+            }
+            let named = SyntectHighlighter::new("rs")
+                .with_palette_roles()
+                .with_theme("Solarized (light)");
+            assert!(
+                named
+                    .highlight_line(0, "let value = 1;")
+                    .iter()
+                    .all(|span| matches!(span.style, SpanStyle::Fixed(_)))
+            );
         }
 
         #[test]
@@ -840,6 +1312,62 @@ mod syntect_highlighter {
                 inside.first(),
                 "code after the comment is styled as code"
             );
+        }
+
+        /// Return every line's spans after preparing `source`.
+        fn walk(highlighter: &SyntectHighlighter, source: &str) -> Vec<Vec<(Range<usize>, Paint)>> {
+            highlighter.prepare(source);
+            source
+                .lines()
+                .enumerate()
+                .map(|(line, text)| {
+                    highlighter
+                        .highlight_line(line, text)
+                        .into_iter()
+                        .map(|span| match span.style {
+                            SpanStyle::Fixed(style) => (span.range, style.fg),
+                            SpanStyle::Path(path) => panic!("syntect spans are fixed, not {path}"),
+                        })
+                        .collect()
+                })
+                .collect()
+        }
+
+        #[test]
+        fn an_edit_highlights_as_a_fresh_walk_does() {
+            let code: String = (0..200)
+                .map(|i| format!("let v{i} = \"{i}\"; // c\n"))
+                .collect();
+            let fenced: String = (0..40)
+                .map(|i| format!("Text {i}\n\n```rust\nlet a = {i};\n/* x */\n```\n\n"))
+                .collect();
+            let edits = [
+                ("rs", &code, code.replacen("let v100", "/* let v100", 1)),
+                ("rs", &code, code.replacen("let v5 ", "let w5 ", 1)),
+                (
+                    "rs",
+                    &code,
+                    code.replacen("let v70 = \"70\"; // c\n", "", 1),
+                ),
+                ("rs", &code, format!("{code}let tail = 1;\n")),
+                (
+                    "md",
+                    &fenced,
+                    fenced.replacen("```rust\nlet a = 20;", "```\nlet a = 20;", 1),
+                ),
+                (
+                    "md",
+                    &fenced,
+                    fenced.replacen("Text 30\n", "Text 30\n```py\n", 1),
+                ),
+            ];
+            for (extension, source, edited) in edits {
+                assert_ne!(&edited, source);
+                let highlighter = SyntectHighlighter::new(extension);
+                walk(&highlighter, source);
+                let fresh = SyntectHighlighter::new(extension);
+                assert_eq!(walk(&highlighter, &edited), walk(&fresh, &edited));
+            }
         }
 
         #[test]
@@ -1098,7 +1626,7 @@ mod syntect_highlighter {
             {
                 let prepared = highlighter.source.borrow();
                 let prepared = prepared.as_ref().expect("source was prepared");
-                assert_eq!(prepared.lines.len(), MAX_STATEFUL_LINES);
+                assert_eq!(prepared.line_count(), MAX_STATEFUL_LINES);
                 assert!(
                     prepared.spans.is_empty(),
                     "preparation must not parse lines"
@@ -1109,6 +1637,34 @@ mod syntect_highlighter {
                 colors(&SyntectHighlighter::new("rs"), 0, "let x = 1;"),
                 "uncached lines retain stateless highlighting"
             );
+        }
+
+        #[test]
+        fn a_source_with_a_long_line_shows_as_plain_text() {
+            let highlighter = SyntectHighlighter::new("js");
+            let long = "var a=1;".repeat(MAX_LINE_BYTES / 8 + 1);
+            highlighter.prepare(&format!("var x = 1;\n{long}\n"));
+            assert_eq!(highlighter.syntax_name(), "Plain Text");
+            assert_eq!(
+                colors(&highlighter, 0, "var x = 1;"),
+                colors(&SyntectHighlighter::new("txt"), 0, "var x = 1;"),
+                "every line is plain, not only the long one"
+            );
+            let unprepared = SyntectHighlighter::new("js");
+            assert!(
+                unprepared.highlight_line(0, &long).is_empty(),
+                "a long line on its own stays plain"
+            );
+        }
+
+        #[test]
+        fn preparing_long_lines_retains_a_bounded_prefix() {
+            let highlighter = SyntectHighlighter::new("rs");
+            let line = format!("// {}\n", "x".repeat(4_000));
+            highlighter.prepare(&line.repeat(MAX_STATEFUL_BYTES / line.len() * 2));
+            let prepared = highlighter.source.borrow();
+            let prepared = prepared.as_ref().expect("source was prepared");
+            assert_eq!(prepared.line_count(), MAX_STATEFUL_BYTES / line.len());
         }
 
         #[test]
@@ -1144,6 +1700,30 @@ mod syntect_highlighter {
                 .range
                 .end;
             assert_eq!(end, text.chars().count());
+        }
+    }
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use canopy::style::themes;
+
+    use super::*;
+
+    #[test]
+    fn every_syntax_role_has_readable_contrast_on_dark_and_light_code_grounds() {
+        for palette in [themes::default_dark(), themes::solarized_light()] {
+            let mut map = palette.style_map();
+            style_rules(&palette, map.rules());
+            for path in PALETTE_PATHS.iter().flatten() {
+                let foreground = map.resolve(path).fg.solid_color().unwrap();
+                for ground in [palette.bg, palette.panel_bg, palette.focus_bg()] {
+                    assert!(
+                        foreground.contrast_ratio(ground) >= 4.49,
+                        "{path}: {foreground:?} on {ground:?}"
+                    );
+                }
+            }
         }
     }
 }

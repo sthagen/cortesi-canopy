@@ -17,21 +17,36 @@ use syn::{Attribute, Fields, ItemImpl, Result, parse_macro_input, parse_quote};
 ///
 /// Each command gets a `spec_*` accessor for its `CommandSpec` and a `call_*`
 /// builder with typed user parameters. Both have the method's visibility.
-/// Builders omit context and injected parameters.
+/// Builders omit context and injected parameters. A context parameter is
+/// `&dyn canopy::Context`, `&mut dyn canopy::Context`, or, for a read,
+/// `&dyn canopy::ViewContext`.
 /// `#[command(enabled = "method")]` adds a read-only eligibility hook. The
-/// method takes `&self` and `&dyn canopy::ViewContext` and returns
-/// `canopy::error::Result<canopy::commands::CommandStatus>`.
+/// method takes `&self` and `&dyn canopy::ViewContext`, then either nothing or
+/// every user parameter of the command in order, and returns
+/// `canopy::error::Result<canopy::commands::CommandStatus>`. A hook that takes
+/// the parameters judges each call by its arguments; arguments that do not
+/// decode disable the call.
 /// `#[command(ignore_result)]` declares that a non-unit return value is
 /// intentionally discarded instead of published in command metadata.
 ///
 /// Method documentation may use `@param name text` lines to document user
-/// parameters and `@return text` to document the returned value. These tagged
-/// lines are removed from the command's main documentation.
+/// parameters and `@return text` to document the returned value. A tag goes
+/// on in the lines after it, up to a blank line or another tag, so a wrapped
+/// tag keeps its text. These tagged lines are removed from the command's main
+/// documentation.
 #[proc_macro_attribute]
 pub fn derive_commands(
-    _attr: proc_macro::TokenStream,
+    attr: proc_macro::TokenStream,
     input: proc_macro::TokenStream,
 ) -> proc_macro::TokenStream {
+    if !attr.is_empty() {
+        return syn::Error::new_spanned(
+            proc_macro2::TokenStream::from(attr),
+            "#[derive_commands] takes no arguments",
+        )
+        .to_compile_error()
+        .into();
+    }
     let input = parse_macro_input!(input as ItemImpl);
     match codegen::expand_derive_commands(&input) {
         Ok(tokens) => tokens.into(),
@@ -108,14 +123,14 @@ fn expand_command_arg(input: &syn::DeriveInput) -> Result<proc_macro2::TokenStre
         let ty = &field.ty;
         let doc = doc_tokens(&field.attrs);
         field_tokens.push(quote! {
-            canopy::commands::declaration::Field::new(
+            ::canopy::commands::declaration::Field::new(
                 #name,
-                <#ty as canopy::commands::CommandType>::luau_ty(),
+                <#ty as ::canopy::commands::CommandType>::luau_ty(),
             )
             #doc
         });
-        command_bounds.push(parse_quote!(#ty: canopy::commands::CommandType));
-        value_bounds.push(parse_quote!(#ty: canopy::commands::ToArgValue));
+        command_bounds.push(parse_quote!(#ty: ::canopy::commands::CommandType));
+        value_bounds.push(parse_quote!(#ty: ::canopy::commands::ToArgValue));
     }
     let generics = bounded_generics(&input.generics, command_bounds);
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
@@ -125,39 +140,39 @@ fn expand_command_arg(input: &syn::DeriveInput) -> Result<proc_macro2::TokenStre
     let value_fields = fields.iter().map(|field| {
         let ident = field.ident.as_ref().expect("named struct field");
         let name = ident.to_string();
-        quote! { (#name.to_string(), canopy::commands::ToArgValue::to_arg_value(self.#ident)) }
+        quote! { (#name.to_string(), ::canopy::commands::ToArgValue::to_arg_value(self.#ident)) }
     });
 
     let field_decl_regs = fields.iter().map(|field| {
         let ty = &field.ty;
-        quote! { <#ty as canopy::commands::CommandType>::luau_decls(registry); }
+        quote! { <#ty as ::canopy::commands::CommandType>::luau_decls(registry); }
     });
 
     Ok(quote! {
-        impl #value_impl_generics canopy::commands::ToArgValue for #ident #value_ty_generics #value_where_clause {
-            fn to_arg_value(self) -> canopy::commands::ArgValue {
-                canopy::commands::ArgValue::Map(::std::collections::BTreeMap::from([
+        impl #value_impl_generics ::canopy::commands::ToArgValue for #ident #value_ty_generics #value_where_clause {
+            fn to_arg_value(self) -> ::canopy::commands::ArgValue {
+                ::canopy::commands::ArgValue::Map(::std::collections::BTreeMap::from([
                     #(#value_fields),*
                 ]))
             }
         }
 
-        impl #impl_generics canopy::commands::CommandArg for #ident #ty_generics #where_clause {}
+        impl #impl_generics ::canopy::commands::CommandArg for #ident #ty_generics #where_clause {}
 
-        impl #impl_generics canopy::commands::CommandType for #ident #ty_generics #where_clause {
-            fn luau_ty() -> canopy::commands::declaration::Type {
-                canopy::commands::declaration::Type::named(#type_name)
+        impl #impl_generics ::canopy::commands::CommandType for #ident #ty_generics #where_clause {
+            fn luau_ty() -> ::canopy::commands::declaration::Type {
+                ::canopy::commands::declaration::Type::named(#type_name)
             }
 
-            fn luau_decls(registry: &mut canopy::commands::DeclRegistry<'_>) {
+            fn luau_decls(registry: &mut ::canopy::commands::DeclRegistry<'_>) {
                 if !registry.begin(#type_name) {
                     return;
                 }
                 #(#field_decl_regs)*
                 registry.alias(
-                    canopy::commands::declaration::Alias::new(
+                    ::canopy::commands::declaration::Alias::new(
                         #type_name,
-                        canopy::commands::declaration::Type::table([#(#field_tokens),*]),
+                        ::canopy::commands::declaration::Type::table([#(#field_tokens),*]),
                     )
                     #type_doc,
                 );
@@ -186,10 +201,7 @@ fn bounded_generics(
 /// Render a doc-attachment token stream for declaration model items.
 fn doc_tokens(attrs: &[Attribute]) -> proc_macro2::TokenStream {
     match parse::doc_string(attrs) {
-        Some(doc) => {
-            let doc = syn::LitStr::new(&doc, proc_macro2::Span::call_site());
-            quote! { .doc(#doc) }
-        }
+        Some(doc) => quote! { .doc(#doc) },
         None => quote! {},
     }
 }
@@ -247,46 +259,44 @@ fn expand_command_enum(input: syn::DeriveInput) -> Result<proc_macro2::TokenStre
         quote! { if value.eq_ignore_ascii_case(#name) { return Ok(Self::#variant); } }
     });
 
-    let luau_values = names
-        .iter()
-        .map(|name| syn::LitStr::new(name, proc_macro2::Span::call_site()));
+    let luau_values = names.iter();
 
     Ok(quote! {
-        impl #impl_generics canopy::commands::ToArgValue for #ident #ty_generics #where_clause {
-            fn to_arg_value(self) -> canopy::commands::ArgValue {
+        impl #impl_generics ::canopy::commands::ToArgValue for #ident #ty_generics #where_clause {
+            fn to_arg_value(self) -> ::canopy::commands::ArgValue {
                 let name = match self {
                     #(#to_match_arms,)*
                 };
-                canopy::commands::ArgValue::String(name.to_string())
+                ::canopy::commands::ArgValue::String(name.to_string())
             }
         }
 
-        impl #impl_generics canopy::commands::FromArgValue for #ident #ty_generics #where_clause {
+        impl #impl_generics ::canopy::commands::FromArgValue for #ident #ty_generics #where_clause {
             fn from_arg_value(
-                v: &canopy::commands::ArgValue,
-            ) -> ::std::result::Result<Self, canopy::commands::CommandError> {
-                let canopy::commands::ArgValue::String(value) = v else {
-                    return Err(canopy::commands::CommandError::type_mismatch("String", v));
+                v: &::canopy::commands::ArgValue,
+            ) -> ::std::result::Result<Self, ::canopy::commands::CommandError> {
+                let ::canopy::commands::ArgValue::String(value) = v else {
+                    return Err(::canopy::commands::CommandError::type_mismatch("String", v));
                 };
                 #(#from_match_arms)*
-                Err(canopy::commands::CommandError::conversion(format!(
+                Err(::canopy::commands::CommandError::conversion(format!(
                     "unknown enum variant: {value}"
                 )))
             }
         }
 
-        impl #impl_generics canopy::commands::CommandType for #ident #ty_generics #where_clause {
-            fn luau_ty() -> canopy::commands::declaration::Type {
-                canopy::commands::declaration::Type::named(#type_name)
+        impl #impl_generics ::canopy::commands::CommandType for #ident #ty_generics #where_clause {
+            fn luau_ty() -> ::canopy::commands::declaration::Type {
+                ::canopy::commands::declaration::Type::named(#type_name)
             }
 
-            fn luau_decls(registry: &mut canopy::commands::DeclRegistry<'_>) {
+            fn luau_decls(registry: &mut ::canopy::commands::DeclRegistry<'_>) {
                 if !registry.begin(#type_name) {
                     return;
                 }
-                registry.alias(canopy::commands::declaration::Alias::new(
+                registry.alias(::canopy::commands::declaration::Alias::new(
                     #type_name,
-                    canopy::commands::declaration::Type::literals([#(#luau_values),*]),
+                    ::canopy::commands::declaration::Type::literals([#(#luau_values),*]),
                 ));
             }
         }

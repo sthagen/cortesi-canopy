@@ -3,7 +3,7 @@
 // Package: canopy-mcp
 // Publish: crates.io
 // Workspace dependencies: canopy
-// Workspace dependents: canopyctl, gyms, hello, todo
+// Workspace dependents: canopy-term, canopyctl, gyms, hello, todo
 
 //! MCP and smoke-test helpers for canopy applications.
 
@@ -15,9 +15,9 @@ use std::{
 
 use canopy::{
     Canopy, CanopyBuilder,
-    commands::CommandError,
     error::ScriptErrorKind,
     geom::Size,
+    runtime::TurnError,
     script::{AutomationHandle, FixtureInfo, ScriptAssertion, ScriptCheckDiagnostic},
     terminal::RunOptions,
 };
@@ -29,6 +29,12 @@ use tmcp::schema::CallToolResult;
 
 /// Startup file a configuration home must hold to be mounted.
 pub const INIT_SCRIPT: &str = "init.luau";
+
+/// Environment variable naming a Unix-domain socket that a host listens on.
+/// Once the live automation socket accepts connections, the launcher
+/// connects to it and writes one line, so the host waits on that signal
+/// rather than retrying the automation socket.
+pub const READY_SOCKET_ENV: &str = "CANOPY_READY_SOCKET";
 
 /// Mount a user configuration on a [`CanopyBuilder`].
 // Not dyn-compatible.
@@ -217,9 +223,6 @@ pub enum Error {
     /// A canopy runtime error.
     #[error(transparent)]
     Canopy(canopy::error::Error),
-    /// A canopy command conversion error.
-    #[error(transparent)]
-    Command(CommandError),
     /// An I/O error.
     #[error(transparent)]
     Io(std::io::Error),
@@ -248,7 +251,7 @@ impl Error {
     pub fn app(error: impl Into<Box<dyn Send + std::error::Error + Sync>>) -> Self;
 }
 
-impl From<CommandError> for Error {}
+impl From<TurnError> for Error {}
 
 impl From<canopy::error::Error> for Error {}
 
@@ -257,36 +260,45 @@ impl From<std::io::Error> for Error {}
 impl From<tmcp::Error> for Error {}
 
 /// Structured response for the `script_eval` tool and smoke runner.
+///
+/// The JSON form states the outcome as `success`, `state`, `value`, and
+/// `error`, which serde maps to and from [`Self::outcome`]. A report whose
+/// fields disagree does not parse.
 #[derive(Clone, Debug, Deserialize<'de>, PartialEq, Serialize)]
 pub struct EvalReport {
     /// Execution identity and domain reset behavior for this request.
     pub metadata: ExecutionMetadata,
-    /// Whether the script completed successfully.
-    pub success: bool,
-    /// Final task state for the evaluation.
-    pub state: ScriptTaskState,
-    /// Optional JSON-serializable script return value.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub value: Option<Value>,
+    /// How the evaluation ended: the script's return value, or the error of
+    /// a failure, a timeout, or a cancellation.
+    pub outcome: Result<Value, ScriptErrorInfo>,
     /// Log lines emitted during evaluation.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logs: Vec<String>,
     /// Assertion outcomes recorded during evaluation.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assertions: Vec<ScriptAssertion>,
     /// Typecheck diagnostics captured before execution.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<ScriptCheckDiagnostic>,
     /// Timing information for the request.
     pub timing: ScriptTiming,
-    /// Error payload when evaluation fails.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<ScriptErrorInfo>,
 }
 
 impl EvalReport {
     /// Encode the outcome as an MCP tool result.
     pub fn to_tool_result(&self) -> CallToolResult;
+}
+
+impl EvalReport {
+    /// Return the error, if the evaluation failed.
+    pub fn error(&self) -> Option<&ScriptErrorInfo>;
+
+    /// Return the final task state, which a failure derives from its error
+    /// type.
+    pub fn state(&self) -> ScriptTaskState;
+
+    /// Return whether the script completed successfully.
+    pub fn success(&self) -> bool;
+
+    /// Return the script's return value, if it completed.
+    pub fn value(&self) -> Option<&Value>;
 }
 
 impl JsonSchema for EvalReport {}

@@ -1,6 +1,6 @@
 use std::{
     any::{Any, TypeId, type_name},
-    iter,
+    iter, mem,
     ops::Deref,
     result::Result as StdResult,
     time::Instant,
@@ -8,8 +8,8 @@ use std::{
 
 use super::{
     commands,
-    help::BindingSnapshot,
-    id::{NodeId, TypedId},
+    help::{AvailableBinding, BindingSnapshot},
+    id::{NodeId, TypedId, WidgetStamp},
     style::effects::Effect,
     view::View,
     world::{Core, WidgetOperation, scroll::RevealTarget},
@@ -22,13 +22,15 @@ use crate::{
     input::{BindingTarget, Event, ModalOptions, ModalToken, key::Key, mouse::MouseEvent},
     layout::{Layout, LayoutOverride},
     path::{Path, PathFilter},
-    runtime::{NodeWakeHandle, Notice, PollLifetime},
-    style::{StyleChange, StyleMap, themes::Palette},
+    render::Glyphs,
+    runtime::{NodeWakeHandle, NoticeId, NoticeLog, NoticePost, PollLifetime},
+    status::StatusItem,
+    style::themes::Palette,
     tree::NodeIdentity,
     widget::Widget,
 };
 
-/// A typed slot for slots.
+/// A typed key for a keyed child.
 ///
 /// This trait associates a string key with a specific widget type, providing
 /// compile-time type safety for keyed child access.
@@ -36,7 +38,7 @@ use crate::{
 /// Use the [`crate::slot!`] macro to define keys:
 ///
 /// ```
-/// use canopy::{ChildSlot, Widget, slot};
+/// use canopy::{Widget, slot, tree::ChildSlot};
 ///
 /// pub struct Modal;
 /// impl Widget for Modal {}
@@ -51,12 +53,12 @@ pub trait ChildSlot {
     const KEY: &'static str;
 }
 
-/// Define a typed slot for slots.
+/// Define a typed key for a keyed child.
 ///
 /// # Examples
 ///
 /// ```
-/// use canopy::{ChildSlot, Widget, slot};
+/// use canopy::{Widget, slot, tree::ChildSlot};
 ///
 /// slot!(Editor);
 /// impl Widget for Editor {}
@@ -101,12 +103,14 @@ pub mod sealed {
     pub trait Context {}
 }
 
-/// Read-only context available to widgets during render and measure.
+/// Read-only context that Canopy gives a widget, such as during render, a
+/// read-only command, or a poll.
 ///
 /// Applications consume contexts supplied by Canopy and cannot implement this
 /// trait themselves.
 pub trait ViewContext: sealed::ViewContext {
-    /// The node currently being rendered.
+    /// The node that the context serves: the widget being rendered, or the
+    /// one whose event, command, or poll runs.
     fn node_id(&self) -> NodeId;
 
     /// Return the time of the driver clock. A test that installs a
@@ -119,6 +123,10 @@ pub trait ViewContext: sealed::ViewContext {
     /// [`Canopy::set_motion_live`](crate::Canopy::set_motion_live). A widget
     /// that animates by itself shows its state at rest when this is false.
     fn motion_active(&self) -> bool;
+
+    /// Return the block mosaic characters that the application set, which
+    /// sizes can depend on.
+    fn glyphs(&self) -> Glyphs;
 
     /// The root node of the tree.
     fn root_id(&self) -> NodeId;
@@ -150,6 +158,10 @@ pub trait ViewContext: sealed::ViewContext {
         callback: &mut dyn FnMut(&dyn Widget) -> Result<()>,
     ) -> Result<()>;
 
+    /// Return the status items that the widget of `node` shows, as
+    /// [`Widget::status`] reports them with a context of that node.
+    fn status_of(&self, node: NodeId) -> Result<Vec<StatusItem>>;
+
     /// Inspect a command call for display. A call without a target resolves
     /// from the current node. Registry and target resolution failures are
     /// returned as disabled reasons; eligibility hook failures remain errors.
@@ -164,16 +176,22 @@ pub trait ViewContext: sealed::ViewContext {
     /// Return a node's independently assigned identity.
     fn identity(&self, node: NodeId) -> Option<NodeIdentity>;
 
+    /// Stamp `node` with the widget it holds now, so later work can tell
+    /// whether that widget is still there.
+    fn widget_stamp(&self, node: NodeId) -> Result<WidgetStamp>;
+
     /// Children of a specific node in tree order.
     fn children_of(&self, node: NodeId) -> Vec<NodeId>;
 
     /// Does the current node have focus?
     fn is_focused(&self) -> bool;
 
-    /// Return a key that reaches `target` from the current focus, if any.
+    /// Return a key that reaches `target` from the focus this context
+    /// reports, if any.
     ///
     /// Discovery follows the same route as key dispatch, so a key another
-    /// binding or a widget shadows is not offered.
+    /// binding or a widget shadows is not offered. During key prediction the
+    /// route starts at the predicted focus, as [`Self::focused_node`] reports.
     fn key_for(&self, target: &BindingTarget) -> Option<Key>;
 
     /// Return the currently focused node, including one not yet laid out.
@@ -189,22 +207,32 @@ pub trait ViewContext: sealed::ViewContext {
     /// `root` included.
     fn focused_within(&self, root: NodeId) -> Option<NodeId>;
 
+    /// Return whether `node` is `root` or lies in the subtree below it.
+    fn is_within(&self, node: NodeId, root: NodeId) -> bool;
+
     /// Return the parent of a node, or `None` if it is the root or not found.
     fn parent_of(&self, node: NodeId) -> Option<NodeId>;
 
     /// Return whether a node exists and is attached to the root tree.
     fn is_attached(&self, node: NodeId) -> bool;
 
-    /// Whether a modal remains open, including pending deferred closes.
+    /// Whether a modal is open. A modal whose close is queued reads closed
+    /// at once, though its scope stays until the dispatch that closes it
+    /// ends; a failure that discards the close gives back an open modal.
     fn modal_is_open(&self, token: ModalToken) -> bool;
+
+    /// Whether a modal's scope is gone: closed, retired with an older modal,
+    /// or retired with its owner. A modal whose close is queued is not
+    /// retired yet.
+    fn modal_retired(&self, token: ModalToken) -> bool;
 
     /// Whether the top modal admits `node`, so it can receive input and own
     /// a new modal. Every node is admitted while no modal is open.
     fn modal_admits(&self, node: NodeId) -> bool;
 
-    /// Return the notice the application shows: the newest one, from its
-    /// record until the next input event.
-    fn notice(&self) -> Option<&Notice>;
+    /// Return the notice log, which also answers which notices show: each as
+    /// a toast in its time.
+    fn notice_log(&self) -> &NoticeLog;
 
     /// Return the path for a node relative to a root.
     fn path_of(&self, root: NodeId, node: NodeId) -> Path;
@@ -255,37 +283,51 @@ pub fn matching_nodes<'a, C: ViewContext + ?Sized>(
 /// helpers accept `FnOnce` closures and return values. The `FnMut` shim runs
 /// the closure through [`OneShot::call`] and stores its output. Calling the
 /// shim twice, or never, is an internal error.
-pub(super) struct OneShot<F, R> {
-    /// Closure to run, until it runs.
-    f: Option<F>,
-    /// Output of the closure, once it ran.
-    output: Option<R>,
+pub(super) enum OneShot<F, R> {
+    /// The closure waits for the shim.
+    Ready(F),
+    /// The closure ran, and this is its output.
+    Done(R),
+    /// The closure ran and failed, or its output was taken.
+    Spent,
 }
 
 impl<F, R> OneShot<F, R> {
     /// Hold a closure until the shim calls it.
     pub(super) fn new(f: F) -> Self {
-        Self {
-            f: Some(f),
-            output: None,
-        }
+        Self::Ready(f)
     }
 
     /// Run the closure through `run` and store its output.
     pub(super) fn call(&mut self, run: impl FnOnce(F) -> Result<R>) -> Result<()> {
-        let f = self
-            .f
-            .take()
-            .ok_or_else(|| Error::Internal("one-shot callback called twice".into()))?;
-        self.output = Some(run(f)?);
-        Ok(())
+        match mem::replace(self, Self::Spent) {
+            Self::Ready(f) => {
+                *self = Self::Done(run(f)?);
+                Ok(())
+            }
+            other => {
+                *self = other;
+                Err(Error::Internal("one-shot callback called twice".into()))
+            }
+        }
     }
 
     /// Return the stored output.
     pub(super) fn finish(self) -> Result<R> {
-        self.output
-            .ok_or_else(|| Error::Internal("one-shot callback never called".into()))
+        match self {
+            Self::Done(output) => Ok(output),
+            Self::Ready(_) | Self::Spent => {
+                Err(Error::Internal("one-shot callback never called".into()))
+            }
+        }
     }
+}
+
+/// Return the widget of `node` as its concrete type `W`.
+fn downcast_widget<W: Widget + 'static>(widget: &mut dyn Widget, node: NodeId) -> Result<&mut W> {
+    (widget as &mut dyn Any)
+        .downcast_mut::<W>()
+        .ok_or_else(|| type_mismatch::<W>(node))
 }
 
 /// Validate one raw node ID against a requested widget type.
@@ -347,7 +389,7 @@ pub trait ViewContextExt: ViewContext {
     ) -> impl Iterator<Item = TypedId<W>> + '_ {
         preorder_from(self, root.into())
             .skip(1)
-            .filter(|id| node_matches_type::<W, _>(self, *id))
+            .filter(|id| self.type_id_of(*id) == Some(TypeId::of::<W>()))
             .map(TypedId::new)
     }
 
@@ -368,12 +410,21 @@ pub trait ViewContextExt: ViewContext {
 
 impl<T: ViewContext + ?Sized> ViewContextExt for T {}
 
-/// Return whether a node stores the requested concrete widget type.
-fn node_matches_type<W: Widget + 'static, C: ViewContext + ?Sized>(
-    context: &C,
-    node: NodeId,
-) -> bool {
-    context.type_id_of(node) == Some(TypeId::of::<W>())
+/// A call on a widget and its context, which
+/// [`Context::with_widget_dyn_mut_or_post`] runs now or later.
+pub type WidgetCall = Box<dyn FnOnce(&mut dyn Widget, &mut dyn Context) -> Result<()>>;
+
+/// What became of a call to a widget that may be busy, from
+/// [`ContextExt::with_widget_mut_or_post`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// The call ran at once.
+    Ran,
+    /// The widget was busy, and the call runs as the outermost dispatch
+    /// completes.
+    Posted,
+    /// The stamp had expired, so the call did not run.
+    Expired,
 }
 
 /// Subtree used by a focus traversal operation.
@@ -456,6 +507,10 @@ pub enum ScrollOp {
     /// that axis less one line, so consecutive pages keep one line of
     /// overlap.
     Pages(ScrollDirection, u32),
+    /// Scroll to the top of the canvas, and keep the horizontal offset.
+    Top,
+    /// Scroll to the bottom of the canvas, and keep the horizontal offset.
+    Bottom,
 }
 
 impl ScrollOp {
@@ -485,6 +540,11 @@ impl ScrollOp {
                 let page = extent.saturating_sub(1).max(1);
                 direction.step(scroll, page.saturating_mul(count))
             }
+            Self::Top => Point { x: scroll.x, y: 0 },
+            Self::Bottom => Point {
+                x: scroll.x,
+                y: u32::MAX,
+            },
         }
     }
 }
@@ -500,8 +560,9 @@ pub enum RevealAlign {
     /// and use `Nearest` on the others.
     Center,
     /// Place the rectangle's start `context` cells past the viewport origin,
-    /// clamping to the scrollable range. Text reads top to bottom, so only
-    /// the vertical axis offsets; the horizontal axis uses `Nearest`.
+    /// reducing context to keep a fitting rectangle visible in the settled
+    /// viewport, and clamping to the scrollable range. Only the vertical axis
+    /// offsets; the horizontal axis uses `Nearest`.
     Top(u32),
 }
 
@@ -530,7 +591,8 @@ pub trait Context: ViewContext + sealed::Context {
     /// Focus an attached node.
     fn set_focus(&mut self, node: NodeId) -> Result<ChangeOutcome>;
 
-    /// Move focus in a direction within an explicit scope.
+    /// Move focus in a direction within an explicit scope. Focus stays where
+    /// it is when the scope has no node to move it to.
     fn focus_move(&mut self, scope: FocusScope, direction: FocusDirection)
     -> Result<ChangeOutcome>;
 
@@ -546,11 +608,35 @@ pub trait Context: ViewContext + sealed::Context {
     /// Return effective key bindings for a node or the current focus.
     fn available_bindings(&self, node: Option<NodeId>) -> Result<BindingSnapshot>;
 
+    /// Return the key bindings `menu` would offer from a node or the current
+    /// focus, if it opened now.
+    ///
+    /// The result is what the menu's panel would list. A menu that could not
+    /// open now offers nothing.
+    fn menu_bindings(&self, node: Option<NodeId>, menu: &str)
+    -> Result<Vec<AvailableBinding<Key>>>;
+
+    /// Return the menu that waits for its key, absent while an open modal
+    /// suspends menus.
+    fn transient_mode(&self) -> Option<String>;
+
     /// Open a modal that owns focus, input admission, and visual effects.
     fn open_modal(&mut self, options: ModalOptions) -> Result<ModalToken>;
 
     /// Close this scope and its nested scopes after active callbacks return.
+    ///
+    /// The modal reads closed at once. Opening it again before the close
+    /// commits fails with [`Error::ModalClosing`].
     fn close_modal(&mut self, token: ModalToken) -> Result<()>;
+
+    /// Wake `handle` once when the scope of `token` ends for any reason: a
+    /// close, retirement with an older modal, or removal of its owner. A
+    /// scope that is already gone wakes it at once.
+    ///
+    /// The wake follows the commit of the removal, after the dispatch that
+    /// closes the modal, so a close that a failure discards wakes nothing.
+    /// The owner reads [`ViewContext::modal_retired`] in its poll.
+    fn wake_on_modal_close(&mut self, token: ModalToken, handle: NodeWakeHandle) -> Result<()>;
 
     /// Scroll this node's view.
     ///
@@ -609,15 +695,29 @@ pub trait Context: ViewContext + sealed::Context {
     /// fields.
     fn set_layout_override(&mut self, node: NodeId, overrides: LayoutOverride) -> Result<()>;
 
+    /// Keep the content of `node` above `floor` while `floor` shows, or
+    /// clear the floor with `None`.
+    ///
+    /// After each layout, the bottom padding of `node` grows to cover the
+    /// rows from the top edge of `floor` to the bottom of `node`, so content
+    /// that a column aligns to the end rests just above the floor. The
+    /// padding never shrinks below the widget's own. A floor that is
+    /// detached, hidden, or empty sets no padding, and the floor follows
+    /// every change of its view. Use it for an overlay, such as a stack of
+    /// toasts, that must not cover a band of the application, such as an
+    /// editor at the bottom of the window. The floor's place must not depend
+    /// on `node`.
+    fn set_layout_floor(&mut self, node: NodeId, floor: Option<NodeId>) -> Result<()>;
+
     /// Create a new widget node detached from the tree.
     fn create_detached_boxed(&mut self, widget: Box<dyn Widget>) -> Result<NodeId>;
 
     /// Run immediate mutations with structural rollback on error.
     ///
     /// Rollback restores arena metadata, topology, slots, layouts, views,
-    /// lifecycle flags, root, focus, mouse capture, focus recovery hints, exit
-    /// requests, pending styles, and diagnostic requests. Each failed nested
-    /// edit restores its own structural checkpoint.
+    /// lifecycle flags, scoped identities, modals, root, focus, mouse capture,
+    /// focus recovery hints, exit requests, and the pending theme switch.
+    /// Each failed nested edit restores its own structural checkpoint.
     ///
     /// Widget cells are shared with the checkpoint: widget-owned mutations
     /// survive. Binding registration and external effects also survive and
@@ -635,6 +735,25 @@ pub trait Context: ViewContext + sealed::Context {
         node: NodeId,
         f: &mut dyn FnMut(&mut dyn Widget, &mut dyn Context) -> Result<()>,
     ) -> Result<()>;
+
+    /// Run `call` on the widget of `widget`: now if the widget is free, or
+    /// as the outermost dispatch completes if a callback on the stack holds
+    /// it. Use [`ContextExt::with_widget_mut_or_post`] for a typed call.
+    ///
+    /// A stamp that has expired, because its node is gone or holds another
+    /// widget, runs nothing and returns [`Delivery::Expired`]. A call that
+    /// runs now returns its error to the caller.
+    ///
+    /// A deferred call follows the rules of [`Self::post`]: it runs in the
+    /// event that was in scope, a failed dispatch discards it, a widget that
+    /// is gone or replaced when it would run drops it, and it counts toward
+    /// the posted call limit. Its failure stops the drain. Input and polls
+    /// show that failure as a notice, and other callers get it back.
+    fn with_widget_dyn_mut_or_post(
+        &mut self,
+        widget: WidgetStamp,
+        call: WidgetCall,
+    ) -> Result<Delivery>;
 
     /// Dispatch a command call. A call without a target resolves from the
     /// current node.
@@ -668,12 +787,12 @@ pub trait Context: ViewContext + sealed::Context {
     /// Remove a node and all descendants from the arena.
     fn remove_subtree(&mut self, node: NodeId) -> Result<()>;
 
-    /// Remove the current widget incarnation after the outer dispatch succeeds.
-    /// Failed dispatches discard their requests. Missing or replaced targets
-    /// are harmless. Lifecycle hooks run after active widget cells are
-    /// restored. The shared batch accepts at most 1024 requests. Overflow
-    /// returns an error without running removals or discarding previously
-    /// accepted requests.
+    /// Remove the current incarnation of `node` after the outer dispatch
+    /// succeeds. Failed dispatches discard their requests. Missing or
+    /// replaced targets are harmless. Lifecycle hooks run after active widget
+    /// cells are restored. The shared batch accepts at most 1024 requests.
+    /// Overflow returns an error without running removals or discarding
+    /// previously accepted requests.
     fn remove_after_dispatch(&mut self, node: NodeId) -> Result<()>;
 
     /// Run `call` when the outermost dispatch completes, after every callback
@@ -699,6 +818,26 @@ pub trait Context: ViewContext + sealed::Context {
     /// shows as one. One dispatch runs at most 1,024 posted calls.
     fn post(&mut self, call: &CommandCall) -> Result<()>;
 
+    /// Post a notice to the notice log.
+    ///
+    /// The notice joins the completion queue beside posted calls and modal
+    /// closes, so a dispatch that fails drops the notices it queued. The queue
+    /// drains in order and does not roll back: a notice that it applied stays
+    /// when a later posted call fails, so queue an outcome after the work it
+    /// reports. Outside a dispatch the notice posts at once. Every notice
+    /// shows as a toast for its duration, which its level sets unless the
+    /// post names another.
+    ///
+    /// # Errors
+    ///
+    /// The queue refuses work while the tree removes a node, so a
+    /// `pre_remove` or `on_unmount` hook cannot post a notice.
+    fn notify(&mut self, post: NoticePost) -> Result<()>;
+
+    /// End the toast of `id` before its time, as a click on it does. The log
+    /// keeps the notice. Returns whether the toast showed.
+    fn end_toast(&mut self, id: NoticeId) -> bool;
+
     /// Capture a thread-safe wake handle for this widget's work lifetime.
     /// Attachment handles require this node to be attached when acquired.
     fn wake_handle(&self, lifetime: PollLifetime) -> Result<NodeWakeHandle>;
@@ -706,6 +845,19 @@ pub trait Context: ViewContext + sealed::Context {
     /// Poll this widget once, soon, without waiting for its poll interval.
     /// Requests coalesce until the poll runs.
     fn request_poll(&mut self) -> Result<()>;
+
+    /// Poll this widget soon whenever the scroll offset of `node` changes.
+    ///
+    /// Any change counts: a wheel or key default action, a command, a call
+    /// such as [`Self::scroll_node`], a reveal, or a layout that clamps the
+    /// offset. A scroll that moves nothing does not poll. Polls coalesce as
+    /// for [`Self::request_poll`], and the poll reads the new offset from
+    /// [`ViewContext::view_of`].
+    ///
+    /// The observation ends when either node is removed, or when this
+    /// node's widget is replaced. Observing the same node again has no
+    /// effect. Fails when `node` does not exist.
+    fn observe_scroll(&mut self, node: NodeId) -> Result<()>;
 
     /// Replace the children list for a parent node.
     ///
@@ -719,6 +871,42 @@ pub trait Context: ViewContext + sealed::Context {
     /// Request a cooperative shutdown with the provided status code.
     fn exit(&mut self, code: i32);
 
+    /// Hold the keymap `mode` for this node, and make it the newest held
+    /// mode. A mode that is already held moves to the top. A widget uses this
+    /// to give keys a meaning in one state only: a key that the newest mode
+    /// does not bind falls through to the older modes, then to the default
+    /// bindings, then to the widgets.
+    ///
+    /// The mode is active while one of its holders is on the focus path. The
+    /// root's context holds a mode everywhere, as `canopy.enter_mode` does.
+    /// A removed node drops its holds.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an empty name, and for the name of a menu that waits for its
+    /// key. A failed call changes nothing.
+    fn enter_mode(&mut self, mode: &str) -> Result<()>;
+
+    /// Make this node the owner of the overlay node `overlay`, a child of
+    /// the root. When this node is removed, or its widget replaced, the
+    /// overlay node is removed too. The root owns nothing, since it is never
+    /// removed.
+    ///
+    /// # Errors
+    ///
+    /// Fails when either node does not exist.
+    fn own_overlay(&mut self, overlay: NodeId) -> Result<()>;
+
+    /// Drop this node's hold on the keymap `mode`. The mode stays held while
+    /// another node holds it. Leaving a mode that this node does not hold
+    /// changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an empty name, and for the name of a menu that waits for
+    /// its key.
+    fn leave_mode(&mut self, mode: &str) -> Result<()>;
+
     /// Add an effect to a node that will be applied during rendering.
     /// Effects stack and inherit through the tree.
     fn push_effect(&mut self, node: NodeId, effect: Effect) -> Result<()>;
@@ -726,14 +914,13 @@ pub trait Context: ViewContext + sealed::Context {
     /// Clear all effects on a node.
     fn clear_effects(&mut self, node: NodeId) -> Result<()>;
 
-    /// Replace the whole style map before the next render.
-    ///
-    /// Widget style rule sets are not reapplied; prefer [`Self::set_theme`].
-    fn set_style(&mut self, style: StyleMap);
-
     /// Switch to the theme `palette` before the next render, reapplying every
     /// widget style rule set.
     fn set_theme(&mut self, palette: Palette);
+
+    /// Set the block mosaic characters that the terminal draws well. Sizes
+    /// can depend on them, so a change lays the frame out again.
+    fn set_glyphs(&mut self, glyphs: Glyphs);
 }
 
 /// Typed mutation and composition helpers for contexts.
@@ -765,12 +952,48 @@ pub trait ContextExt: Context + ViewContextExt {
         checked_typed_id::<W, _>(&*self, node)?;
         let mut once = OneShot::new(f);
         self.with_widget_dyn_mut(node, &mut |widget, ctx| {
-            let widget = (widget as &mut dyn Any)
-                .downcast_mut::<W>()
-                .ok_or_else(|| type_mismatch::<W>(node))?;
+            let widget = downcast_widget(widget, node)?;
             once.call(|f| f(widget, ctx))
         })?;
         once.finish()
+    }
+
+    /// Change a widget with a closure that needs no context and cannot fail.
+    ///
+    /// This is [`Self::with_widget_mut`] for a setter. It invalidates layout
+    /// as that call does, and fails only when the node is missing or holds
+    /// another widget type.
+    fn update<W, R>(&mut self, node: impl Into<NodeId>, f: impl FnOnce(&mut W) -> R) -> Result<R>
+    where
+        W: Widget + 'static,
+    {
+        self.with_widget_mut(node, |widget: &mut W, _| Ok(f(widget)))
+    }
+
+    /// Run `f` on the widget of `widget`: now if the widget is free, or as
+    /// the outermost dispatch completes if a callback on the stack holds it.
+    ///
+    /// This is the typed form of [`Context::with_widget_dyn_mut_or_post`],
+    /// which describes when a deferred call runs. A stamp that has expired
+    /// returns [`Delivery::Expired`]. A live widget of another type fails
+    /// with [`Error::NodeTypeMismatch`].
+    fn with_widget_mut_or_post<W>(
+        &mut self,
+        widget: WidgetStamp,
+        f: impl FnOnce(&mut W, &mut dyn Context) -> Result<()> + 'static,
+    ) -> Result<Delivery>
+    where
+        W: Widget + 'static,
+    {
+        let node = widget.node();
+        if self.widget_stamp(node).ok() != Some(widget) {
+            return Ok(Delivery::Expired);
+        }
+        checked_typed_id::<W, _>(&*self, node)?;
+        self.with_widget_dyn_mut_or_post(
+            widget,
+            Box::new(move |widget, ctx| f(downcast_widget(widget, node)?, ctx)),
+        )
     }
 
     /// Create a widget node detached from the tree.
@@ -786,10 +1009,14 @@ pub trait ContextExt: Context + ViewContextExt {
     /// owner the current top modal admits, even when the owner is itself a
     /// modal, such as a question over a picker. Opening it shows it, and
     /// closing it hides it again.
+    ///
+    /// The calling node owns the overlay node, as [`Context::own_overlay`]
+    /// describes, so it need not remove the node itself.
     fn add_modal<W: Widget + 'static>(&mut self, widget: W) -> Result<TypedId<W>> {
         let root = self.root_id();
         let node = self.add_child(root, widget)?;
         self.set_hidden(node.into(), true)?;
+        self.own_overlay(node.into())?;
         Ok(node)
     }
 
@@ -825,20 +1052,6 @@ pub trait ContextExt: Context + ViewContextExt {
             .child_slot_of(parent.into(), K::KEY)
             .ok_or_else(|| Error::NotFound(format!("slot {}", K::KEY)))?;
         checked_typed_id(self, node)
-    }
-
-    /// Return the keyed child `K` of `parent`, creating it with `make` when
-    /// it is missing.
-    fn get_or_create_slot<K: ChildSlot>(
-        &mut self,
-        parent: impl Into<NodeId>,
-        make: impl FnOnce() -> K::Widget,
-    ) -> Result<TypedId<K::Widget>> {
-        let parent = parent.into();
-        if let Some(node) = self.child_slot_of(parent, K::KEY) {
-            return checked_typed_id(self, node);
-        }
-        self.add_slot::<K>(parent, make())
     }
 
     /// Add `widget` as the keyed child `K` of `parent` and return its typed
@@ -955,6 +1168,10 @@ impl<C: Deref<Target = Core>> ViewContext for NodeCtx<C> {
         self.core.motion_active
     }
 
+    fn glyphs(&self) -> Glyphs {
+        self.core.glyphs
+    }
+
     fn root_id(&self) -> NodeId {
         self.core.root
     }
@@ -982,6 +1199,18 @@ impl<C: Deref<Target = Core>> ViewContext for NodeCtx<C> {
             })?
     }
 
+    fn status_of(&self, node: NodeId) -> Result<Vec<StatusItem>> {
+        let view = NodeCtx {
+            core: &*self.core,
+            node_id: node,
+            focus_override: self.focus_override,
+        };
+        self.core
+            .with_widget(node, WidgetOperation::access("read status"), |widget, _| {
+                widget.status(&view)
+            })
+    }
+
     fn command_status(&self, call: &CommandCall) -> Result<CommandStatus> {
         commands::command_status(&self.core, self.node_id, call)
     }
@@ -1001,6 +1230,10 @@ impl<C: Deref<Target = Core>> ViewContext for NodeCtx<C> {
         self.core.nodes.get(node).map(|n| n.widget_type)
     }
 
+    fn widget_stamp(&self, node: NodeId) -> Result<WidgetStamp> {
+        self.core.widget_stamp(node)
+    }
+
     fn children_of(&self, node: NodeId) -> Vec<NodeId> {
         self.core
             .nodes
@@ -1010,15 +1243,16 @@ impl<C: Deref<Target = Core>> ViewContext for NodeCtx<C> {
     }
 
     fn key_for(&self, target: &BindingTarget) -> Option<Key> {
-        self.core.key_for(target).ok().flatten()
+        // A prediction context answers for its route focus, so the key it
+        // names is one that reaches the target on that route.
+        self.core
+            .key_for(self.focused_node(), target)
+            .ok()
+            .flatten()
     }
 
     fn is_focused(&self) -> bool {
-        let node = self.node_id;
-        match self.focus_override {
-            Some(focus) => focus == node,
-            None => self.core.is_focused(node),
-        }
+        self.focused_node() == Some(self.node_id)
     }
 
     fn focused_node(&self) -> Option<NodeId> {
@@ -1030,17 +1264,16 @@ impl<C: Deref<Target = Core>> ViewContext for NodeCtx<C> {
     }
 
     fn is_on_focus_path(&self, node: NodeId) -> bool {
-        match self.focus_override {
-            Some(focus) => self.core.is_ancestor_or_self(node, focus),
-            None => self.core.is_on_focus_path(node),
-        }
+        self.focused_within(node).is_some()
     }
 
     fn focused_within(&self, root: NodeId) -> Option<NodeId> {
-        match self.focus_override {
-            Some(focus) => self.core.is_ancestor_or_self(root, focus).then_some(focus),
-            None => self.core.focused_within(root),
-        }
+        self.focused_node()
+            .filter(|focus| self.is_within(*focus, root))
+    }
+
+    fn is_within(&self, node: NodeId, root: NodeId) -> bool {
+        self.core.is_ancestor_or_self(root, node)
     }
 
     fn parent_of(&self, node: NodeId) -> Option<NodeId> {
@@ -1051,12 +1284,16 @@ impl<C: Deref<Target = Core>> ViewContext for NodeCtx<C> {
         self.core.modal_is_open(token)
     }
 
+    fn modal_retired(&self, token: ModalToken) -> bool {
+        self.core.modal_retired(token)
+    }
+
     fn modal_admits(&self, node: NodeId) -> bool {
         self.core.modal_admits(node)
     }
 
-    fn notice(&self) -> Option<&Notice> {
-        self.core.notices.shown()
+    fn notice_log(&self) -> &NoticeLog {
+        &self.core.notices
     }
 
     fn is_attached(&self, node: NodeId) -> bool {
@@ -1111,12 +1348,28 @@ impl Context for NodeCtx<&mut Core> {
         self.core.available_bindings(node)
     }
 
+    fn menu_bindings(
+        &self,
+        node: Option<NodeId>,
+        menu: &str,
+    ) -> Result<Vec<AvailableBinding<Key>>> {
+        self.core.menu_bindings(node, menu)
+    }
+
+    fn transient_mode(&self) -> Option<String> {
+        self.core.effective_transient_mode().map(str::to_string)
+    }
+
     fn open_modal(&mut self, options: ModalOptions) -> Result<ModalToken> {
         self.core.open_modal(options)
     }
 
     fn close_modal(&mut self, token: ModalToken) -> Result<()> {
         self.core.close_modal_after_dispatch(token)
+    }
+
+    fn wake_on_modal_close(&mut self, token: ModalToken, handle: NodeWakeHandle) -> Result<()> {
+        self.core.wake_on_modal_close(token, handle)
     }
 
     fn scroll(&mut self, op: ScrollOp) -> ChangeOutcome {
@@ -1154,6 +1407,10 @@ impl Context for NodeCtx<&mut Core> {
         self.core.set_layout_override(node, overrides)
     }
 
+    fn set_layout_floor(&mut self, node: NodeId, floor: Option<NodeId>) -> Result<()> {
+        self.core.set_layout_floor(node, floor)
+    }
+
     fn create_detached_boxed(&mut self, widget: Box<dyn Widget>) -> Result<NodeId> {
         self.core.create_detached_boxed(widget)
     }
@@ -1176,6 +1433,14 @@ impl Context for NodeCtx<&mut Core> {
     ) -> Result<()> {
         self.core
             .with_widget_ctx(node, |widget, ctx| f(widget, ctx))?
+    }
+
+    fn with_widget_dyn_mut_or_post(
+        &mut self,
+        widget: WidgetStamp,
+        call: WidgetCall,
+    ) -> Result<Delivery> {
+        self.core.call_widget(self.node_id, widget, call)
     }
 
     fn dispatch(&mut self, call: &CommandCall) -> StdResult<ArgValue, CommandError> {
@@ -1209,8 +1474,21 @@ impl Context for NodeCtx<&mut Core> {
         Ok(())
     }
 
+    fn observe_scroll(&mut self, node: NodeId) -> Result<()> {
+        self.core.observe_scroll(self.node_id, node)
+    }
+
     fn remove_after_dispatch(&mut self, node: NodeId) -> Result<()> {
         self.core.remove_after_dispatch(node)
+    }
+
+    fn notify(&mut self, post: NoticePost) -> Result<()> {
+        self.core.notify_after_dispatch(post)
+    }
+
+    fn end_toast(&mut self, id: NoticeId) -> bool {
+        let now = self.core.clock.now();
+        self.core.notices.end_toast(id, now)
     }
 
     fn post(&mut self, call: &CommandCall) -> Result<()> {
@@ -1229,27 +1507,34 @@ impl Context for NodeCtx<&mut Core> {
         self.core.set_hidden(node, hidden)
     }
 
+    fn enter_mode(&mut self, mode: &str) -> Result<()> {
+        self.core.enter_mode(mode, self.node_id)
+    }
+
+    fn own_overlay(&mut self, overlay: NodeId) -> Result<()> {
+        if self.node_id == self.core.root {
+            return Ok(());
+        }
+        self.core.set_overlay_owner(overlay, self.node_id)
+    }
+
+    fn leave_mode(&mut self, mode: &str) -> Result<()> {
+        self.core.leave_mode(mode, self.node_id)
+    }
+
     fn exit(&mut self, code: i32) {
         self.core.request_exit(code);
     }
 
     fn push_effect(&mut self, node: NodeId, effect: Effect) -> Result<()> {
-        let node = self
-            .core
-            .nodes
-            .get_mut(node)
-            .ok_or(Error::NodeNotFound(node))?;
+        let node = self.core.nodes.require_mut(node)?;
         node.effects.push(effect);
         self.core.invalidate(crate::Invalidation::Paint);
         Ok(())
     }
 
     fn clear_effects(&mut self, node: NodeId) -> Result<()> {
-        let node = self
-            .core
-            .nodes
-            .get_mut(node)
-            .ok_or(Error::NodeNotFound(node))?;
+        let node = self.core.nodes.require_mut(node)?;
         if !node.effects.is_empty() {
             node.effects.clear();
             self.core.invalidate(crate::Invalidation::Paint);
@@ -1257,20 +1542,22 @@ impl Context for NodeCtx<&mut Core> {
         Ok(())
     }
 
-    fn set_style(&mut self, style: StyleMap) {
-        self.core.pending_style = Some(StyleChange::Map(style));
+    fn set_theme(&mut self, palette: Palette) {
+        self.core.pending_theme = Some(palette);
         self.core.invalidate(crate::Invalidation::Paint);
     }
 
-    fn set_theme(&mut self, palette: Palette) {
-        self.core.pending_style = Some(StyleChange::Theme(palette));
-        self.core.invalidate(crate::Invalidation::Paint);
+    fn set_glyphs(&mut self, glyphs: Glyphs) {
+        if self.core.glyphs != glyphs {
+            self.core.glyphs = glyphs;
+            self.core.invalidate(crate::Invalidation::Layout);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::{Widget, tree::ChildSlot};
+    use crate::{Widget, error::Result, status::StatusItem, tree::ChildSlot};
 
     slot!(Editor);
     impl Widget for Editor {}
@@ -1278,6 +1565,47 @@ mod tests {
     pub struct Modal;
     impl Widget for Modal {}
     slot!(pub ModalSlot: Modal);
+
+    #[test]
+    fn a_context_reads_the_glyphs_it_set() {
+        use super::{Context, CoreContext, ViewContext};
+        use crate::{core::Core, render::Glyphs};
+
+        let mut core = Core::new();
+        let root = core.root;
+        let mut context = CoreContext::new(&mut core, root);
+        assert_eq!(context.glyphs(), Glyphs::Full);
+        context.set_glyphs(Glyphs::Blocks);
+        assert_eq!(context.glyphs(), Glyphs::Blocks);
+    }
+
+    /// Reports the node of the context its status is read with.
+    struct Reporter;
+    impl Widget for Reporter {
+        fn status(&self, ctx: &dyn super::ViewContext) -> Vec<StatusItem> {
+            vec![StatusItem::new("node").span("", format!("{:?}", ctx.node_id()))]
+        }
+    }
+
+    #[test]
+    fn status_of_reads_a_widget_in_its_own_context() -> Result<()> {
+        use super::{CoreViewContext, ViewContext};
+        use crate::core::Core;
+
+        let mut core = Core::new();
+        let root = core.root;
+        let reporter = core.create_detached(Reporter)?;
+        let view = CoreViewContext::new(&core, root);
+        let items = view.status_of(reporter)?;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].spans[0].text, format!("{reporter:?}"));
+        assert!(view.status_of(root)?.is_empty());
+
+        core.remove_subtree(reporter)?;
+        let view = CoreViewContext::new(&core, root);
+        assert!(view.status_of(reporter).is_err());
+        Ok(())
+    }
 
     #[test]
     fn key_macro_names_the_slot_after_the_key_type() {
@@ -1293,7 +1621,7 @@ mod tests {
         };
 
         let mut core = Core::new();
-        let root = core.root_id();
+        let root = core.root;
         for height in [0, 3, i32::MAX as u32 + 1, u32::MAX] {
             let max_y = if height == 0 { 0 } else { u32::MAX - height };
             // A page keeps one line of overlap.

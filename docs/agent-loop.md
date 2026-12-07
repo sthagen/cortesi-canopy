@@ -17,9 +17,9 @@ Disabled roots are not mounted, required, or executed. Register a trusted root
 only when its contents have the same authority as the application user.
 
 Passing `LaunchMode::HeadlessMcp` or `LaunchMode::Run { mcp_socket: Some(...) }`
-to `launch` opts into trusted-local automation. Ordinary interactive and
-API-output modes open no automation listener. The third `launch` argument is a
-`RunOptions` value that controls terminal input behavior.
+to `launch` opts into trusted-local automation. An interactive run without a
+socket opens no automation listener. The `options` field of `LaunchMode::Run`
+is a `RunOptions` value that controls terminal input behavior.
 
 Low-level `serve_stdio` and `serve_uds` calls are explicit trusted-local
 operations. Socket placement and host filesystem permissions are deployment
@@ -191,6 +191,73 @@ build pure locals; bindings, mode changes, and command calls belong inside
 roots keep the ordinary `.d.luau` conformance contract and do not need their
 own `setup`.
 
+## The interactive app
+
+A headless app is not the app a person runs. It has no terminal, so keys skip
+terminal input parsing, and an app can run headless services in place of its
+interactive ones. To check behavior as a person sees it, host the interactive
+app in a terminal that canopyctl owns:
+
+```sh
+SOCK=$(cargo run -p canopyctl -- run --pty 120x40 --detach)
+cargo run -p canopyctl -- keys --socket "$SOCK" ctrl+g --screen
+cargo run -p canopyctl -- keys --socket "$SOCK" esc :/needle enter
+cargo run -p canopyctl -- screen --socket "$SOCK"
+cargo run -p canopyctl -- eval --socket "$SOCK" 'return canopy.mode()'
+cargo run -p canopyctl -- stop --socket "$SOCK"
+```
+
+`run --pty WIDTHxHEIGHT` starts the configured `[app].run` command, or the
+command after `--`, in a pseudo-terminal behind an Itty terminal emulator.
+`--detach` returns once the app serves automation and prints its live socket.
+The host serves a control socket beside it, at the socket path plus `.term`.
+
+`keys` presses its input in order, through the terminal. Each entry is a key,
+such as `j`, `enter`, `esc`, `up`, or `ctrl+c`, or `:` and text to type as it
+stands, such as `:/needle`. A lone `:` presses the colon key. `--screen`
+prints the screen once the app has drawn the keys, and `screen` prints it at
+any time. `--until TEXT` on either waits until the screen shows the text, for
+a result that arrives later, such as a worker's. `eval`, `smoke`, and
+`replay` take `--socket` to run against the hosted app. `stop` hangs up the
+terminal, which ends the app.
+
+The host never judges from elapsed or quiet time whether the app is done.
+It starts once the app reports ready: it listens on a socket that it names in
+`CANOPY_READY_SOCKET`, and `canopy_mcp::launch` connects to it once the live
+automation socket accepts connections. `canopyctl run` waits on the same
+signal before it applies a fixture. Ready means the app takes input, not that
+it has prepared its content: an app that loads a document in the background
+may still be loading it. Wait for content with `screen --until TEXT`, or a
+script that waits on the app's own readiness, before keys that depend on it.
+After it sends keys, it waits on the live socket until `canopy.input_count()`
+has risen by the keys it sent. A bare escape goes alone, and the next key
+waits until the app has taken it, because a terminal reads an escape and the
+key after it in one read as that key with Alt. To read the screen, the host
+calls `canopy.terminal_apc` with a marker payload, which the app writes to the
+terminal after its frame, and waits until the terminal has read the marker.
+Terminal output is ordered, so the terminal has then read the frame. Its
+timeouts only turn a hang into an error.
+
+Rust tests drive an app the same way through the `canopy-term` crate, which
+canopyctl uses. `TermHost::start` runs a command in a terminal, with
+`{socket}` in its arguments replaced by a live automation socket, and
+`keys`, `screen`, `screen_until`, and `eval` drive and read it. A package
+tests its own binary through `env!("CARGO_BIN_EXE_<name>")`; see
+`examples/gyms/tests/terminal.rs`. Use such a test for what headless input
+skips: terminal key parsing, input timing, and interactive services.
+
+`canopyctl mcp` has the same tools. `launch` hosts the app and connects the
+script tools to it; `keys` and `screen` drive and read its terminal; and
+`disconnect` stops it. An idle server stops its app after the `[mcp]`
+`idle_shutdown_after_secs` setting, 1200 seconds by default, and keeps
+serving. A tool call that runs, such as a `launch` that builds, counts as
+activity until it ends. After an idle release, the next call starts a
+headless app again, connects again to the socket of a live app, or fails
+for a launched app until `launch` starts it again. An explicit `disconnect`
+leaves nothing to follow, so the next call starts a headless app. The global `-C DIR` option runs canopyctl as if started in `DIR`, so
+an MCP configuration can select an app by its `.canopyctl.toml`. This
+repository's `.mcp.json` registers a server for each example.
+
 ## Replay
 
 Save an eval as a replay file when it captures a useful interaction:
@@ -262,6 +329,22 @@ The `[gallery]` section of `.canopyctl.toml` sets the defaults:
 | `font_size` | `14` | Font size in pixels, before the scale. |
 | `scale` | `2` | Image pixels for each pixel of the font size. |
 | `title` | the config directory name | Title of the viewer. |
+| `setup` | none | Command that builds the run's fixture. |
+| `headless` | `[app].headless` | Command that serves the gallery. |
+
+An app whose screens need files on disk builds them with `setup`. Before the
+app starts, `canopyctl` makes a temporary directory, runs `setup` with the
+directory as its last argument, and waits for it to end. `{fixture}` in an
+argument of `headless` stands for the directory, so the app can serve it. The
+directory goes after the run. A failed setup fails the run before the app
+starts. The setup can also build the app, so it serves within the startup
+deadline:
+
+```toml
+[gallery]
+setup = ["cargo", "run", "-p", "xtask", "--", "gallery-fixture"]
+headless = ["cargo", "run", "-p", "app", "--", "mcp", "{fixture}/tree"]
+```
 
 `--size`, `--suite`, and `--out` replace the defaults for one run. Explicit
 script paths run only those scripts, and keep the pages of the other scripts

@@ -26,7 +26,6 @@ pub(super) fn compile_error_to_canopy(err: &CompileError) -> error::Error {
     ))
 }
 
-/// Convert preparation failures into Canopy's existing public error categories.
 /// Return the structured diagnostics a graph preparation failure carries.
 pub(super) fn prepare_graph_diagnostics(error: &PrepareGraphError) -> Vec<ScriptCheckDiagnostic> {
     error
@@ -45,12 +44,7 @@ pub(super) fn prepare_graph_error_to_canopy(error: &PrepareGraphError) -> error:
     if let Some(diagnostics) = error.diagnostics()
         && diagnostics.has_errors()
     {
-        let result = ScriptCheckResult {
-            diagnostics: diagnostics
-                .records()
-                .map(module_diagnostic_to_script)
-                .collect(),
-        };
+        let result = ScriptCheckResult::from_diagnostics(prepare_graph_diagnostics(error));
         return error::Error::Parse(error::ParseError::new(result.format_diagnostics()));
     }
     if let Some(error) = error.compile_error() {
@@ -63,7 +57,7 @@ pub(super) fn prepare_graph_error_to_canopy(error: &PrepareGraphError) -> error:
 impl From<error::Error> for RuntimeError {
     fn from(error: error::Error) -> Self {
         let payload = CanopyErrorPayload::from(&error);
-        let mut fields = vec![ScriptErrorField::new("kind", payload.kind.as_str())];
+        let mut fields = vec![ScriptErrorField::new("kind", payload.kind.label())];
         if let Some(command) = payload.command.clone() {
             fields.push(ScriptErrorField::new("command", command));
         }
@@ -72,6 +66,25 @@ impl From<error::Error> for RuntimeError {
         }
         Self::structured(payload.message.clone(), fields).with_payload(payload)
     }
+}
+
+/// A script value of the wrong type: the error Rust sees as
+/// [`error::ScriptErrorKind::TypeMismatch`], whose fields name both types for
+/// Luau.
+pub(super) fn type_mismatch(expected: &'static str, got: &'static str) -> RuntimeError {
+    let payload = CanopyErrorPayload::new(
+        error::ScriptErrorKind::TypeMismatch,
+        format!("expected {expected}, got {got}"),
+    );
+    RuntimeError::structured(
+        payload.message.clone(),
+        [
+            ScriptErrorField::new("kind", payload.kind.label()),
+            ScriptErrorField::new("expected", expected),
+            ScriptErrorField::new("got", got),
+        ],
+    )
+    .with_payload(payload)
 }
 
 /// Normalized cloneable canopy error payload carried through Ruau errors.
@@ -212,9 +225,8 @@ pub(super) fn script_error_to_canopy<'s>(
     scope: &Scope<'s>,
     error: &ScriptError<'s>,
     label: &str,
-    timeout: Option<Duration>,
 ) -> error::Error {
-    vm_error_to_canopy(error, label, timeout, || error.value().display(scope))
+    vm_error_to_canopy(error, label, None, || error.value().display(scope))
 }
 
 /// Convert a fatal VM error into a canopy error.
@@ -271,7 +283,7 @@ fn marshaled_script_error_to_canopy(
 }
 
 /// Build the cooperative-timeout error for a run that stopped early.
-fn script_timeout(timeout: Option<Duration>) -> error::Error {
+pub fn script_timeout(timeout: Option<Duration>) -> error::Error {
     let timeout_ms = timeout
         .map(|timeout| u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0);
@@ -322,7 +334,7 @@ mod tests {
         for (err, label) in cases {
             let payload = CanopyErrorPayload::from(&err);
             assert_eq!(payload.kind, err.script_kind(), "{err}");
-            assert_eq!(payload.kind.as_str(), label, "{err}");
+            assert_eq!(payload.kind.label(), label, "{err}");
         }
     }
 

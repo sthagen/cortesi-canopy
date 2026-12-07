@@ -7,6 +7,8 @@
 //! input on a track scrolls the node. A press on the track centers the thumb on
 //! the pointer, and a drag keeps the thumb under the pointer.
 
+use std::mem;
+
 use canopy::{
     Context, EventOutcome, NodeId, ViewContext,
     error::Result,
@@ -19,9 +21,11 @@ use canopy::{
 /// The glyphs drawn on scrollbar tracks, following the
 /// [`BoxGlyphs`](crate::BoxGlyphs) pattern.
 ///
-/// Owners draw thumbs with the `thumb_*` glyphs and track backgrounds with
-/// the `track_*` glyphs. Marks that blend into the track reuse the track
-/// glyph of their axis and read through color alone.
+/// Owners draw thumbs with the `thumb_*` glyphs, and vertical track
+/// backgrounds with `track_vertical`. No widget draws a horizontal track
+/// glyph: a horizontal thumb rides a border, which draws its own line. Marks
+/// that blend into a vertical track reuse its glyph and read through color
+/// alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScrollbarGlyphs {
     /// Thumb on a vertical track.
@@ -30,8 +34,6 @@ pub struct ScrollbarGlyphs {
     pub thumb_horizontal: char,
     /// Background line of a vertical track around the thumb.
     pub track_vertical: char,
-    /// Background line of a horizontal track around the thumb.
-    pub track_horizontal: char,
 }
 
 impl ScrollbarGlyphs {
@@ -40,7 +42,6 @@ impl ScrollbarGlyphs {
         thumb_vertical: '█',
         thumb_horizontal: '▄',
         track_vertical: '│',
-        track_horizontal: '─',
     };
 }
 
@@ -72,6 +73,14 @@ impl Resolution {
             _ => Self::Ambiguous,
         }
     }
+
+    /// Return the node of a unique resolution.
+    fn target(self) -> Option<ScrollTarget> {
+        match self {
+            Self::Unique(target) => Some(target),
+            Self::Absent | Self::Ambiguous => None,
+        }
+    }
 }
 
 /// Return the one node beneath `owner` whose canvas overflows along `axis`.
@@ -86,16 +95,10 @@ pub fn scroll_target(
     owner: NodeId,
     axis: ScrollAxis,
 ) -> Result<Option<ScrollTarget>> {
-    if !ctx.is_attached(owner) {
-        return Ok(None);
-    }
     let Some(clip) = ancestor_clip(ctx, owner) else {
         return Ok(None);
     };
-    Ok(match resolve_children(ctx, owner, axis, clip)? {
-        Resolution::Unique(target) => Some(target),
-        Resolution::Absent | Resolution::Ambiguous => None,
-    })
+    Ok(resolve_children(ctx, owner, axis, clip)?.target())
 }
 
 /// Return the one node in `pane`, a child of `owner`, whose canvas overflows
@@ -108,20 +111,18 @@ pub(crate) fn pane_target(
     pane: NodeId,
     axis: ScrollAxis,
 ) -> Result<Option<ScrollTarget>> {
-    if !ctx.is_attached(owner) {
-        return Ok(None);
-    }
     let Some(clip) = ancestor_clip(ctx, owner) else {
         return Ok(None);
     };
-    Ok(match resolve(ctx, pane, axis, clip)? {
-        Resolution::Unique(target) => Some(target),
-        Resolution::Absent | Resolution::Ambiguous => None,
-    })
+    Ok(resolve(ctx, pane, axis, clip)?.target())
 }
 
-/// Return the screen area visible through `node` and each of its ancestors.
+/// Return the screen area visible through `node` and each of its ancestors,
+/// or `None` for a detached node.
 fn ancestor_clip(ctx: &dyn ViewContext, node: NodeId) -> Option<Rect> {
+    if !ctx.is_attached(node) {
+        return None;
+    }
     let screen = ctx.view_of(ctx.root_id())?.outer;
     let mut clip = visible(screen, Rect::new(0, 0, screen.w, screen.h))?;
     let mut current = Some(node);
@@ -251,9 +252,18 @@ struct Drag {
     track: Rect,
     /// Pointer offset within the thumb.
     grip: u32,
-    /// Whether rendering found the target or track changed. The next event
-    /// releases capture.
-    cancelled: bool,
+}
+
+/// The drag state of a scrollbar.
+#[derive(Clone, Copy, Debug)]
+enum DragState {
+    /// No drag holds the thumb.
+    Idle,
+    /// A drag holds the thumb, with the mouse captured.
+    Held(Drag),
+    /// Rendering found the drag's node or track changed. The capture stays
+    /// until the next event releases it.
+    Orphaned,
 }
 
 /// A proportional scrollbar for one axis.
@@ -273,7 +283,7 @@ pub struct Scrollbar {
     /// Style path and glyph of the track around the thumb, when drawn.
     track: Option<(&'static str, char)>,
     /// The drag in progress.
-    drag: Option<Drag>,
+    drag: DragState,
 }
 
 impl Scrollbar {
@@ -294,8 +304,27 @@ impl Scrollbar {
             thumb: (style, glyph),
             active: None,
             track: None,
-            drag: None,
+            drag: DragState::Idle,
         }
+    }
+
+    /// Return whether a drag holds the thumb.
+    pub fn is_dragging(&self) -> bool {
+        matches!(self.drag, DragState::Held(_))
+    }
+
+    /// End a drag at once, without releasing mouse capture. Return whether a
+    /// drag ended: one that holds the thumb, or one that rendering found
+    /// orphaned, whose capture is still held.
+    ///
+    /// An owner that ends its pointer gesture, as on Esc, calls this and
+    /// releases its capture itself when a drag ended, so that the scrollbar
+    /// is idle before the next render or event.
+    pub fn cancel_drag(&mut self) -> bool {
+        !matches!(
+            mem::replace(&mut self.drag, DragState::Idle),
+            DragState::Idle
+        )
     }
 
     /// Draw the thumb with `style` while a drag holds it.
@@ -346,12 +375,12 @@ impl Scrollbar {
         tracks: &[(NodeId, Rect)],
     ) -> Result<()> {
         if !ctx.has_mouse_capture() {
-            self.drag = None;
+            self.drag = DragState::Idle;
         }
-        if let Some(drag) = &mut self.drag
+        if let DragState::Held(drag) = self.drag
             && !tracks.contains(&(drag.target, drag.track))
         {
-            drag.cancelled = true;
+            self.drag = DragState::Orphaned;
         }
         for &(target, track) in tracks {
             let Some(view) = ctx.view_of(target) else {
@@ -364,9 +393,10 @@ impl Scrollbar {
                 render.fill(style, before, glyph)?;
                 render.fill(style, after, glyph)?;
             }
-            let held = self.drag.is_some_and(|drag| {
-                !drag.cancelled && drag.target == target && drag.track == track
-            });
+            let held = matches!(
+                self.drag,
+                DragState::Held(drag) if drag.target == target && drag.track == track
+            );
             let style = match self.active {
                 Some(active) if held => active,
                 _ => self.thumb.0,
@@ -472,7 +502,7 @@ impl Scrollbar {
                 }
             }
             mouse::Action::Drag => {
-                let Some(drag) = self.drag else {
+                let DragState::Held(drag) = self.drag else {
                     return Ok(EventOutcome::Ignore);
                 };
                 // A captured drag can leave the widget, so clamp it to the
@@ -481,8 +511,8 @@ impl Scrollbar {
                 self.drag_to(ctx, drag, pointer)?;
                 Ok(EventOutcome::Handle)
             }
-            mouse::Action::Up if event.button == mouse::Button::Left && self.drag.is_some() => {
-                self.drag = None;
+            mouse::Action::Up if event.button == mouse::Button::Left && self.is_dragging() => {
+                self.drag = DragState::Idle;
                 ctx.release_mouse()?;
                 Ok(EventOutcome::Handle)
             }
@@ -498,18 +528,20 @@ impl Scrollbar {
         event: &mouse::MouseEvent,
         tracks: &[(NodeId, Rect)],
     ) -> Result<Option<EventOutcome>> {
-        let Some(drag) = self.drag else {
+        if matches!(self.drag, DragState::Idle) {
             return Ok(None);
-        };
+        }
         if !ctx.has_mouse_capture() {
             // Another node took capture, which is not ours to release.
-            self.drag = None;
+            self.drag = DragState::Idle;
             return Ok(None);
         }
-        if !drag.cancelled && tracks.contains(&(drag.target, drag.track)) {
+        if let DragState::Held(drag) = self.drag
+            && tracks.contains(&(drag.target, drag.track))
+        {
             return Ok(None);
         }
-        self.drag = None;
+        self.drag = DragState::Idle;
         ctx.release_mouse()?;
         let ends = matches!(event.action, mouse::Action::Drag | mouse::Action::Up);
         Ok(ends.then_some(EventOutcome::Handle))
@@ -541,13 +573,7 @@ impl Scrollbar {
         if offset == view.scroll {
             return Ok(EventOutcome::Ignore);
         }
-        ctx.scroll_node(
-            target,
-            ScrollOp::To(Point {
-                x: offset.x,
-                y: offset.y,
-            }),
-        )?;
+        ctx.scroll_node(target, ScrollOp::To(offset))?;
         Ok(EventOutcome::Handle)
     }
 
@@ -583,11 +609,10 @@ impl Scrollbar {
             thumb_len / 2
         };
         ctx.capture_mouse()?;
-        self.drag = Some(Drag {
+        self.drag = DragState::Held(Drag {
             target,
             track,
             grip,
-            cancelled: false,
         });
         if !on_thumb {
             let start = position.saturating_sub(grip);

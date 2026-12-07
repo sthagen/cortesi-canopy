@@ -5,8 +5,7 @@ use std::{
     iter,
 };
 
-use crossterm::{QueueableCommand, cursor as ccursor, style};
-use unicode_segmentation::UnicodeSegmentation;
+use crossterm::style;
 
 use super::translate_result;
 use crate::{
@@ -17,28 +16,63 @@ use crate::{
     style::{Color, ResolvedStyle},
 };
 
-/// Translate a canopy color into a crossterm color.
-fn translate_color(c: Color) -> style::Color {
-    match c {
-        Color::Black => style::Color::Black,
-        Color::DarkGrey => style::Color::DarkGrey,
-        Color::Red => style::Color::Red,
-        Color::DarkRed => style::Color::DarkRed,
-        Color::Green => style::Color::Green,
-        Color::DarkGreen => style::Color::DarkGreen,
-        Color::Yellow => style::Color::Yellow,
-        Color::DarkYellow => style::Color::DarkYellow,
-        Color::Blue => style::Color::Blue,
-        Color::DarkBlue => style::Color::DarkBlue,
-        Color::Magenta => style::Color::Magenta,
-        Color::DarkMagenta => style::Color::DarkMagenta,
-        Color::Cyan => style::Color::Cyan,
-        Color::DarkCyan => style::Color::DarkCyan,
-        Color::White => style::Color::White,
-        Color::Grey => style::Color::Grey,
-        Color::Rgb { r, g, b } => style::Color::Rgb { r, g, b },
-        Color::AnsiValue(a) => style::Color::AnsiValue(a),
+/// Append the decimal digits of `value`.
+fn push_decimal(out: &mut Vec<u8>, value: u16) {
+    let mut digits = [0; 5];
+    let mut at = digits.len();
+    let mut value = value;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
     }
+    out.extend_from_slice(&digits[at..]);
+}
+
+/// Append the SGR parameters of a color after its `38;` or `48;`, as
+/// crossterm writes them: the named colors as palette indices.
+fn push_color(out: &mut Vec<u8>, color: Color) {
+    let index = match color {
+        Color::Rgb { r, g, b } => {
+            out.extend_from_slice(b"2");
+            for channel in [r, g, b] {
+                out.push(b';');
+                push_decimal(out, channel.into());
+            }
+            return;
+        }
+        Color::AnsiValue(value) => value,
+        Color::Black => 0,
+        Color::DarkRed => 1,
+        Color::DarkGreen => 2,
+        Color::DarkYellow => 3,
+        Color::DarkBlue => 4,
+        Color::DarkMagenta => 5,
+        Color::DarkCyan => 6,
+        Color::Grey => 7,
+        Color::DarkGrey => 8,
+        Color::Red => 9,
+        Color::Green => 10,
+        Color::Yellow => 11,
+        Color::Blue => 12,
+        Color::Magenta => 13,
+        Color::Cyan => 14,
+        Color::White => 15,
+    };
+    out.extend_from_slice(b"5;");
+    push_decimal(out, index.into());
+}
+
+/// Append a cursor move to `(x, y)`.
+fn push_move(out: &mut Vec<u8>, x: u16, y: u16) {
+    out.extend_from_slice(b"\x1b[");
+    push_decimal(out, y.saturating_add(1));
+    out.push(b';');
+    push_decimal(out, x.saturating_add(1));
+    out.push(b'H');
 }
 
 /// Convert a terminal cell coordinate into the crossterm `u16` range.
@@ -57,52 +91,72 @@ pub struct CrosstermRender {
     fp: Stderr,
     /// Encoded commands for the current frame, discarded if emission fails.
     pending: Vec<u8>,
+    /// Where the encoded commands leave the cursor, when that is known.
+    cursor: Option<(u16, u16)>,
+    /// The style the encoded commands set last this frame.
+    style: Option<ResolvedStyle>,
 }
 
 impl CrosstermRender {
+    /// Write APC strings, `ESC _ payload ESC \`, after the emitted frame.
+    pub(super) fn write_apcs(&mut self, payloads: &[String]) -> io::Result<()> {
+        for payload in payloads {
+            encode_apc(&mut self.pending, payload);
+        }
+        self.flush()
+    }
+
     /// Flush pending output.
     fn flush(&mut self) -> io::Result<()> {
         flush_frame(&mut self.fp.lock(), &mut self.pending)
     }
 
-    /// Apply a style to subsequent output.
-    fn apply_style(&mut self, s: &ResolvedStyle) -> io::Result<()> {
-        // Always reset first to clear any previous attributes, then set colors
-        // and attrs. Order is important: reset clears everything, so we
-        // must set colors after.
-        self.pending
-            .queue(style::SetAttribute(style::Attribute::Reset))?;
-        self.pending
-            .queue(style::SetForegroundColor(translate_color(s.fg)))?;
-        self.pending
-            .queue(style::SetBackgroundColor(translate_color(s.bg)))?;
-
-        // Now add the desired attributes
-        if s.attrs.bold {
-            self.pending
-                .queue(style::SetAttribute(style::Attribute::Bold))?;
+    /// Apply a style to subsequent output, in one SGR sequence that sets
+    /// what differs from the style this frame set last. A change of
+    /// attributes resets them all, and then both colors.
+    fn apply_style(&mut self, s: &ResolvedStyle) {
+        let last = self.style.replace(*s);
+        if last == Some(*s) {
+            return;
         }
-        if s.attrs.crossedout {
-            self.pending
-                .queue(style::SetAttribute(style::Attribute::CrossedOut))?;
+        let kept = last.filter(|last| last.attrs == s.attrs);
+        let out = &mut self.pending;
+        out.push(0x1b);
+        // Each parameter follows a `;`, and the first becomes the `[`.
+        let start = out.len();
+        if kept.is_none() {
+            out.extend_from_slice(b";0");
+            let attrs = s.attrs;
+            for (on, code) in [
+                (attrs.bold, b";1".as_slice()),
+                (attrs.crossedout, b";9"),
+                (attrs.dim, b";2"),
+                (attrs.italic, b";3"),
+                (attrs.overline, b";53"),
+                (attrs.underline, b";4"),
+            ] {
+                if on {
+                    out.extend_from_slice(code);
+                }
+            }
         }
-        if s.attrs.dim {
-            self.pending
-                .queue(style::SetAttribute(style::Attribute::Dim))?;
+        // Crossterm leaves colors out under NO_COLOR, and so does this.
+        if !style::Colored::ansi_color_disabled_memoized() {
+            if kept.is_none_or(|kept| kept.fg != s.fg) {
+                out.extend_from_slice(b";38;");
+                push_color(out, s.fg);
+            }
+            if kept.is_none_or(|kept| kept.bg != s.bg) {
+                out.extend_from_slice(b";48;");
+                push_color(out, s.bg);
+            }
         }
-        if s.attrs.italic {
-            self.pending
-                .queue(style::SetAttribute(style::Attribute::Italic))?;
+        if out.len() == start {
+            out.pop();
+            return;
         }
-        if s.attrs.overline {
-            self.pending
-                .queue(style::SetAttribute(style::Attribute::OverLined))?;
-        }
-        if s.attrs.underline {
-            self.pending
-                .queue(style::SetAttribute(style::Attribute::Underlined))?;
-        }
-        Ok(())
+        out[start] = b'[';
+        out.push(b'm');
     }
 
     /// Write text at a position.
@@ -110,11 +164,27 @@ impl CrosstermRender {
         for run in positioned_text_runs(loc, txt) {
             let x = cell_coord(run.location.x)?;
             let y = cell_coord(run.location.y)?;
-            self.pending.queue(ccursor::MoveTo(x, y))?;
-            self.pending.queue(style::Print(run.text))?;
+            if self.cursor != Some((x, y)) {
+                push_move(&mut self.pending, x, y);
+            }
+            self.pending.extend_from_slice(run.text.as_bytes());
+            // Every terminal agrees on the width of printable ASCII, so the
+            // cursor's place after it is known.
+            self.cursor = text::printable_ascii(run.text)
+                .then(|| u16::try_from(run.text.len()).ok())
+                .flatten()
+                .and_then(|columns| x.checked_add(columns))
+                .map(|end| (end, y));
         }
         Ok(())
     }
+}
+
+/// Append the APC string `ESC _ payload ESC \` to `out`.
+fn encode_apc(out: &mut Vec<u8>, payload: &str) {
+    out.extend_from_slice(b"\x1b_");
+    out.extend_from_slice(payload.as_bytes());
+    out.extend_from_slice(b"\x1b\\");
 }
 
 /// Write one frame and discard its bytes even on a partial write or flush
@@ -138,7 +208,7 @@ struct PositionedTextRun<'a> {
 /// Borrow absolute-positioned runs, isolating wide graphemes and omitting
 /// zero-width graphemes without allocating intermediate strings.
 fn positioned_text_runs(loc: Point, txt: &str) -> impl Iterator<Item = PositionedTextRun<'_>> {
-    let mut graphemes = txt.grapheme_indices(true).peekable();
+    let mut graphemes = text::grapheme_indices(txt).peekable();
     let mut x = loc.x;
 
     iter::from_fn(move || {
@@ -173,6 +243,8 @@ impl Default for CrosstermRender {
         Self {
             fp: io::stderr(),
             pending: Vec::with_capacity(64 * 1024),
+            cursor: None,
+            style: None,
         }
     }
 }
@@ -180,6 +252,8 @@ impl Default for CrosstermRender {
 impl RenderBackend for CrosstermRender {
     fn reset(&mut self) -> Result<()> {
         self.pending.clear();
+        self.cursor = None;
+        self.style = None;
         Ok(())
     }
 
@@ -188,7 +262,8 @@ impl RenderBackend for CrosstermRender {
     }
 
     fn style(&mut self, s: &ResolvedStyle) -> Result<()> {
-        translate_result(self.apply_style(s))
+        self.apply_style(s);
+        Ok(())
     }
 
     fn text(&mut self, loc: Point, txt: &str) -> Result<()> {
@@ -199,11 +274,11 @@ impl RenderBackend for CrosstermRender {
         let Some(location) = location else {
             return Ok(());
         };
-        translate_result((|| {
-            let x = cell_coord(location.x)?;
-            let y = cell_coord(location.y)?;
-            self.pending.queue(ccursor::MoveTo(x, y)).map(|_| ())
-        })())
+        self.cursor = None;
+        let x = translate_result(cell_coord(location.x))?;
+        let y = translate_result(cell_coord(location.y))?;
+        push_move(&mut self.pending, x, y);
+        Ok(())
     }
 
     fn supports_char_shift(&self) -> bool {
@@ -219,10 +294,11 @@ impl RenderBackend for CrosstermRender {
             return Ok(());
         }
 
+        self.cursor = None;
         let count_abs = count.unsigned_abs().min(u16::MAX as u32) as u16;
         let x = translate_result(cell_coord(loc.x))?;
         let y = translate_result(cell_coord(loc.y))?;
-        translate_result(self.pending.queue(ccursor::MoveTo(x, y)))?;
+        push_move(&mut self.pending, x, y);
         let op = if count > 0 { '@' } else { 'P' };
         translate_result(write!(self.pending, "\x1b[{count_abs}{op}"))
     }
@@ -236,9 +312,11 @@ impl RenderBackend for CrosstermRender {
         if top > bottom {
             return Ok(());
         }
+        // Resetting the scroll region moves the cursor.
+        self.cursor = None;
         let count_abs = count.unsigned_abs().min(u16::MAX as u32) as u16;
         translate_result(write!(self.pending, "\x1b[{};{}r", top + 1, bottom + 1))?;
-        translate_result(self.pending.queue(ccursor::MoveTo(0, top)))?;
+        push_move(&mut self.pending, 0, top);
         let op = if count > 0 { 'T' } else { 'S' };
         translate_result(write!(self.pending, "\x1b[{count_abs}{op}\x1b[r"))
     }
@@ -247,6 +325,13 @@ impl RenderBackend for CrosstermRender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_apc_string_wraps_its_payload() {
+        let mut out = Vec::new();
+        encode_apc(&mut out, "itty:mark:7");
+        assert_eq!(out, b"\x1b_itty:mark:7\x1b\\");
+    }
 
     #[derive(Default)]
     struct FrameCapture {
@@ -278,6 +363,64 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    #[test]
+    fn a_style_sets_only_what_changed_since_the_last() -> Result<()> {
+        use crate::style::{Attr, AttrSet};
+
+        let plain = ResolvedStyle::new(Color::White, Color::Black, AttrSet::default());
+        let red = ResolvedStyle {
+            fg: Color::Rgb { r: 255, g: 0, b: 9 },
+            ..plain
+        };
+        let bold = ResolvedStyle {
+            attrs: AttrSet::new(Attr::Bold).with(Attr::Underline),
+            ..red
+        };
+        let mut backend = CrosstermRender::default();
+        for style in [plain, red, red, bold, plain] {
+            backend.style(&style)?;
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&backend.pending),
+            concat!(
+                "\x1b[0;38;5;15;48;5;0m",
+                "\x1b[38;2;255;0;9m",
+                "\x1b[0;1;4;38;2;255;0;9;48;5;0m",
+                "\x1b[0;38;5;15;48;5;0m",
+            )
+        );
+        backend.reset()?;
+        backend.style(&red)?;
+        assert_eq!(
+            String::from_utf8_lossy(&backend.pending),
+            "\x1b[0;38;2;255;0;9;48;5;0m",
+            "a frame starts with no style set"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn text_after_ascii_on_its_row_moves_no_cursor() -> Result<()> {
+        let mut backend = CrosstermRender::default();
+        backend.text(Point { x: 1, y: 0 }, "ab").unwrap();
+        backend.text(Point { x: 3, y: 0 }, "cd").unwrap();
+        // A wide glyph leaves the cursor where the terminal puts it.
+        backend.text(Point { x: 5, y: 0 }, "界").unwrap();
+        backend.text(Point { x: 7, y: 0 }, "e").unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&backend.pending),
+            "\x1b[1;2Habcd界\x1b[1;8He"
+        );
+        backend.reset()?;
+        backend.text(Point { x: 8, y: 0 }, "f").unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&backend.pending),
+            "\x1b[1;9Hf",
+            "a frame starts with the cursor unknown"
+        );
+        Ok(())
     }
 
     #[test]

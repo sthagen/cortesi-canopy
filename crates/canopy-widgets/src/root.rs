@@ -2,13 +2,12 @@ use canopy::{
     Canopy, Context, ContextExt, NodeId, NodeName, Register, Setup, TypedId, ViewContext, Widget,
     derive_commands,
     error::{Error, Result},
-    geom::{Line, Point},
+    geom::Point,
     input::{
         BindingAction, BindingOptions, BindingPhase, BindingTier, FrameworkBindingGroup,
         IntentName, ModalBindings, ModalOptions, ModalToken, NavIntent, key::Key,
     },
-    layout::{Align, Direction, Layout, LayoutOverride, ScrollOp},
-    render::Render,
+    layout::{Direction, Layout, LayoutOverride, ScrollOp},
     style::effects,
     tree::{ChildSlot, FocusDirection, FocusScope},
 };
@@ -17,7 +16,10 @@ use canopy::{
 use crate::inspector::Inspector;
 use crate::{
     Button, Container, KeyHint,
-    help::{BindingList, Help, ModeHelp, Shown},
+    help::{self, BindingList, Help, HelpTree, ModeHelp, Shown},
+    menu,
+    notice_log::{self, NoticeLog},
+    toast::ToastLayer,
 };
 
 /// Default root bindings exposed through `root.default_bindings()`.
@@ -60,6 +62,9 @@ const DEVTOOLS_BINDINGS: &str = "";
 /// Framework binding group used while contextual help is open.
 const HELP_BINDINGS: FrameworkBindingGroup = FrameworkBindingGroup::new("root.help");
 
+/// Framework binding group used while the notice log is open.
+const NOTICE_BINDINGS: FrameworkBindingGroup = FrameworkBindingGroup::new("root.notices");
+
 // Typed key for the inspector slot
 #[cfg(feature = "devtools")]
 canopy::slot!(InspectorSlot: Inspector);
@@ -70,22 +75,28 @@ canopy::slot!(HelpSlot: Help);
 // Typed key for the transient mode help slot
 canopy::slot!(ModeHelpSlot: ModeHelp);
 
+// Typed key for the notice log slot
+canopy::slot!(NoticeLogSlot: NoticeLog);
+
 /// Key for the application subtree under root (widget type varies).
 const KEY_APP: &str = "AppSlot";
 
 /// Key for the main pane container (app + inspector).
 const KEY_MAIN_PANE: &str = "MainPane";
 
-/// Key for the row that shows the notice the application shows.
-const KEY_NOTICE: &str = "Notice";
+/// Key for the layer that stacks the live toasts.
+const KEY_TOASTS: &str = "Toasts";
 
 /// A Root widget that lives at the base of a Canopy app.
 pub struct Root {
-    /// Whether the inspector is visible.
+    /// Whether the inspector shows at start, which [`Self::install`] reads.
+    /// The inspector node's hidden flag holds its visibility after that.
     #[cfg(feature = "devtools")]
-    inspector_active: bool,
+    inspector_at_start: bool,
     /// Token for the open help modal, if any.
     help_token: Option<ModalToken>,
+    /// Token for the open notice log, if any.
+    notices_token: Option<ModalToken>,
 }
 
 impl Default for Root {
@@ -100,8 +111,9 @@ impl Root {
     pub fn new() -> Self {
         Self {
             #[cfg(feature = "devtools")]
-            inspector_active: false,
+            inspector_at_start: false,
             help_token: None,
+            notices_token: None,
         }
     }
 
@@ -111,12 +123,45 @@ impl Root {
             .is_some_and(|token| context.modal_is_open(token))
     }
 
+    /// Return true when the notice log is open.
+    fn notices_is_open(&self, context: &dyn ViewContext) -> bool {
+        self.notices_token
+            .is_some_and(|token| context.modal_is_open(token))
+    }
+
+    /// Return the owner for an overlay modal opened from the current focus.
+    ///
+    /// An overlay can open over another modal. The root owns it unless that
+    /// modal shuts the root out; then the focus inside the modal owns it, and
+    /// closing the modal closes the overlay too.
+    fn overlay_owner(c: &dyn Context, origin_focus: Option<NodeId>) -> NodeId {
+        match origin_focus {
+            Some(focus) if !c.modal_admits(c.node_id()) => focus,
+            _ => c.node_id(),
+        }
+    }
+
     /// Start with the inspector open.
     #[cfg(feature = "devtools")]
     #[must_use]
     pub fn with_inspector(mut self, state: bool) -> Self {
-        self.inspector_active = state;
+        self.inspector_at_start = state;
         self
+    }
+
+    /// Keep the toasts above `floor` while it shows, or at the bottom right
+    /// again with `None`.
+    ///
+    /// An application that keeps a band at the bottom of the window, such as
+    /// a text editor, names it here, and the toasts stack just above it, so
+    /// they never cover what the user types. Any widget may call this: it
+    /// finds the toast layer from the root. Without a `Root`, it does nothing.
+    pub fn set_toast_floor(context: &mut dyn Context, floor: Option<NodeId>) -> Result<()> {
+        let root = context.root_id();
+        match context.child_slot_of(root, KEY_TOASTS) {
+            Some(layer) => context.set_layout_floor(layer, floor),
+            None => Ok(()),
+        }
     }
 
     /// Main pane (app + inspector container) node id.
@@ -154,9 +199,8 @@ impl Root {
             return Ok(());
         }
         #[cfg(feature = "devtools")]
-        if self.inspector_active {
-            self.hide_inspector(c)?;
-            return Ok(());
+        if self.close_inspector(c)? {
+            return self.focus_app_first(c);
         }
         c.exit(0);
         Ok(())
@@ -174,9 +218,22 @@ impl Root {
     /// Hide the inspector.
     #[cfg(feature = "devtools")]
     pub fn hide_inspector(&mut self, c: &mut dyn Context) -> Result<()> {
-        self.inspector_active = false;
+        self.close_inspector(c)?;
+        self.focus_app_first(c)
+    }
+
+    /// Hide the inspector, and return whether it showed.
+    #[cfg(feature = "devtools")]
+    fn close_inspector(&self, c: &mut dyn Context) -> Result<bool> {
         let inspector = self.inspector_id(c)?;
-        c.set_hidden(inspector, true)?;
+        // The node's hidden flag is the inspector's visibility, so hiding it
+        // says whether it showed.
+        Ok(c.set_hidden(inspector, true)?.changed())
+    }
+
+    /// Focus the first node of the app.
+    #[cfg(feature = "devtools")]
+    fn focus_app_first(&self, c: &mut dyn Context) -> Result<()> {
         let app = self.app_id(c)?;
         c.focus_first(FocusScope::Node(app))?;
         Ok(())
@@ -186,7 +243,6 @@ impl Root {
     /// Show the inspector.
     #[cfg(feature = "devtools")]
     pub fn show_inspector(&mut self, c: &mut dyn Context) -> Result<()> {
-        self.inspector_active = true;
         let inspector = self.inspector_id(c)?;
         c.set_hidden(inspector, false)?;
         c.focus_first(FocusScope::Node(inspector))?;
@@ -197,11 +253,10 @@ impl Root {
     /// Toggle inspector visibility.
     #[cfg(feature = "devtools")]
     pub fn toggle_inspector(&mut self, c: &mut dyn Context) -> Result<()> {
-        if self.inspector_active {
-            self.hide_inspector(c)
-        } else {
-            self.show_inspector(c)
+        if self.close_inspector(c)? {
+            return self.focus_app_first(c);
         }
+        self.show_inspector(c)
     }
 
     #[command]
@@ -227,24 +282,21 @@ impl Root {
         let help = self.help_id(c)?;
         let list = Help::binding_list_id(c, help)?;
         let origin_focus = c.focused_node();
-        let snapshot = c.available_bindings(origin_focus)?;
+        // The tree is read before the modal opens: the help modal suspends
+        // menus, so what they offer could no longer be read.
+        let tree = HelpTree::capture(c, origin_focus)?;
+        // Every open starts without a search, as it starts at the top.
+        c.with_widget_mut(help, |help: &mut Help, context| help.close_search(context))?;
         let (previous_snapshot, previous_scroll) =
             c.with_widget_mut(list, |list: &mut BindingList, context| {
-                let previous = list.replace_snapshot(Some(snapshot));
+                let previous = list.replace_tree(Some(tree));
                 let scroll = context.view().scroll;
-                context.scroll(ScrollOp::To(Point { x: 0, y: 0 }));
+                context.scroll(ScrollOp::To(Point::ZERO));
                 Ok((previous, scroll))
             })?;
 
-        // Help is an overlay, so it can open over another modal. The root
-        // owns it unless that modal shuts the root out; then the focus inside
-        // the modal owns it, and closing the modal closes help too.
-        let owner = match origin_focus {
-            Some(focus) if !c.modal_admits(c.node_id()) => focus,
-            _ => c.node_id(),
-        };
         let opened = c.open_modal(ModalOptions {
-            owner,
+            owner: Self::overlay_owner(c, origin_focus),
             modal: help,
             initial_focus: list.into(),
             dim_target: Some(self.main_pane_id(c)?),
@@ -257,11 +309,8 @@ impl Root {
             Ok(token) => self.help_token = Some(token),
             Err(error) => {
                 c.with_widget_mut(list, |list: &mut BindingList, context| {
-                    list.replace_snapshot(previous_snapshot);
-                    context.scroll(ScrollOp::To(Point {
-                        x: previous_scroll.x,
-                        y: previous_scroll.y,
-                    }));
+                    list.replace_tree(previous_snapshot);
+                    context.scroll(ScrollOp::To(previous_scroll));
                     Ok(())
                 })?;
                 return Err(error);
@@ -280,6 +329,16 @@ impl Root {
     }
 
     #[command]
+    /// Clear the help search, or close help when no search is open.
+    pub fn help_escape(&mut self, c: &mut dyn Context) -> Result<()> {
+        let help = self.help_id(c)?;
+        if !c.with_widget_mut(help, |help: &mut Help, context| help.clear_search(context))? {
+            self.hide_help(c)?;
+        }
+        Ok(())
+    }
+
+    #[command]
     /// Toggle help modal visibility.
     pub fn toggle_help(&mut self, c: &mut dyn Context) -> Result<()> {
         if self.help_is_open(c) {
@@ -289,13 +348,74 @@ impl Root {
         }
     }
 
+    #[command]
+    /// Show the notice log: every notice the log keeps, newest first.
+    pub fn show_notices(&mut self, c: &mut dyn Context) -> Result<()> {
+        if self.notices_is_open(c) {
+            return Ok(());
+        }
+        let panel: NodeId = c.get_slot::<NoticeLogSlot>(c.node_id())?.into();
+        let list = NoticeLog::list_id(c, panel)?;
+        let origin_focus = c.focused_node();
+        NoticeLog::sync(c, panel)?;
+        let previous_scroll =
+            c.with_widget_mut(list, |_: &mut notice_log::NoticeList, context| {
+                let scroll = context.view().scroll;
+                context.scroll(ScrollOp::To(Point::ZERO));
+                Ok(scroll)
+            })?;
+        let opened = c.open_modal(ModalOptions {
+            owner: Self::overlay_owner(c, origin_focus),
+            modal: panel,
+            initial_focus: list.into(),
+            dim_target: Some(self.main_pane_id(c)?),
+            bindings: ModalBindings::Framework {
+                groups: &[NOTICE_BINDINGS],
+                intents: &[],
+            },
+        });
+        match opened {
+            Ok(token) => self.notices_token = Some(token),
+            Err(error) => {
+                c.with_widget_mut(list, |_: &mut notice_log::NoticeList, context| {
+                    context.scroll(ScrollOp::To(previous_scroll));
+                    Ok(())
+                })?;
+                return Err(error);
+            }
+        }
+        // The ages advance while the panel shows.
+        c.with_widget_mut(list, |_: &mut notice_log::NoticeList, context| {
+            context.request_poll()
+        })
+    }
+
+    #[command]
+    /// Hide the notice log.
+    pub fn hide_notices(&mut self, c: &mut dyn Context) -> Result<()> {
+        let Some(token) = self.notices_token else {
+            return Ok(());
+        };
+        c.close_modal(token)
+    }
+
+    #[command]
+    /// Toggle the notice log.
+    pub fn toggle_notices(&mut self, c: &mut dyn Context) -> Result<()> {
+        if self.notices_is_open(c) {
+            self.hide_notices(c)
+        } else {
+            self.show_notices(c)
+        }
+    }
+
     /// Install the application, shared help, and enabled developer tools.
     pub fn install<W>(self, canopy: &mut Canopy, app: W) -> Result<TypedId<W>>
     where
         W: Widget + 'static,
     {
         #[cfg(feature = "devtools")]
-        let inspector_active = self.inspector_active;
+        let inspector_at_start = self.inspector_at_start;
         let root_id: NodeId = canopy.replace_root(self)?.into();
         canopy.with_root_context(|context| {
             let app_id = context.create_detached(app)?;
@@ -314,21 +434,24 @@ impl Root {
                 inspector
             };
 
-            // The notice row and mode help overlay the main pane, and the
-            // help modal overlays them all.
-            let notice: NodeId = context.create_detached(NoticeBar)?.into();
+            // The toasts and mode help overlay the main pane, and the help
+            // modal overlays them all. A modal that the application adds as it
+            // mounts comes before them, so the toasts draw over it.
+            let toasts = ToastLayer::install(context)?;
             let mode_help = ModeHelp::install(context)?;
+            let notices = NoticeLog::install(context)?;
             let help = Help::install(context)?;
             context.attach_slot(root_id, KEY_MAIN_PANE, main_pane)?;
-            context.attach_slot(root_id, KEY_NOTICE, notice)?;
+            context.attach_slot(root_id, KEY_TOASTS, toasts)?;
             context.attach_slot(root_id, ModeHelpSlot::KEY, mode_help)?;
+            context.attach_slot(root_id, NoticeLogSlot::KEY, notices)?;
             context.attach_slot(root_id, HelpSlot::KEY, help)?;
-            context.set_hidden(notice, context.notice().is_none())?;
             context.set_hidden(mode_help, true)?;
+            context.set_hidden(notices, true)?;
             context.set_hidden(help, true)?;
 
             #[cfg(feature = "devtools")]
-            context.set_hidden(inspector, !inspector_active)?;
+            context.set_hidden(inspector, !inspector_at_start)?;
             context.set_layout_override(
                 app_node,
                 LayoutOverride::new().flex_horizontal(1).flex_vertical(1),
@@ -340,12 +463,8 @@ impl Root {
 
 impl Widget for Root {
     fn layout(&self) -> Layout {
-        // Stack layout so the help modal overlays the main pane. The filling
-        // children ignore the end alignment, which puts the notice row at the
-        // bottom.
-        Layout::fill()
-            .direction(Direction::Stack)
-            .align_vertical(Align::End)
+        // Stack layout so the help modal overlays the main pane.
+        Layout::fill().direction(Direction::Stack)
     }
 
     fn name(&self) -> NodeName {
@@ -365,52 +484,25 @@ impl Register for Root {
         #[cfg(feature = "devtools")]
         Inspector::register(setup)?;
         Button::register(setup)?;
-        Help::register(setup)?;
+        // A transient mode's menu takes the menu styles.
+        setup.widget_styles(menu::style_rules);
+        setup.add_commands::<Help>()?;
         register_help_bindings(setup)?;
+        register_notice_bindings(setup)?;
         setup.register_mode_hook("root.mode_help", sync_mode_help);
         setup.register_notice_hook("root.notice", sync_notice);
         Ok(())
     }
 }
 
-/// The row at the bottom of the main pane that shows the notice the
-/// application shows, until the next input event.
-///
-/// Root's notice hook hides the row while no notice is shown, so it takes no
-/// clicks then.
-struct NoticeBar;
-
-impl Widget for NoticeBar {
-    fn layout(&self) -> Layout {
-        Layout::fill().fixed_height(1)
-    }
-
-    fn render(&mut self, render: &mut Render, context: &dyn ViewContext) -> Result<()> {
-        let rect = context.view().outer_rect_local();
-        render.fill("root/notice", rect, ' ')?;
-        let message = context
-            .notice()
-            .and_then(|notice| notice.message.lines().next())
-            .unwrap_or_default();
-        render.text(
-            "root/notice",
-            Line::new(rect.tl.x, rect.tl.y, rect.w),
-            &format!(" {message}"),
-        )
-    }
-
-    fn name(&self) -> NodeName {
-        NodeName::convert("notice")
-    }
-}
-
-/// Show the notice row while a notice is shown, and hide it after.
+/// Show the live toasts, and the notice log's notices.
 fn sync_notice(context: &mut dyn Context) -> Result<()> {
-    let Some(row) = context.child_slot_of(context.node_id(), KEY_NOTICE) else {
-        return Ok(());
-    };
-    let hidden = context.notice().is_none();
-    context.set_hidden(row, hidden)?;
+    if let Some(layer) = context.child_slot_of(context.node_id(), KEY_TOASTS) {
+        ToastLayer::sync(context, layer)?;
+    }
+    if let Some(panel) = context.child_slot_of(context.node_id(), NoticeLogSlot::KEY) {
+        NoticeLog::sync(context, panel)?;
+    }
     Ok(())
 }
 
@@ -439,47 +531,135 @@ fn sync_mode_help(context: &mut dyn Context) -> Result<()> {
     Ok(())
 }
 
-/// Register the Root-owned controls admitted by the help modal.
-fn register_help_bindings(setup: &mut Setup) -> Result<()> {
+/// One key a Root-owned panel admits: the key, its description, its action,
+/// and whether help lists it.
+type PanelKey = (&'static str, String, BindingAction, bool);
+
+/// Return the scroll keys of a read-only panel whose rows are `item`s.
+fn panel_scroll_keys(item: &str) -> Result<Vec<PanelKey>> {
     let nav = |intent: NavIntent| IntentName::new(intent.name()).map(BindingAction::Intent);
-    let bindings: [(&str, &str, BindingAction); 13] = [
-        ("Up", "Scroll up", nav(NavIntent::Up)?),
-        ("k", "Scroll up", nav(NavIntent::Up)?),
-        ("Down", "Scroll down", nav(NavIntent::Down)?),
-        ("j", "Scroll down", nav(NavIntent::Down)?),
-        ("PageUp", "Page up", nav(NavIntent::PageUp)?),
-        ("PageDown", "Page down", nav(NavIntent::PageDown)?),
-        ("Space", "Page down", nav(NavIntent::PageDown)?),
-        ("Home", "First binding", nav(NavIntent::First)?),
-        ("g", "First binding", nav(NavIntent::First)?),
-        ("End", "Last binding", nav(NavIntent::Last)?),
-        ("G", "Last binding", nav(NavIntent::Last)?),
+    let key = |key, description: &str, intent| -> Result<PanelKey> {
+        Ok((key, description.to_string(), nav(intent)?, true))
+    };
+    Ok(vec![
+        key("Up", "Scroll up", NavIntent::Up)?,
+        key("k", "Scroll up", NavIntent::Up)?,
+        key("Down", "Scroll down", NavIntent::Down)?,
+        key("j", "Scroll down", NavIntent::Down)?,
+        key("PageUp", "Page up", NavIntent::PageUp)?,
+        key("PageDown", "Page down", NavIntent::PageDown)?,
+        key("Space", "Page down", NavIntent::PageDown)?,
+        key("Home", &format!("First {item}"), NavIntent::First)?,
+        key("g", &format!("First {item}"), NavIntent::First)?,
+        key("End", &format!("Last {item}"), NavIntent::Last)?,
+        key("G", &format!("Last {item}"), NavIntent::Last)?,
+    ])
+}
+
+/// Bind `keys` in `group`, for the panel under `path`.
+fn bind_panel_keys(
+    setup: &mut Setup,
+    group: FrameworkBindingGroup,
+    path: &str,
+    keys: Vec<PanelKey>,
+) -> Result<()> {
+    for (key, description, action, show_in_help) in keys {
+        let mut options = BindingOptions::new(BindingTier::Framework(group), description)
+            .with_path(path.parse()?)
+            .with_phase(BindingPhase::BeforeWidget);
+        if !show_in_help {
+            options = options.hidden();
+        }
+        setup.bind(Key::parse_spec(key)?, options, action)?;
+    }
+    Ok(())
+}
+
+/// Register the Root-owned controls admitted by the help modal.
+///
+/// Esc and `/` act after the widget, so the search field takes them as text
+/// and as its own cancel. While the field has the keyboard, the scroll keys
+/// it does not use scroll the results instead.
+fn register_help_bindings(setup: &mut Setup) -> Result<()> {
+    let mut keys = panel_scroll_keys("binding")?;
+    keys.push((
+        "Ctrl+g",
+        "Close help".into(),
+        BindingAction::Command(Root::call_toggle_help()),
+        false,
+    ));
+    bind_panel_keys(setup, HELP_BINDINGS, "/root/help/**/", keys)?;
+    let after = [
         (
             "Esc",
-            "Close help",
-            BindingAction::Command(Root::call_hide_help()),
+            "Clear the search, or close help",
+            BindingAction::Command(Root::call_help_escape()),
         ),
         (
-            "Ctrl+g",
-            "Close help",
-            BindingAction::Command(Root::call_toggle_help()),
+            "/",
+            "Search key bindings",
+            BindingAction::Command(Help::call_start_search()),
         ),
     ];
-    for (key, description, action) in bindings {
-        setup.bind(
-            Key::parse_spec(key)?,
-            BindingOptions {
-                show_in_help: key != "Ctrl+g",
-                path: Some("/root/help/**/".parse()?),
-                tier: BindingTier::Framework(HELP_BINDINGS),
-                description: description.to_string(),
-                source: None,
-                phase: Some(BindingPhase::BeforeWidget),
-            },
+    for (key, description, action) in after {
+        bind_help_key(
+            setup,
+            key,
+            "/root/help/**/",
+            description,
             action,
+            BindingPhase::AfterWidget,
+        )?;
+    }
+    let field = format!("/root/help/**/{}/**/", help::SEARCH_NAME);
+    let scroll = [
+        ("Up", "Scroll up", Help::call_scroll_results(-1)),
+        ("Down", "Scroll down", Help::call_scroll_results(1)),
+        ("PageUp", "Page up", Help::call_page_results(-1)),
+        ("PageDown", "Page down", Help::call_page_results(1)),
+    ];
+    for (key, description, call) in scroll {
+        bind_help_key(
+            setup,
+            key,
+            &field,
+            description,
+            BindingAction::Command(call),
+            BindingPhase::BeforeWidget,
         )?;
     }
     Ok(())
+}
+
+/// Bind one key of the help modal's group under `path`.
+fn bind_help_key(
+    setup: &mut Setup,
+    key: &str,
+    path: &str,
+    description: &str,
+    action: BindingAction,
+    phase: BindingPhase,
+) -> Result<()> {
+    setup.bind(
+        Key::parse_spec(key)?,
+        BindingOptions::new(BindingTier::Framework(HELP_BINDINGS), description)
+            .with_path(path.parse()?)
+            .with_phase(phase),
+        action,
+    )?;
+    Ok(())
+}
+
+/// Register the Root-owned controls admitted by the notice log.
+fn register_notice_bindings(setup: &mut Setup) -> Result<()> {
+    let mut keys = panel_scroll_keys("notice")?;
+    keys.push((
+        "Esc",
+        "Close the notice log".into(),
+        BindingAction::Command(Root::call_hide_notices()),
+        true,
+    ));
+    bind_panel_keys(setup, NOTICE_BINDINGS, "/root/notice_log/**/", keys)
 }
 
 #[cfg(test)]
@@ -488,10 +668,10 @@ mod tests {
 
     use canopy::{
         CanopyBuilder, Context, EventOutcome, NodeName, ViewContext, Widget,
-        commands::{CommandNode, CommandSpec},
+        commands::{CommandNode, CommandSpec, CommandStatus},
         error::Result,
-        geom::{Line, Point, PointI32, Size},
-        input::{BindingSnapshot, BindingTier, Event, key, mouse},
+        geom::{Line, Point, Size},
+        input::{BindingSnapshot, BindingTier, Event},
         layout::Layout,
         render::{Cell, NopBackend, Render},
         testing::harness::Harness,
@@ -572,7 +752,7 @@ mod tests {
         /// Fail with an application error.
         #[command]
         fn fail(&self) -> Result<()> {
-            Err(Error::App("disk full".into()))
+            Err(Error::app("disk full"))
         }
     }
 
@@ -582,61 +762,118 @@ mod tests {
         }
     }
 
+    /// App with one command that is always disabled and one that is not.
+    struct GatedApp;
+
+    #[derive_commands]
+    impl GatedApp {
+        /// Never runs.
+        #[command(enabled = "never")]
+        fn gated(&self) -> Result<()> {
+            Ok(())
+        }
+
+        /// Always runs.
+        #[command]
+        fn free(&self) -> Result<()> {
+            Ok(())
+        }
+
+        /// Disable a command.
+        fn never(&self, _ctx: &dyn ViewContext) -> Result<CommandStatus> {
+            Ok(CommandStatus::Disabled("never".into()))
+        }
+    }
+
+    impl Widget for GatedApp {
+        fn name(&self) -> NodeName {
+            NodeName::convert("gated_app")
+        }
+    }
+
     #[test]
-    fn root_shows_the_newest_notice_until_the_next_input() -> Result<()> {
+    fn a_menu_leaves_out_keys_whose_commands_are_disabled() -> Result<()> {
+        let mut canopy = CanopyBuilder::new()
+            .configure(|setup| {
+                Root::register(setup)?;
+                setup.add_commands::<GatedApp>()
+            })
+            .build()?;
+        Root::new().install(&mut canopy, GatedApp)?;
+        let mut harness = Harness::from_canopy(canopy, Size::new(60, 14))?;
+        harness.script(
+            r#"
+            canopy.bind("m", { description = "Menu" }, canopy.menu("things"))
+            canopy.keymap({
+                mode = "things",
+                { key = "g", description = "Gated thing", action = command.gated_app.gated() },
+                { key = "f", description = "Free thing", action = command.gated_app.free() },
+            })
+            "#,
+        )?;
+        harness.render()?;
+        harness.key('m')?;
+        let screen = harness.tbuf().lines().join("\n");
+        assert!(screen.contains("Free thing"), "{screen}");
+        assert!(!screen.contains("Gated thing"), "{screen}");
+        Ok(())
+    }
+
+    #[test]
+    fn root_shows_a_failure_as_an_error_toast() -> Result<()> {
         let mut canopy = CanopyBuilder::new()
             .configure(|setup| {
                 Root::register(setup)?;
                 setup.add_commands::<FailingApp>()
             })
             .build()?;
-        let app: NodeId = Root::new().install(&mut canopy, FailingApp)?.into();
+        Root::new().install(&mut canopy, FailingApp)?;
         let mut harness = Harness::from_canopy(canopy, Size::new(30, 4))?;
         harness
             .script(r#"canopy.bind("x", { description = "Fail" }, command.failing_app.fail())"#)?;
         harness.render()?;
-        assert!(!harness.tbuf().lines()[3].contains("disk full"));
+        assert!(!harness.tbuf().contains_text("disk full"));
 
         harness.key('x')?;
         let lines = harness.tbuf().lines();
-        assert!(
-            lines[3].contains("disk full"),
-            "the bottom row shows the notice: {lines:?}"
-        );
-        let expected = harness
-            .canopy
-            .style()
-            .resolve("root/notice")
-            .resolve_solid()
-            .expect("the notice style is solid");
-        let cell = harness
-            .buf()
-            .get(Point { x: 1, y: 3 })
-            .expect("notice cell");
-        assert_eq!(cell.style.fg, expected.fg);
-        assert_eq!(cell.style.bg, expected.bg);
-
-        // A click on the row dismisses the notice before hit testing, so the
-        // application under it takes the click.
-        harness.mouse(mouse::MouseEvent {
-            action: mouse::Action::Down,
-            button: mouse::Button::Left,
-            modifiers: key::Empty,
-            location: PointI32 { x: 1, y: 3 },
-        })?;
-        assert_eq!(
+        // The card rests above the bottom row, so the app's footer shows.
+        let row = lines
+            .iter()
+            .position(|line| line.contains("disk full"))
+            .expect("the failure shows as a toast");
+        assert_eq!(row, 2, "the toast rests above the bottom row: {lines:?}");
+        let resolve = |name: &str| {
             harness
                 .canopy
-                .route_trace()
-                .first()
-                .and_then(|entry| entry.node),
-            Some(app)
+                .style()
+                .resolve(name)
+                .resolve_solid()
+                .expect("the toast style is solid")
+        };
+        let text = resolve("root/toast/error");
+        let edge = resolve("root/toast/error/edge");
+        let column =
+            u32::try_from(lines[row].find("disk full").expect("the message")).expect("a column");
+        let cell = harness
+            .buf()
+            .get(Point { x: column, y: 2 })
+            .expect("a message cell");
+        assert_eq!(cell.style.fg, text.fg);
+        let edge_cell = harness
+            .buf()
+            .get(Point {
+                x: column - 2,
+                y: 2,
+            })
+            .expect("the edge cell");
+        assert_eq!(
+            edge_cell.style.bg, edge.bg,
+            "the edge takes the error colour"
         );
-        let lines = harness.tbuf().lines();
-        assert!(
-            !lines[3].contains("disk full"),
-            "the next input dismisses the notice: {lines:?}"
-        );
+
+        // Input leaves the toast to its time.
+        harness.key('z')?;
+        assert!(harness.tbuf().contains_text("disk full"));
         assert_eq!(harness.canopy.notices().len(), 1, "the record stays");
         Ok(())
     }
@@ -739,6 +976,36 @@ mod tests {
             lines[7].contains('\u{2570}'),
             "inspector frame bottom corner missing: {lines:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "devtools")]
+    fn regression_the_inspector_toggles_from_its_shown_state() -> Result<()> {
+        let mut canopy = CanopyBuilder::new().configure(Root::register).build()?;
+        Root::new().with_inspector(true).install(&mut canopy, App)?;
+        let mut harness = Harness::from_canopy(canopy, Size::new(40, 8))?;
+        harness.render()?;
+        let framed = |harness: &Harness| harness.tbuf().lines()[0].contains('\u{256d}');
+        assert!(framed(&harness), "with_inspector(true) opens it at start");
+
+        // Something other than the root hides the inspector node.
+        harness.with_root_widget_context(|root: &mut Root, ctx| {
+            let inspector = root.inspector_id(ctx)?;
+            ctx.set_hidden(inspector, true)?;
+            Ok(())
+        })?;
+        harness.render()?;
+        assert!(!framed(&harness));
+        harness.with_root_widget_context(|root: &mut Root, ctx| root.toggle_inspector(ctx))?;
+        harness.render()?;
+        assert!(
+            framed(&harness),
+            "a toggle of the hidden inspector shows it"
+        );
+        harness.with_root_widget_context(|root: &mut Root, ctx| root.toggle_inspector(ctx))?;
+        harness.render()?;
+        assert!(!framed(&harness), "a second toggle hides it");
         Ok(())
     }
 
@@ -1142,7 +1409,7 @@ mod tests {
             canopy.assert(screen:find("Default key") == nil, "the panel should omit other keys")
             -- The panel sits in the middle of the 60 by 14 screen, as every
             -- other modal panel does.
-            local panel = assert(canopy.node_info(assert(canopy.find_node("**/mode_bindings"))).rect)
+            local panel = assert(canopy.node_info(assert(canopy.find_node("**/mode_help/**/menu_list"))).rect)
             local middle_x = panel.x + panel.w / 2
             local middle_y = panel.y + panel.h / 2
             canopy.assert(math.abs(middle_x - 30) <= 1, "the panel should centre across: " .. middle_x)
@@ -1163,6 +1430,134 @@ mod tests {
                 canopy.screen_text():find("Equal widths") == nil,
                 "contextual help should not show the panel"
             )
+            canopy.send_key("ctrl-g")
+            "#,
+        )
+    }
+
+    #[test]
+    fn a_transient_mode_with_more_keys_than_rows_scrolls() -> Result<()> {
+        let (mut canopy, _backend, _left, _right) = setup_root_tree()?;
+        run_script(
+            &mut canopy,
+            r#"
+            canopy.bind("p", { description = "Pane keys" }, canopy.menu("panes"))
+            local keys: any = { mode = "panes" }
+            for key in ("abcdefghijklmnop"):gmatch(".") do
+                table.insert(keys, { key = key, description = "Action " .. key, action = function() end })
+            end
+            canopy.keymap(keys)
+
+            local function wheel_down()
+                local panel = assert(canopy.node_info(assert(canopy.find_node("**/mode_help/**/menu_list"))).rect)
+                for _ = 1, 10 do
+                    canopy.send_scroll("down", panel.x + 2, panel.y + 2)
+                end
+                canopy.prepare()
+            end
+
+            canopy.send_key("p")
+            canopy.prepare()
+            canopy.assert(canopy.screen_text():find("Action a") ~= nil, "the panel opens at its top")
+            canopy.assert(canopy.screen_text():find("Action p") == nil, "the last key is past the view")
+            wheel_down()
+            canopy.assert(canopy.mode() == "panes", "the wheel leaves the mode waiting")
+            canopy.assert(canopy.screen_text():find("Action p") ~= nil, "the wheel scrolls to the last key")
+            canopy.assert(canopy.screen_text():find("Action a") == nil, "the first key scrolls away")
+
+            canopy.send_key("x")
+            canopy.prepare()
+            canopy.assert(canopy.mode() == "", "any other key ends the mode")
+            canopy.send_key("p")
+            canopy.prepare()
+            canopy.assert(canopy.screen_text():find("Action a") ~= nil, "the panel opens again at its top")
+            canopy.send_key("x")
+            "#,
+        )
+    }
+
+    #[test]
+    fn help_search_finds_keys_inside_menus_and_names_their_chains() -> Result<()> {
+        let (mut canopy, _backend, _left, _right) = setup_root_tree()?;
+        install_help_trigger(&mut canopy)?;
+        run_script(
+            &mut canopy,
+            r#"
+            canopy.bind("o", { description = "Options" }, canopy.menu("options"))
+            canopy.bind("x", {
+                path = "/root/**/",
+                tier = "global",
+                description = "Global x",
+            }, function() end)
+            canopy.keymap({
+                mode = "options",
+                { key = "s", description = "sort", action = canopy.menu("sort") },
+                { key = "h", description = "hidden files", action = function() end },
+                { key = "x", description = "shadowed key", action = function() end },
+            })
+            canopy.keymap({
+                mode = "sort",
+                { key = "n", description = "by name", action = function() end },
+            })
+            canopy.assert(#canopy.menu_bindings("options") == 2, "the global key wins x")
+            canopy.assert(canopy.menu_bindings("options")[2].menu == "sort", "a menu names its mode")
+
+            local origin = canopy.focused()
+            canopy.send_key("ctrl-g")
+            canopy.send_key("/")
+            canopy.assert(
+                canopy.node_info(assert(canopy.focused())).name == "input",
+                "slash gives the search field the keyboard"
+            )
+            canopy.send_key("n")
+            canopy.send_key("a")
+            canopy.send_key("m")
+            canopy.prepare()
+            local screen = canopy.screen_text()
+            canopy.assert(screen:find("o s n", 1, true) ~= nil, "a result names its chain")
+            canopy.assert(
+                screen:find("Options › sort › by name", 1, true) ~= nil,
+                "a result names the menus on its way"
+            )
+            canopy.assert(screen:find("1 match", 1, true) ~= nil, "the bar counts the matches")
+
+            canopy.send_key("Backspace")
+            canopy.send_key("Backspace")
+            canopy.send_key("Backspace")
+            canopy.send_key("s")
+            canopy.send_key("h")
+            canopy.prepare()
+            canopy.assert(
+                canopy.screen_text():find("shadowed", 1, true) == nil,
+                "a key the global binding takes is not in the menu"
+            )
+
+            canopy.send_key("Enter")
+            canopy.assert(
+                canopy.node_info(assert(canopy.focused())).name == "binding_list",
+                "enter gives the list the keyboard and keeps the query"
+            )
+            canopy.prepare()
+            canopy.assert(canopy.screen_text():find("o h", 1, true) ~= nil, "the results stay")
+
+            canopy.send_key("Esc")
+            canopy.prepare()
+            canopy.assert(
+                canopy.available_bindings().framework_group == "root.help",
+                "the first escape clears the search"
+            )
+            canopy.assert(canopy.screen_text():find("Options...", 1, true) ~= nil, "the list returns")
+            canopy.send_key("Esc")
+            canopy.assert(canopy.available_bindings().framework_group == nil, "the next escape closes help")
+            canopy.assert(canopy.focused() == origin, "closing help restores focus")
+
+            canopy.send_key("ctrl-g")
+            canopy.send_key("/")
+            canopy.send_key("q")
+            canopy.send_key("ctrl-g")
+            canopy.send_key("ctrl-g")
+            canopy.prepare()
+            canopy.assert(canopy.screen_text():find(" / ", 1, true) == nil, "help opens without a search")
             canopy.send_key("ctrl-g")
             "#,
         )

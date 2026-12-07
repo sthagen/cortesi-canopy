@@ -7,7 +7,7 @@ use crate::{
     commands,
     core::{cursor::CursorLooks, inputmap},
     error::{Error, Result},
-    render::RenderLimits,
+    render::{Glyphs, RenderLimits},
     script::Fixture,
     style::{StyleRules, themes::Palette},
 };
@@ -129,13 +129,14 @@ impl Setup {
         self.canopy.binding_hooks.insert(name, hook);
     }
 
-    /// Register a hook that runs against the root context whenever the shown
-    /// notice changes: after a notice is recorded, before the next frame, and
-    /// when input dismisses it, before that input routes.
+    /// Register a hook that runs against the root context before the next
+    /// frame whenever the notice log changes: after a notice is recorded, and
+    /// when a toast ends early. A toast that ends on its time changes nothing
+    /// here; its widget polls the clock.
     ///
-    /// A hook reads the shown notice with
-    /// [`ViewContext::notice`](crate::ViewContext::notice). Registering a name
-    /// again replaces its hook. Hooks run in name order.
+    /// A hook reads the notices with
+    /// [`ViewContext::notice_log`](crate::ViewContext::notice_log). Registering
+    /// a name again replaces its hook. Hooks run in name order.
     pub fn register_notice_hook(&mut self, name: &'static str, hook: Hook) {
         self.canopy.notice_hooks.insert(name, hook);
     }
@@ -197,6 +198,11 @@ impl Setup {
     /// Replace the motion settings.
     pub fn set_motion(&mut self, settings: MotionSettings) {
         self.canopy.set_motion(settings);
+    }
+
+    /// Set the block mosaic characters that the terminal draws well.
+    pub fn set_glyphs(&mut self, glyphs: Glyphs) {
+        self.canopy.set_glyphs(glyphs);
     }
 
     /// Add style rules derived from the active palette.

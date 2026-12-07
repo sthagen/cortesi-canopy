@@ -1,12 +1,88 @@
 use std::{borrow::Cow, iter::repeat_n};
 
+use textwrap::{WordSeparator, WordSplitter, WrapAlgorithm, core::Word, word_splitters};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+/// Return whether `s` is printable ASCII, which is one grapheme and one
+/// column per byte. The check is a byte scan, so the common case avoids
+/// grapheme segmentation.
+#[inline]
+pub fn printable_ascii(s: &str) -> bool {
+    s.bytes()
+        .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+}
+
+/// Return whether a grapheme boundary falls between bytes `a` and `b`
+/// whatever surrounds them: both are ASCII, and they are not CR LF.
+fn ascii_boundary(a: u8, b: u8) -> bool {
+    a.is_ascii() && b.is_ascii() && !(a == b'\r' && b == b'\n')
+}
+
+/// The extended grapheme clusters of a string, from [`graphemes`].
+///
+/// An ASCII byte before another ASCII byte is a cluster of its own, so only
+/// the stretches around other characters go through Unicode segmentation.
+pub struct Graphemes<'a> {
+    /// Text after the current stretch.
+    rest: &'a str,
+    /// Clusters of the current stretch, which ends at a boundary.
+    stretch: unicode_segmentation::Graphemes<'a>,
+}
+
+impl<'a> Iterator for Graphemes<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a str> {
+        if let Some(grapheme) = self.stretch.next() {
+            return Some(grapheme);
+        }
+        let bytes = self.rest.as_bytes();
+        let first = *bytes.first()?;
+        let end = if bytes.get(1).is_none_or(|&next| ascii_boundary(first, next)) {
+            1
+        } else {
+            (2..bytes.len())
+                .find(|&at| ascii_boundary(bytes[at - 1], bytes[at]))
+                .unwrap_or(bytes.len())
+        };
+        let (head, tail) = self.rest.split_at(end);
+        self.rest = tail;
+        if end == 1 {
+            return Some(head);
+        }
+        self.stretch = head.graphemes(true);
+        self.stretch.next()
+    }
+}
+
+/// Split `s` into extended grapheme clusters, as
+/// `UnicodeSegmentation::graphemes(s, true)` does, but faster for text that
+/// is mostly ASCII.
+pub fn graphemes(s: &str) -> Graphemes<'_> {
+    Graphemes {
+        rest: s,
+        stretch: "".graphemes(true),
+    }
+}
+
+/// Split `s` into extended grapheme clusters with their byte offsets, as
+/// `UnicodeSegmentation::grapheme_indices(s, true)` does, but faster for
+/// text that is mostly ASCII.
+pub fn grapheme_indices(s: &str) -> impl Iterator<Item = (usize, &str)> {
+    graphemes(s).map(move |grapheme| (grapheme.as_ptr() as usize - s.as_ptr() as usize, grapheme))
+}
 
 /// Slice a string by display columns, returning the substring and its width.
 pub fn slice_by_columns(s: &str, start: usize, max: usize) -> (&str, usize) {
     if max == 0 || s.is_empty() {
         return ("", 0);
+    }
+    if printable_ascii(s) {
+        let start = start.min(s.len());
+        let end = start.saturating_add(max).min(s.len());
+        return (&s[start..end], end - start);
     }
 
     let mut col = 0usize;
@@ -15,7 +91,7 @@ pub fn slice_by_columns(s: &str, start: usize, max: usize) -> (&str, usize) {
     let mut start_byte = 0usize;
     let mut end_byte = 0usize;
 
-    for (idx, grapheme) in s.grapheme_indices(true) {
+    for (idx, grapheme) in grapheme_indices(s) {
         let g_width = grapheme_width(grapheme);
 
         if !started {
@@ -51,12 +127,19 @@ pub fn slice_by_columns(s: &str, start: usize, max: usize) -> (&str, usize) {
 
 /// Return the display width of a grapheme cluster, capped at terminal cell
 /// widths.
+#[inline]
 pub fn grapheme_width(grapheme: &str) -> usize {
     if let [byte] = grapheme.as_bytes()
         && (byte.is_ascii_graphic() || *byte == b' ')
     {
         return 1;
     }
+    unicode_grapheme_width(grapheme)
+}
+
+/// Return the display width of a grapheme that is not one printable ASCII
+/// character.
+fn unicode_grapheme_width(grapheme: &str) -> usize {
     if grapheme.is_empty() {
         return 0;
     }
@@ -91,12 +174,7 @@ pub fn expand_tabs(s: &str, tab_stop: usize) -> Cow<'_, str> {
 /// Compute the width of the next tab from the provided column.
 pub fn tab_width(column: usize, tab_stop: usize) -> usize {
     let tab_stop = tab_stop.max(1);
-    let offset = column % tab_stop;
-    if offset == 0 {
-        tab_stop
-    } else {
-        tab_stop - offset
-    }
+    tab_stop - column % tab_stop
 }
 
 /// Return the terminal cells `s` occupies, saturating at `u32::MAX`.
@@ -118,16 +196,11 @@ pub fn cell_width(grapheme: &str, column: usize, tab_stop: usize) -> usize {
 }
 
 /// Return the terminal cells `s` occupies.
-///
-/// Printable ASCII is one column per byte, and the check for it costs a byte
-/// scan, so the common case avoids grapheme segmentation.
 fn cells(s: &str) -> usize {
-    if s.bytes()
-        .all(|byte| byte.is_ascii_graphic() || byte == b' ')
-    {
+    if printable_ascii(s) {
         return s.len();
     }
-    s.graphemes(true).map(grapheme_width).sum()
+    graphemes(s).map(grapheme_width).sum()
 }
 
 /// Which end of a string a truncation drops when it does not fit.
@@ -198,24 +271,201 @@ pub fn truncate_start(s: &str, budget: usize) -> Cow<'_, str> {
     }
 }
 
+/// Return the kept head and the marker that shorten `s` to `budget` display
+/// columns by dropping its tail.
+///
+/// The head borrows from `s`, so a caller can tell where it ends, as a row
+/// painted in styled runs needs. Text that fits keeps no marker. A budget of
+/// one or two columns holds the marker alone, as [`split_start`] describes.
+#[must_use]
+pub fn split_end(s: &str, budget: usize) -> (&str, &'static str) {
+    let width = cells(s);
+    if width <= budget {
+        return (s, "");
+    }
+    let marker = match budget {
+        0 => return (&s[..0], ""),
+        1 | 2 => return (&s[..0], ELLIPSIS),
+        _ => END_MARKER,
+    };
+    let head = budget - cells(marker);
+    (slice_by_columns(s, 0, head).0, marker)
+}
+
 /// Shorten `s` to `budget` display columns, marking a dropped tail.
 ///
 /// Text that already fits is returned as it is. This is the ordinary
 /// direction, for text whose opening identifies it. A blank cell separates
 /// the marker from the kept head, as [`split_start`] describes.
 pub fn truncate_end(s: &str, budget: usize) -> Cow<'_, str> {
-    let width = cells(s);
-    if width <= budget {
-        return Cow::Borrowed(s);
+    match split_end(s, budget) {
+        (kept, "") => Cow::Borrowed(kept),
+        (kept, marker) => Cow::Owned(format!("{kept}{marker}")),
     }
-    let marker = match budget {
-        0 => return Cow::Borrowed(""),
-        1 | 2 => return Cow::Borrowed(ELLIPSIS),
-        _ => END_MARKER,
+}
+
+/// How [`wrap_with`] breaks text into lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrapOptions {
+    /// Break a word at its hyphens, as `textwrap` does by default.
+    pub break_hyphens: bool,
+    /// Wrap each line of the text as its own paragraph, so a line break
+    /// always starts a new line, and a blank line gives an empty line.
+    pub paragraphs: bool,
+    /// At most this many lines. The last line of a text that does not fit
+    /// ends with ` …`.
+    pub max_lines: Option<usize>,
+}
+
+impl WrapOptions {
+    /// Paragraphs, no hyphen breaks, and no line limit: the form of prose in
+    /// a view.
+    pub const PROSE: Self = Self {
+        break_hyphens: false,
+        paragraphs: true,
+        max_lines: None,
     };
-    let head = budget - cells(marker);
-    let (kept, _) = slice_by_columns(s, 0, head);
-    Cow::Owned(format!("{kept}{marker}"))
+
+    /// Hyphen breaks, no paragraphs, and no line limit: the defaults of
+    /// `textwrap`.
+    pub const PLAIN: Self = Self {
+        break_hyphens: true,
+        paragraphs: false,
+        max_lines: None,
+    };
+}
+
+/// Wrap `s` at word boundaries to lines of at most `width` columns, as
+/// `options` says.
+///
+/// A `width` of zero counts as one. A word wider than `width` breaks across
+/// lines, between graphemes. Widths are those of [`width`], so a grapheme
+/// cluster such as an emoji sequence counts as rendering shows it. An empty
+/// text gives one empty line, and a trailing line break adds no line. The
+/// function does not expand tabs.
+#[must_use]
+pub fn wrap_with(s: &str, width: u32, options: WrapOptions) -> Vec<String> {
+    let width = usize::try_from(width.max(1)).unwrap_or(usize::MAX);
+    let splitter = if options.break_hyphens {
+        WordSplitter::HyphenSplitter
+    } else {
+        WordSplitter::NoHyphenation
+    };
+    let wrap = |text: &str| -> Vec<String> {
+        let mut lines = Vec::new();
+        for line in text.split('\n') {
+            wrap_line(line, width, &splitter, &mut lines);
+        }
+        lines
+    };
+    let mut lines: Vec<String> = if options.paragraphs {
+        s.lines()
+            .flat_map(|line| -> Vec<String> {
+                if line.trim().is_empty() {
+                    vec![String::new()]
+                } else {
+                    wrap(line)
+                }
+            })
+            .collect()
+    } else {
+        // Splitting at line breaks reads a trailing break as the start of an
+        // empty line.
+        wrap(s.strip_suffix('\n').unwrap_or(s))
+    };
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    if let Some(max) = options.max_lines
+        && lines.len() > max
+    {
+        lines.truncate(max);
+        if let Some(last) = lines.last_mut() {
+            *last = mark_cut(last, width);
+        }
+    }
+    lines
+}
+
+/// Wrap one line without breaks to lines of at most `width` columns, and
+/// push them to `out`.
+///
+/// `textwrap` finds the words, splits them at hyphens, and fits them to lines
+/// as `textwrap::wrap` does, but it measures and breaks a word by `char`.
+/// Each word here takes its width from [`width`], and a word wider than a
+/// line breaks between graphemes.
+fn wrap_line(line: &str, width: usize, splitter: &WordSplitter, out: &mut Vec<String>) {
+    // A line of fewer bytes than columns fits.
+    if line.len() < width {
+        out.push(line.trim_end_matches(' ').to_owned());
+        return;
+    }
+    let found = WordSeparator::new().find_words(line);
+    let mut words = Vec::new();
+    for word in word_splitters::split_words(found, splitter) {
+        break_word(word, width, &mut words);
+    }
+    let mut at = 0;
+    for fitted in WrapAlgorithm::new().wrap(&words, &[width]) {
+        let Some(last) = fitted.last() else {
+            out.push(String::new());
+            continue;
+        };
+        // The words lie end to end in `line`.
+        let len: usize = fitted
+            .iter()
+            .map(|word| word.word.len() + word.whitespace.len())
+            .sum();
+        let mut text = line[at..at + len - last.whitespace.len()].to_owned();
+        text.push_str(last.penalty);
+        out.push(text);
+        at += len;
+    }
+}
+
+/// Push `word` to `words` with its width in cells, broken between graphemes
+/// into pieces of at most `width` columns when it is wider. The last piece
+/// keeps the word's whitespace and penalty.
+fn break_word<'a>(word: Word<'a>, width: usize, words: &mut Vec<Word<'a>>) {
+    let piece = |text: &'a str, cells| Word {
+        word: text,
+        whitespace: "",
+        penalty: "",
+        width: cells,
+    };
+    let mut start = 0;
+    let mut used = 0;
+    for (at, grapheme) in grapheme_indices(word.word) {
+        let cells = grapheme_width(grapheme);
+        if used > 0 && used + cells > width {
+            words.push(piece(&word.word[start..at], used));
+            start = at;
+            used = 0;
+        }
+        used += cells;
+    }
+    words.push(Word {
+        whitespace: word.whitespace,
+        penalty: word.penalty,
+        ..piece(&word.word[start..], used)
+    });
+}
+
+/// Wrap `s` with [`WrapOptions::PROSE`].
+#[must_use]
+pub fn wrap(s: &str, width: u32) -> Vec<String> {
+    wrap_with(s, width, WrapOptions::PROSE)
+}
+
+/// End `line` with ` …` within `width` columns. A line too narrow for the
+/// mark shows as much of `…` as fits.
+fn mark_cut(line: &str, width: usize) -> String {
+    let mark = cells(END_MARKER);
+    if width < mark {
+        return ELLIPSIS.to_owned();
+    }
+    let (head, _) = slice_by_columns(line, 0, width - mark);
+    format!("{head}{END_MARKER}")
 }
 
 #[cfg(test)]
@@ -233,6 +483,39 @@ mod tests {
         }
         for text in ["", "ab", "界", "e\u{301}", "\u{301}", "👩‍💻", "\r\n"] {
             assert_eq!(grapheme_width(text), UnicodeWidthStr::width(text).min(2));
+        }
+    }
+
+    #[test]
+    fn graphemes_split_as_unicode_segmentation_does() {
+        let pieces = [
+            "a",
+            " ",
+            "\r",
+            "\n",
+            "\t",
+            "e\u{301}",
+            "\u{301}",
+            "界",
+            "👩\u{200d}💻",
+            "🇦🇺",
+            "🇳🇿",
+            "\u{600}",
+            "\u{1100}\u{1161}",
+            "\u{200d}",
+            "#\u{fe0f}\u{20e3}",
+            "\u{903}",
+        ];
+        // Every string of up to three pieces, so each pair meets at each side.
+        for a in pieces {
+            for b in pieces {
+                for c in pieces {
+                    let text = format!("x{a}{b}{c}y{a}");
+                    let fast: Vec<_> = graphemes(&text).collect();
+                    let slow: Vec<_> = text.graphemes(true).collect();
+                    assert_eq!(fast, slow, "{text:?}");
+                }
+            }
         }
     }
 
@@ -351,5 +634,97 @@ mod tests {
         // and a result narrower than its budget is what the budget promises.
         assert_eq!(truncate_start("a界b界c", 4), "… c");
         assert_eq!(truncate_end("a界b界c", 4), "a …");
+    }
+
+    #[test]
+    fn prose_wraps_at_words_and_keeps_its_paragraphs() {
+        assert_eq!(
+            wrap("the store needs a reset\n\nreset it", 12),
+            ["the store", "needs a", "reset", "", "reset it"]
+        );
+        // A path breaks after a slash, and a word wider than the width
+        // breaks inside the word.
+        assert_eq!(wrap("/a/very/long/path", 8), ["/a/very/", "long/", "path"]);
+        assert_eq!(wrap("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+        // A hyphen is no break point unless the word is too wide.
+        assert_eq!(
+            wrap("verber-store.v31 is old", 18),
+            ["verber-store.v31", "is old"]
+        );
+        assert_eq!(wrap("", 10), [""]);
+    }
+
+    #[test]
+    fn a_line_limit_ends_a_cut_text_with_a_mark() {
+        let limit = |max| WrapOptions {
+            max_lines: Some(max),
+            ..WrapOptions::PROSE
+        };
+        assert_eq!(wrap_with("short", 10, limit(3)), ["short"]);
+        assert_eq!(
+            wrap_with("one two three four", 9, limit(3)),
+            ["one two", "three", "four"]
+        );
+        assert_eq!(
+            wrap_with("one two three four five six", 9, limit(2)),
+            ["one two", "three …"]
+        );
+        assert_eq!(
+            wrap_with("abcdefghijkl", 5, limit(3)),
+            ["abcde", "fghij", "kl"]
+        );
+        assert_eq!(wrap_with("", 5, limit(3)), [""]);
+        assert_eq!(wrap_with("one two", 5, limit(0)), [] as [String; 0]);
+        // A full last line gives up its tail to the mark.
+        assert_eq!(wrap_with("abcdefghij", 5, limit(1)), ["abc …"]);
+        // A line too narrow for the mark shows the ellipsis alone.
+        assert_eq!(wrap_with("abc", 1, limit(1)), ["…"]);
+    }
+
+    #[test]
+    fn edge_widths_and_line_breaks() {
+        assert_eq!(wrap("ab", 0), ["a", "b"], "a zero width counts as one");
+        assert_eq!(wrap("one\n", 10), ["one"], "a trailing break adds no line");
+        assert_eq!(wrap("one\n\n", 10), ["one", ""]);
+        assert_eq!(wrap("one\n  \ntwo", 10), ["one", "", "two"]);
+        let text = WrapOptions::PLAIN;
+        assert_eq!(wrap_with("one\n", 10, text), ["one"]);
+        assert_eq!(wrap_with("one\n\n", 10, text), ["one", ""]);
+        assert_eq!(wrap_with("", 10, text), [""]);
+        assert_eq!(wrap_with("well-known", 6, text), ["well-", "known"]);
+    }
+
+    #[test]
+    fn wide_characters_wrap_by_cells() {
+        assert_eq!(wrap("日本語 です", 6), ["日本語", "です"]);
+        assert_eq!(wrap("日本語", 4), ["日本", "語"]);
+        let limit = WrapOptions {
+            max_lines: Some(1),
+            ..WrapOptions::PROSE
+        };
+        assert_eq!(wrap_with("日本語 です", 6, limit), ["日本 …"]);
+    }
+
+    #[test]
+    fn a_character_wider_than_the_line_takes_a_line_of_its_own() {
+        assert_eq!(wrap("中文", 1), ["中", "文"]);
+        assert_eq!(wrap("a 中b", 2), ["a", "中", "b"]);
+    }
+
+    #[test]
+    fn a_grapheme_cluster_wraps_whole_at_its_rendered_width() {
+        let coder = "\u{1f469}\u{200d}\u{1f4bb}";
+        assert_eq!(
+            wrap(&format!("a{coder}b"), 3),
+            [format!("a{coder}"), "b".into()]
+        );
+        assert_eq!(
+            wrap(&format!("{coder} {coder}"), 5),
+            [format!("{coder} {coder}")]
+        );
+        assert_eq!(
+            wrap("e\u{301}e\u{301}e\u{301}", 2),
+            ["e\u{301}e\u{301}", "e\u{301}"]
+        );
     }
 }

@@ -3,11 +3,12 @@
 use std::{fmt, result::Result as StdResult};
 
 use ruau::vm::{
-    HostType, HostTypeBuilder, MarshaledPair, RuntimeError, Scope, ScopedValue, ScriptErrorField,
-    ValueSnapshot,
+    HostType, HostTypeBuilder, MarshaledPair, RuntimeError, Scope, ScopedValue, ValueSnapshot,
 };
 
-use super::{Canopy, Core, LuauState, NodeId, NonNull, Rc, RefCell, Result, commands, error};
+use super::{
+    Canopy, Core, LuauState, NodeId, NonNull, Rc, RefCell, Result, commands, error, errors,
+};
 
 thread_local! {
     /// Stack of canopy pointers made available to reentrant host calls.
@@ -195,12 +196,16 @@ fn arg_value_text(value: &commands::ArgValue) -> String {
     }
 }
 
-/// Build the host userdata descriptor for `CommandCall` values.
-pub(super) fn command_call_type() -> HostType {
-    HostTypeBuilder::<ScriptCommandCall>::new("CommandCall")
-        .class(&commands::declaration::Class::new("CommandCall"))
+/// Build the host userdata descriptor of class `name` for a value that
+/// compares by equality and shows and marshals as its display text.
+pub(super) fn display_type<T>(name: &'static str) -> HostType
+where
+    T: fmt::Display + PartialEq + Send + 'static,
+{
+    HostTypeBuilder::<T>::new(name)
+        .class(&commands::declaration::Class::new(name))
         .eq_by(|left, right| left == right)
-        .marshal(|call| ValueSnapshot::String(call.to_string().into_bytes()))
+        .marshal(|value| ValueSnapshot::String(value.to_string().into_bytes()))
         .tostring(ToString::to_string)
         .build()
 }
@@ -215,41 +220,17 @@ impl fmt::Display for ScriptMenu {
     }
 }
 
-/// Build the host userdata descriptor for `MenuAction` values.
-pub(super) fn menu_type() -> HostType {
-    HostTypeBuilder::<ScriptMenu>::new("MenuAction")
-        .class(&commands::declaration::Class::new("MenuAction"))
-        .eq_by(|left, right| left == right)
-        .marshal(|menu| ValueSnapshot::String(menu.to_string().into_bytes()))
-        .tostring(ToString::to_string)
-        .build()
-}
-
-/// Convert a script value into a menu, when it is one.
-pub(super) fn menu_from_value<'s>(
-    scope: &Scope<'s>,
-    value: &ScopedValue<'s>,
-) -> Option<ScriptMenu> {
+/// Return a copy of the host value that a script value holds, when it holds
+/// a `T`.
+pub(super) fn userdata_clone<'s, T>(scope: &Scope<'s>, value: &ScopedValue<'s>) -> Option<T>
+where
+    T: Clone + Send + 'static,
+{
     match value {
-        ScopedValue::Userdata(userdata) => userdata
-            .borrow::<ScriptMenu>(scope)
-            .ok()
-            .map(|menu| menu.clone()),
+        ScopedValue::Userdata(userdata) => {
+            userdata.borrow::<T>(scope).ok().map(|held| held.clone())
+        }
         _ => None,
-    }
-}
-
-/// Convert a script value into a command call, or report the value's type.
-pub(super) fn command_call_from_value<'s>(
-    scope: &Scope<'s>,
-    value: &ScopedValue<'s>,
-) -> StdResult<Option<ScriptCommandCall>, RuntimeError> {
-    match value {
-        ScopedValue::Userdata(userdata) => match userdata.borrow::<ScriptCommandCall>(scope) {
-            Ok(call) => Ok(Some(call.clone())),
-            Err(_) => Ok(None),
-        },
-        _ => Ok(None),
     }
 }
 
@@ -278,14 +259,7 @@ pub(super) fn node_id_from_value<'s>(
 ) -> StdResult<NodeId, RuntimeError> {
     match value {
         ScopedValue::Userdata(userdata) => Ok(*userdata.borrow::<NodeId>(scope)?),
-        other => Err(RuntimeError::structured(
-            format!("expected NodeId, got {}", other.type_name()),
-            [
-                ScriptErrorField::new("kind", "type_mismatch"),
-                ScriptErrorField::new("expected", "NodeId"),
-                ScriptErrorField::new("got", other.type_name()),
-            ],
-        )),
+        other => Err(errors::type_mismatch("NodeId", other.type_name())),
     }
 }
 

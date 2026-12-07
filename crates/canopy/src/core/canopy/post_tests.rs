@@ -11,7 +11,7 @@ use std::{
 
 use super::*;
 use crate::{
-    Context, NodeName, ViewContext,
+    Context, Delivery, NodeName, ViewContext, WidgetStamp,
     commands::{self, CommandCall, CommandTarget},
     core::{context::ContextExt, world::MAX_POSTED_CALLS},
     derive_commands,
@@ -19,7 +19,7 @@ use crate::{
     geom::Size,
     input::{Event, InputSpec, key, mouse},
     layout::Layout,
-    runtime::NoticeSource,
+    runtime::{NoticeLevel, NoticePost, NoticeSource},
     widget::{EventOutcome, Widget},
 };
 
@@ -34,6 +34,16 @@ enum Act {
     DispatchIgnoring(CommandCall),
     /// Queue removal of a node after dispatch.
     RemoveAfter(NodeId),
+    /// Post an info notice.
+    Notify(&'static str),
+    /// Call the notifier itself through `with_widget_mut_or_post`. The call
+    /// counts its runs in `ran`, and fails if `fail` is set.
+    CallSelf {
+        /// The runs of the call.
+        ran: Rc<Cell<usize>>,
+        /// Whether the call fails.
+        fail: bool,
+    },
     /// Fail the trigger.
     Fail,
 }
@@ -50,7 +60,20 @@ fn run(acts: &[Act], ctx: &mut dyn Context) -> Result<()> {
                 let _ignored = ctx.dispatch(call);
             }
             Act::RemoveAfter(node) => ctx.remove_after_dispatch(*node)?,
-            Act::Fail => return Err(Error::App("trigger failed".into())),
+            Act::Notify(message) => ctx.notify(NoticePost::info(*message))?,
+            Act::CallSelf { ran, fail } => {
+                let (ran, fail) = (Rc::clone(ran), *fail);
+                let stamp = ctx.widget_stamp(ctx.node_id())?;
+                ctx.with_widget_mut_or_post(stamp, move |notifier: &mut Notifier, _| {
+                    notifier.touched = true;
+                    ran.set(ran.get() + 1);
+                    if fail {
+                        return Err(Error::app("widget call failed"));
+                    }
+                    Ok(())
+                })?;
+            }
+            Act::Fail => return Err(Error::app("trigger failed")),
         }
     }
     Ok(())
@@ -165,24 +188,21 @@ impl Host {
     /// Mark the notifier at `node` as touched.
     #[command]
     fn touch(&self, ctx: &mut dyn Context, node: NodeId) -> Result<()> {
-        ctx.with_widget_mut(node, |notifier: &mut Notifier, _| {
-            notifier.touched = true;
-            Ok(())
-        })
+        ctx.update(node, |notifier: &mut Notifier| notifier.touched = true)
     }
 
     /// Fail with an application error.
     #[command]
     fn fail(&mut self) -> Result<()> {
         self.log.push("fail".into());
-        Err(Error::App("host failed".into()))
+        Err(Error::app("host failed"))
     }
 
     /// Post `note(tag)`, then fail.
     #[command]
     fn post_then_fail(&self, ctx: &mut dyn Context, tag: String) -> Result<()> {
         ctx.post(&Self::call_note(tag))?;
-        Err(Error::App("nested failure".into()))
+        Err(Error::app("nested failure"))
     }
 
     /// Post `note(kept)`, then dispatch `post_then_fail(dropped)` and ignore
@@ -201,7 +221,7 @@ impl Host {
         self.log.push("catcher".into());
         let _ignored = ctx.edit_structure(&mut |ctx| {
             ctx.post(&Self::call_note("dropped".to_owned()))?;
-            Err(Error::App("edit failed".into()))
+            Err(Error::app("edit failed"))
         });
         ctx.post(&Self::call_note("kept".to_owned()))
     }
@@ -353,10 +373,22 @@ impl Site {
 
     /// Return the newest notice's source, node, and message.
     fn notice(&self) -> Option<(NoticeSource, Option<NodeId>, String)> {
+        self.canopy.notices().last().map(|notice| {
+            let failure = notice
+                .failure
+                .expect("the newest notice is a caught failure");
+            (failure.source, failure.node, notice.message.clone())
+        })
+    }
+
+    /// Return the messages of the info notices in the log, oldest first.
+    fn infos(&self) -> Vec<String> {
         self.canopy
             .notices()
-            .last()
-            .map(|notice| (notice.source, notice.node, notice.message.clone()))
+            .iter()
+            .filter(|notice| notice.level == NoticeLevel::Info)
+            .map(|notice| notice.message.clone())
+            .collect()
     }
 
     /// Lay the site out on a small screen, so mouse events can land.
@@ -378,9 +410,9 @@ impl Site {
 
     /// Run `f` inside a dispatch boundary on the core, and finish it.
     fn boundary(&mut self, f: impl FnOnce(&mut Core) -> Result<()>) -> Result<()> {
-        let checkpoint = self.canopy.core.begin_dispatch();
-        let result = f(&mut self.canopy.core);
-        let completion = self.canopy.core.finish_dispatch(checkpoint, result.is_ok());
+        let mut scope = self.canopy.core.enter_dispatch();
+        let result = f(&mut scope);
+        let completion = scope.finish(result.is_ok());
         result.and(completion)
     }
 }
@@ -612,6 +644,38 @@ fn a_failing_posted_command_stops_the_drain_and_drops_the_tail() -> Result<()> {
 }
 
 #[test]
+fn a_failed_command_drops_the_notices_it_queued() -> Result<()> {
+    let mut site = Site::new(vec![Act::Notify("done"), Act::Fail])?;
+    site.canopy.key(None, 'x')?;
+    assert!(site.infos().is_empty(), "the outcome never happened");
+    let (_, _, message) = site.notice().expect("the failure is a notice");
+    assert!(message.contains("trigger failed"), "{message}");
+
+    site.set_acts(site.notifier, |n| n.acts = vec![Act::Notify("done")]);
+    site.canopy.key(None, 'x')?;
+    assert_eq!(site.infos(), ["done"]);
+    Ok(())
+}
+
+#[test]
+fn the_drain_keeps_an_applied_notice_and_drops_the_tail() -> Result<()> {
+    let mut site = Site::new(vec![
+        Act::Notify("before"),
+        Act::Post(Host::call_fail()),
+        Act::Notify("after"),
+    ])?;
+    site.canopy.key(None, 'x')?;
+    assert_eq!(
+        site.infos(),
+        ["before"],
+        "the queue applied the first notice before the post failed, and \
+         dropped the notice behind it"
+    );
+    assert!(site.notice().is_some(), "the failed post is a notice");
+    Ok(())
+}
+
+#[test]
 fn admission_resolves_the_target_and_checks_the_call_at_once() -> Result<()> {
     let mut site = Site::new(Vec::new())?;
     let (notifier, sibling) = (site.notifier, site.sibling);
@@ -734,11 +798,11 @@ fn a_call_keeps_the_event_it_was_posted_in() -> Result<()> {
 
     // A call posted without an event sees none, even when an event is in
     // scope as it runs.
-    let checkpoint = site.canopy.core.begin_dispatch();
-    site.canopy.core.post(host, &Host::call_key_seen())?;
+    let mut scope = site.canopy.core.enter_dispatch();
+    scope.post(host, &Host::call_key_seen())?;
     let ambient = Event::Key('z'.into());
-    let depth = site.canopy.core.push_event_scope(&ambient);
-    site.canopy.core.finish_dispatch(checkpoint, true)?;
+    let depth = scope.push_event_scope(&ambient);
+    scope.finish(true)?;
     assert_eq!(site.log().last().map(String::as_str), Some("no event"));
     assert!(
         is_key(site.canopy.core.current_event(), 'z'),
@@ -746,11 +810,11 @@ fn a_call_keeps_the_event_it_was_posted_in() -> Result<()> {
     );
 
     // A failed delivery restores the scope too.
-    let checkpoint = site.canopy.core.begin_dispatch();
-    let inner = site.canopy.core.push_event_scope(&Event::Key('q'.into()));
-    site.canopy.core.post(host, &Host::call_fail())?;
-    site.canopy.core.pop_event_scope(inner);
-    assert!(site.canopy.core.finish_dispatch(checkpoint, true).is_err());
+    let mut scope = site.canopy.core.enter_dispatch();
+    let inner = scope.push_event_scope(&Event::Key('q'.into()));
+    scope.post(host, &Host::call_fail())?;
+    scope.pop_event_scope(inner);
+    assert!(scope.finish(true).is_err());
     assert!(is_key(site.canopy.core.current_event(), 'z'));
     site.canopy.core.pop_event_scope(depth);
     Ok(())
@@ -944,7 +1008,7 @@ type Hooks = Rc<RefCell<Vec<(&'static str, bool)>>>;
 struct Lifecycle {
     /// Whether the mount's posted call ran.
     delivered: Rc<Cell<bool>>,
-    /// One entry per hook: whether it could post.
+    /// One entry per hook: whether it could post a call or a notice.
     hooks: Hooks,
     /// The call a hook tries to post.
     call: CommandCall,
@@ -965,13 +1029,14 @@ impl Widget for Lifecycle {
     }
 
     fn pre_remove(&mut self, ctx: &mut dyn Context) -> Result<()> {
-        let posted = ctx.post(&self.call).is_ok();
+        let posted =
+            ctx.post(&self.call).is_ok() | ctx.notify(NoticePost::info("removing")).is_ok();
         self.hooks.borrow_mut().push(("pre_remove", posted));
         Ok(())
     }
 
     fn on_unmount(&mut self, ctx: &mut dyn Context) {
-        let posted = ctx.post(&self.call).is_ok();
+        let posted = ctx.post(&self.call).is_ok() | ctx.notify(NoticePost::info("removed")).is_ok();
         self.hooks.borrow_mut().push(("on_unmount", posted));
     }
 
@@ -1079,7 +1144,7 @@ fn a_mount_in_the_sweep_delivers_before_the_sweep_goes_on() -> Result<()> {
     site.canopy.core.attach(site.host, node)?;
     delivered.set(false);
     // The sweep mounts what an attach has not, such as the first root.
-    site.canopy.core.nodes[node].mounted = false;
+    site.canopy.core.nodes[node].mark_unmounted();
     site.lay_out()?;
     assert!(delivered.get(), "the sweep's mount delivered its post");
 
@@ -1091,8 +1156,7 @@ fn a_mount_in_the_sweep_delivers_before_the_sweep_goes_on() -> Result<()> {
         n.on_mount = vec![Act::Post(Host::call_remove(notifier))];
         n.on_poll = vec![Act::Post(note("polled"))];
     });
-    site.canopy.core.nodes[notifier].mounted = false;
-    site.canopy.core.nodes[notifier].initialized = false;
+    site.canopy.core.nodes[notifier].mark_unmounted();
     site.lay_out()?;
     assert!(
         !site.exists(notifier),
@@ -1109,8 +1173,7 @@ fn a_mount_in_the_sweep_delivers_before_the_sweep_goes_on() -> Result<()> {
         n.on_mount = vec![Act::Post(Host::call_remove(sibling))]
     });
     for node in [notifier, sibling] {
-        site.canopy.core.nodes[node].mounted = false;
-        site.canopy.core.nodes[node].initialized = false;
+        site.canopy.core.nodes[node].mark_unmounted();
     }
     site.lay_out()?;
     assert!(site.exists(notifier));
@@ -1119,5 +1182,264 @@ fn a_mount_in_the_sweep_delivers_before_the_sweep_goes_on() -> Result<()> {
         "the sweep skipped the removed sibling"
     );
     assert!(site.notice().is_none());
+    Ok(())
+}
+
+/// Run `f` on the core with `node`'s widget out of its cell, as it is while
+/// the widget's own callback runs.
+fn inside(
+    core: &mut Core,
+    node: NodeId,
+    f: impl FnOnce(&mut dyn Context) -> Result<()>,
+) -> Result<()> {
+    core.with_widget_ctx(node, |_, ctx| f(ctx))?
+}
+
+/// Count a widget call's runs in `ran`.
+fn counting(
+    ran: &Rc<Cell<usize>>,
+) -> impl FnOnce(&mut Notifier, &mut dyn Context) -> Result<()> + use<> {
+    let ran = Rc::clone(ran);
+    move |_, _| {
+        ran.set(ran.get() + 1);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_widget_call_runs_now_or_as_the_dispatch_completes() -> Result<()> {
+    let mut site = Site::new(Vec::new())?;
+    let (notifier, sibling) = (site.notifier, site.sibling);
+    let seen: Rc<RefCell<Vec<String>>> = Rc::default();
+    let log = Rc::clone(&seen);
+    site.boundary(|core| {
+        let depth = core.push_event_scope(&Event::Key('k'.into()));
+        let result = inside(core, notifier, |ctx| {
+            let free = ctx.with_widget_mut_or_post(ctx.widget_stamp(sibling)?, {
+                let log = Rc::clone(&log);
+                move |_: &mut Notifier, _| {
+                    log.borrow_mut().push("sibling".into());
+                    Ok(())
+                }
+            })?;
+            let busy = ctx.with_widget_mut_or_post(ctx.widget_stamp(notifier)?, {
+                let log = Rc::clone(&log);
+                move |_: &mut Notifier, ctx| {
+                    let keyed = is_key(ctx.current_event(), 'k');
+                    log.borrow_mut().push(format!("self, keyed {keyed}"));
+                    Ok(())
+                }
+            })?;
+            assert_eq!((free, busy), (Delivery::Ran, Delivery::Posted));
+            assert_eq!(*log.borrow(), ["sibling"], "the busy call waits");
+            Ok(())
+        });
+        core.pop_event_scope(depth);
+        result
+    })?;
+    assert_eq!(
+        *seen.borrow(),
+        ["sibling", "self, keyed true"],
+        "the busy call ran in the event it was queued in"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_widget_call_expires_with_its_widget() -> Result<()> {
+    let mut site = Site::new(Vec::new())?;
+    let (host, notifier, sibling) = (site.host, site.notifier, site.sibling);
+    let ran = Rc::new(Cell::new(0));
+
+    // A live widget of another type is an error at admission.
+    site.boundary(|core| {
+        inside(core, notifier, |ctx| {
+            let error = ctx
+                .with_widget_mut_or_post(ctx.widget_stamp(host)?, counting(&ran))
+                .expect_err("the host is no notifier");
+            assert!(matches!(error, Error::NodeTypeMismatch { .. }), "{error}");
+            Ok(())
+        })
+    })?;
+
+    // A call queued for a widget that is replaced before the drain drops.
+    site.boundary(|core| {
+        inside(core, notifier, |ctx| {
+            let delivery =
+                ctx.with_widget_mut_or_post(ctx.widget_stamp(notifier)?, counting(&ran))?;
+            assert_eq!(delivery, Delivery::Posted);
+            Ok(())
+        })?;
+        core.replace_subtree(notifier, Notifier::default())?;
+        Ok(())
+    })?;
+    assert_eq!(ran.get(), 0, "the replaced widget's call dropped");
+
+    // A stamp of a removed node, or of a replaced widget, has expired.
+    let stamps: Vec<WidgetStamp> = site.canopy.with_context(host, |ctx| {
+        Ok(vec![
+            ctx.widget_stamp(sibling)?,
+            ctx.widget_stamp(notifier)?,
+        ])
+    })?;
+    site.canopy.core.remove_subtree(sibling)?;
+    site.canopy
+        .core
+        .replace_subtree(notifier, Notifier::default())?;
+    for stamp in stamps {
+        let delivery = site.canopy.with_context(host, |ctx| {
+            ctx.with_widget_mut_or_post(stamp, counting(&ran))
+        })?;
+        assert_eq!(delivery, Delivery::Expired);
+    }
+    assert_eq!(ran.get(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_failed_dispatch_discards_its_widget_calls() -> Result<()> {
+    let mut site = Site::new(Vec::new())?;
+    let notifier = site.notifier;
+    let ran = Rc::new(Cell::new(0));
+    let failed = site.boundary(|core| {
+        inside(core, notifier, |ctx| {
+            ctx.with_widget_mut_or_post(ctx.widget_stamp(notifier)?, counting(&ran))?;
+            Err(Error::app("dispatch failed"))
+        })
+    });
+    assert!(failed.is_err());
+    assert_eq!(ran.get(), 0, "the failed dispatch discarded the call");
+    assert_eq!(site.canopy.core.queued_completions(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_widget_call_queued_at_mount_runs_on_every_mount_path() -> Result<()> {
+    let ran = Rc::new(Cell::new(0));
+    let mounting = |fail: bool| Notifier {
+        on_mount: vec![Act::CallSelf {
+            ran: Rc::clone(&ran),
+            fail,
+        }],
+        ..Notifier::default()
+    };
+
+    // replace_root.
+    let mut site = Site::new(Vec::new())?;
+    site.canopy.replace_root(mounting(false))?;
+    assert_eq!(ran.take(), 1, "replace_root ran the mount's call");
+
+    // The render sweep.
+    let mut site = Site::new(Vec::new())?;
+    let node = site.canopy.core.create_detached(mounting(false))?;
+    site.canopy.core.attach(site.host, node)?;
+    ran.set(0);
+    site.canopy.core.nodes[node].mark_unmounted();
+    site.lay_out()?;
+    assert_eq!(ran.take(), 1, "the sweep's mount ran its call");
+
+    // A widget callback that adds a child.
+    let host = site.host;
+    site.canopy.with_context(host, |ctx| {
+        ctx.add_child(host, mounting(false))?;
+        Ok(())
+    })?;
+    assert_eq!(ran.take(), 1, "a callback's mount ran its call");
+
+    // A mount that fails discards its call.
+    let failing = Notifier {
+        on_mount: vec![
+            Act::CallSelf {
+                ran: Rc::clone(&ran),
+                fail: false,
+            },
+            Act::Fail,
+        ],
+        ..Notifier::default()
+    };
+    let added = site.canopy.with_context(host, |ctx| {
+        ctx.add_child(host, failing)?;
+        Ok(())
+    });
+    assert!(added.is_err());
+    assert_eq!(ran.take(), 0, "the failed mount discarded its call");
+    Ok(())
+}
+
+#[test]
+fn a_sealed_hook_cannot_queue_a_widget_call() -> Result<()> {
+    let mut site = Site::new(Vec::new())?;
+    let notifier = site.notifier;
+    let ran = Rc::new(Cell::new(0));
+    let refused = site.canopy.core.sealed(|core| {
+        inside(core, notifier, |ctx| {
+            ctx.with_widget_mut_or_post(ctx.widget_stamp(notifier)?, counting(&ran))
+                .map(|_| ())
+        })
+    });
+    let error = refused.expect_err("a sealed batch refuses the call");
+    assert!(error.to_string().contains("lifecycle cleanup"), "{error}");
+    assert_eq!(ran.get(), 0);
+    Ok(())
+}
+
+/// Queue a call on the widget of `stamp` that queues itself again, counting
+/// its runs in `ran`.
+fn repost(ctx: &mut dyn Context, stamp: WidgetStamp, ran: Rc<Cell<usize>>) -> Result<()> {
+    ctx.with_widget_mut_or_post(stamp, move |_: &mut Notifier, ctx| {
+        ran.set(ran.get() + 1);
+        repost(ctx, stamp, ran)
+    })?;
+    Ok(())
+}
+
+#[test]
+fn widget_calls_share_the_posted_call_limit() -> Result<()> {
+    let mut site = Site::new(Vec::new())?;
+    let (host, notifier) = (site.host, site.notifier);
+    let ran = Rc::new(Cell::new(0));
+    let error = site
+        .boundary(|core| {
+            core.post(host, &note("first"))?;
+            inside(core, notifier, |ctx| {
+                let stamp = ctx.widget_stamp(notifier)?;
+                repost(ctx, stamp, Rc::clone(&ran))
+            })
+        })
+        .expect_err("a call that queues itself stops at the limit");
+    assert!(error.to_string().contains("posting itself"), "{error}");
+    assert_eq!(site.log(), ["first"]);
+    assert_eq!(
+        ran.get(),
+        MAX_POSTED_CALLS - 1,
+        "the posted command and the widget calls share the limit"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_widget_call_is_a_notice_from_input_and_an_error_elsewhere() -> Result<()> {
+    let ran = Rc::new(Cell::new(0));
+    let failing = vec![Act::CallSelf {
+        ran: Rc::clone(&ran),
+        fail: true,
+    }];
+
+    let mut site = Site::new(failing.clone())?;
+    site.canopy.key(None, 'x')?;
+    let (source, node, message) = site.notice().expect("a key's failed call is a notice");
+    assert_eq!((source, node), (NoticeSource::Widget, Some(site.notifier)));
+    assert!(message.contains("widget call failed"), "{message}");
+    assert_eq!(ran.take(), 1);
+
+    let mut site = Site::new(failing)?;
+    let notifier = site.notifier;
+    let result = site.canopy.with_context(notifier, |ctx| {
+        ctx.dispatch(&Notifier::call_fire())?;
+        Ok(())
+    });
+    assert!(result.is_err(), "with_context returns the failure");
+    assert!(site.canopy.notices().is_empty());
+    assert_eq!(ran.take(), 1);
     Ok(())
 }

@@ -1,6 +1,8 @@
 use std::{
     any::Any,
+    cell::{Cell, RefCell},
     panic::{AssertUnwindSafe, catch_unwind},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -13,20 +15,24 @@ use futures::{StreamExt, executor::block_on};
 
 use super::*;
 use crate::{
-    Context, NodeName, ViewContext,
+    Context, ContextExt, NodeName, ViewContext,
     commands::{CommandNode, CommandSpec, CommandStatus},
-    core::{keyroute::BindingVerdict, world::test_support::assert_error_context},
+    core::{
+        context::CoreViewContext, keyroute::BindingVerdict,
+        world::test_support::assert_error_context,
+    },
     derive_commands,
     error::{Error, NodeOperationKind, Result, ScriptErrorKind},
-    geom::{PointI32, RectI32},
+    geom::{Point, PointI32, RectI32},
     input::{
-        BindingActionKind, BindingId, BindingPhase, BindingTier, Event, InputSpec, KeyExpectation,
-        ModalBindings, ModalOptions, RouteOutcome, RouteWinner, key, mouse,
+        BindingActionKind, BindingId, BindingPhase, BindingTarget, BindingTier, Event, InputSpec,
+        KeyExpectation, ModalBindings, ModalOptions, ModalToken, NavIntent, RouteOutcome,
+        RouteWinner, key, mouse,
     },
-    layout::{Edges, Layout},
+    layout::{CanvasContext, Edges, Layout},
     path::Path,
     render::{NopBackend, Render},
-    runtime::NoticeSource,
+    runtime::{NoticePost, NoticeSource},
     script::LuauFunctionId,
     style::Paint,
     testing::{
@@ -294,6 +300,7 @@ fn capture_drag_count(core: &mut Core, id: NodeId) -> usize {
     .unwrap_or(0)
 }
 
+/// Build a left-button press over `node_id`.
 fn make_mouse_event(core: &Core, node_id: NodeId) -> mouse::MouseEvent {
     let loc = core
         .nodes
@@ -345,7 +352,7 @@ fn ignored_mouse_callback_conservatively_requests_render() -> Result<()> {
 
     let mut render = TestRender::new();
     canopy.render(&mut render)?;
-    assert!(!canopy.render_if_pending(&mut render)?);
+    assert!(!canopy.core.changes.is_pending());
 
     let event = mouse::MouseEvent {
         action: mouse::Action::Moved,
@@ -354,8 +361,9 @@ fn ignored_mouse_callback_conservatively_requests_render() -> Result<()> {
         location: PointI32 { x: 1, y: 1 },
     };
     canopy.event(&Event::Mouse(event))?;
-    assert!(canopy.render_if_pending(&mut render)?);
-    assert!(!canopy.render_if_pending(&mut render)?);
+    assert!(canopy.core.changes.is_pending());
+    canopy.render(&mut render)?;
+    assert!(!canopy.core.changes.is_pending());
     Ok(())
 }
 
@@ -573,11 +581,6 @@ fn explicit_binding_phases_override_the_same_selector_and_change_route_trace() -
     })
 }
 
-/// Build a left-button press over `node`.
-fn click_on(core: &Core, node: NodeId) -> mouse::MouseEvent {
-    make_mouse_event(core, node)
-}
-
 /// Options for one mouse binding on the test tree.
 fn mouse_options(path: &str, phase: inputmap::BindingPhase) -> Result<inputmap::BindingOptions> {
     Ok(inputmap::BindingOptions {
@@ -594,7 +597,7 @@ fn mouse_options(path: &str, phase: inputmap::BindingPhase) -> Result<inputmap::
 fn a_mouse_binding_runs_in_the_phase_it_declares() -> Result<()> {
     run_ttree(|c, mut tr, tree| {
         c.render(&mut tr)?;
-        let click = inputmap::InputSpec::Mouse(click_on(&c.core, tree.a_a).into());
+        let click = inputmap::InputSpec::Mouse(make_mouse_event(&c.core, tree.a_a).into());
         for phase in [
             inputmap::BindingPhase::BeforeWidget,
             inputmap::BindingPhase::AfterWidget,
@@ -606,7 +609,7 @@ fn a_mouse_binding_runs_in_the_phase_it_declares() -> Result<()> {
                 BaLa::call_c_leaf(),
             )?;
             reset_state();
-            c.mouse(None, click_on(&c.core, tree.a_a))?;
+            c.mouse(None, make_mouse_event(&c.core, tree.a_a))?;
             let phases = c
                 .route_trace()
                 .iter()
@@ -631,7 +634,7 @@ fn a_mouse_binding_runs_in_the_phase_it_declares() -> Result<()> {
 fn one_winner_decides_each_route_node_and_phases_stay_local() -> Result<()> {
     run_ttree(|c, mut tr, tree| {
         c.render(&mut tr)?;
-        let click = inputmap::InputSpec::Mouse(click_on(&c.core, tree.a_a).into());
+        let click = inputmap::InputSpec::Mouse(make_mouse_event(&c.core, tree.a_a).into());
         // An ancestor's early binding is early only at the ancestor. The leaf's
         // widget still sees the click first, because the route reaches the leaf
         // before the ancestor exists as a route node at all.
@@ -642,7 +645,7 @@ fn one_winner_decides_each_route_node_and_phases_stay_local() -> Result<()> {
             R::call_c_root(),
         )?;
         reset_state();
-        c.mouse(None, click_on(&c.core, tree.a_a))?;
+        c.mouse(None, make_mouse_event(&c.core, tree.a_a))?;
         assert_eq!(
             get_state().path,
             ["ba_la@mouse->ignore", "ba@mouse->ignore", "r.c_root()"]
@@ -658,7 +661,7 @@ fn one_winner_decides_each_route_node_and_phases_stay_local() -> Result<()> {
             BaLa::call_c_leaf(),
         )?;
         reset_state();
-        c.mouse(None, click_on(&c.core, tree.a_a))?;
+        c.mouse(None, make_mouse_event(&c.core, tree.a_a))?;
         assert_eq!(get_state().path, ["ba_la.c_leaf()"]);
 
         // A widget that handles the click ends the route before the winning
@@ -671,7 +674,7 @@ fn one_winner_decides_each_route_node_and_phases_stay_local() -> Result<()> {
         )?;
         set_outcome::<BaLa>(&mut c.core, tree.a_a, EventOutcome::Handle);
         reset_state();
-        c.mouse(None, click_on(&c.core, tree.a_a))?;
+        c.mouse(None, make_mouse_event(&c.core, tree.a_a))?;
         assert_eq!(get_state().path, ["ba_la@mouse->handle"]);
         Ok(())
     })
@@ -814,7 +817,7 @@ fn an_early_mouse_binding_respects_modal_admission_and_wheel_fallback() -> Resul
             mouse_options("/r/bb/**/", inputmap::BindingPhase::BeforeWidget)?,
             R::call_c_root(),
         )?;
-        let mut scroll = click_on(&c.core, tree.a_a);
+        let mut scroll = make_mouse_event(&c.core, tree.a_a);
         scroll.action = mouse::Action::ScrollDown;
         scroll.button = mouse::Button::None;
         reset_state();
@@ -827,7 +830,7 @@ fn an_early_mouse_binding_respects_modal_admission_and_wheel_fallback() -> Resul
         // A framework group blocks application bindings whatever their phase.
         bind_command(
             c,
-            inputmap::InputSpec::Mouse(click_on(&c.core, tree.a_a).into()),
+            inputmap::InputSpec::Mouse(make_mouse_event(&c.core, tree.a_a).into()),
             mouse_options("/r/**/", inputmap::BindingPhase::BeforeWidget)?,
             R::call_c_root(),
         )?;
@@ -838,7 +841,7 @@ fn an_early_mouse_binding_respects_modal_admission_and_wheel_fallback() -> Resul
                 intents: &[],
             }));
         reset_state();
-        c.mouse(None, click_on(&c.core, tree.a_a))?;
+        c.mouse(None, make_mouse_event(&c.core, tree.a_a))?;
         assert!(
             !get_state().path.contains(&"r.c_root()".to_string()),
             "a framework group blocks an early application binding"
@@ -994,7 +997,7 @@ impl Faulty {
     /// Fail as an application does.
     #[command]
     fn fail(&self) -> Result<()> {
-        Err(Error::App("command failed".into()))
+        Err(Error::app("command failed"))
     }
 }
 
@@ -1016,7 +1019,7 @@ impl Widget for Faulty {
     fn on_event(&mut self, event: &Event, _ctx: &mut dyn Context) -> Result<EventOutcome> {
         match event {
             Event::Key(_) if self.fatal => Err(Error::Internal("handler broke".into())),
-            Event::Key(_) => Err(Error::App("handler failed".into())),
+            Event::Key(_) => Err(Error::app("handler failed")),
             _ => Ok(EventOutcome::Ignore),
         }
     }
@@ -1038,8 +1041,9 @@ fn a_widget_handler_failure_is_a_notice_unless_it_is_a_runtime_failure() -> Resu
         .notices()
         .last()
         .expect("the handler failure is a notice");
-    assert_eq!(notice.source, NoticeSource::Widget);
-    assert_eq!(notice.node, Some(child));
+    let failure = notice.failure.expect("a caught failure");
+    assert_eq!(failure.source, NoticeSource::Widget);
+    assert_eq!(failure.node, Some(child));
     assert_eq!(notice.message, "handler failed");
     assert_eq!(
         canopy.route_trace().last().map(|entry| entry.kind),
@@ -1109,18 +1113,23 @@ fn binding_failures_become_notices_and_still_restore_the_event_scope() -> Result
     assert_eq!(gated_runs(&mut canopy, [root, child]), [0, 1]);
     assert!(canopy.core.current_event().is_none());
     let notice = canopy.notices().last().expect("the failure is a notice");
-    assert_eq!(notice.source, NoticeSource::Binding);
-    assert_eq!(notice.node, Some(child));
-    assert_eq!(notice.kind, ScriptErrorKind::CommandExecution);
+    let failure = notice.failure.expect("a caught failure");
+    assert_eq!(failure.source, NoticeSource::Binding);
+    assert_eq!(failure.node, Some(child));
+    assert_eq!(failure.kind, ScriptErrorKind::CommandExecution);
     assert_eq!(
         canopy.route_trace().last().map(|entry| entry.kind),
         Some(RouteTraceKind::Notice),
         "the route trace records the notice"
     );
-    assert!(canopy.core.notices.shown().is_some(), "the notice is shown");
+    let now = canopy.core.clock.now();
+    assert_eq!(
+        canopy.core.notices.live_toasts(now).len(),
+        1,
+        "the notice shows as a toast"
+    );
 
-    // An opaque script callback's failure becomes a notice the same way, and
-    // the key dismisses the one shown before it.
+    // An opaque script callback's failure becomes a notice the same way.
     canopy.eval_script(
         r#"canopy.bind("s", { description = "Fail" }, function() error("script failed") end)"#,
     )?;
@@ -1137,10 +1146,135 @@ fn binding_failures_become_notices_and_still_restore_the_event_scope() -> Result
         notice.message
     );
 
-    // Input with no failure dismisses the shown notice and keeps the record.
+    // Input leaves the toasts to their time, and keeps the record.
     canopy.key(None, 'z')?;
-    assert!(canopy.core.notices.shown().is_none());
+    let now = canopy.core.clock.now();
+    assert_eq!(canopy.core.notices.live_toasts(now).len(), 2);
     assert_eq!(canopy.notices().len(), 2);
+    Ok(())
+}
+
+thread_local! {
+    /// Number of notice hook runs on this test thread.
+    static NOTICE_HOOK_RUNS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Count one notice hook run.
+fn count_notice_hook(_ctx: &mut dyn Context) -> Result<()> {
+    NOTICE_HOOK_RUNS.with(|runs| runs.set(runs.get() + 1));
+    Ok(())
+}
+
+#[test]
+fn notice_hooks_run_once_per_observed_generation() -> Result<()> {
+    NOTICE_HOOK_RUNS.with(|runs| runs.set(0));
+    let mut canopy = CanopyBuilder::new()
+        .configure(|setup| {
+            setup.register_notice_hook("count", count_notice_hook);
+            Ok(())
+        })
+        .build()?;
+    canopy.set_screen_size(Size::new(10, 2))?;
+    canopy.render(&mut NopBackend::new())?;
+    let start = NOTICE_HOOK_RUNS.with(Cell::get);
+
+    let root = canopy.root_id();
+    canopy.with_context(root, |ctx| {
+        ctx.notify(NoticePost::info("one"))?;
+        ctx.notify(NoticePost::warning("two"))?;
+        ctx.notify(NoticePost::error("three"))
+    })?;
+    assert_eq!(canopy.notices().len(), 3);
+    canopy.render(&mut NopBackend::new())?;
+    assert_eq!(
+        NOTICE_HOOK_RUNS.with(Cell::get),
+        start + 1,
+        "three changes before one synchronization run the hook once"
+    );
+    canopy.render(&mut NopBackend::new())?;
+    assert_eq!(
+        NOTICE_HOOK_RUNS.with(Cell::get),
+        start + 1,
+        "no change runs no hook"
+    );
+    Ok(())
+}
+
+thread_local! {
+    /// Runs of the failing and the counting hook on this test thread.
+    static FAILING_HOOK_RUNS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+/// Count a run, and fail.
+fn failing_notice_hook(_ctx: &mut dyn Context) -> Result<()> {
+    FAILING_HOOK_RUNS.with(|runs| runs.set((runs.get().0 + 1, runs.get().1)));
+    Err(Error::Invalid("hook failed".into()))
+}
+
+/// Count a run.
+fn later_notice_hook(_ctx: &mut dyn Context) -> Result<()> {
+    FAILING_HOOK_RUNS.with(|runs| runs.set((runs.get().0, runs.get().1 + 1)));
+    Ok(())
+}
+
+#[test]
+fn regression_a_failing_state_hook_does_not_skip_the_rest() -> Result<()> {
+    FAILING_HOOK_RUNS.with(|runs| runs.set((0, 0)));
+    let mut canopy = CanopyBuilder::new()
+        .configure(|setup| {
+            setup.register_notice_hook("a.fail", failing_notice_hook);
+            setup.register_notice_hook("b.count", later_notice_hook);
+            Ok(())
+        })
+        .build()?;
+    canopy.set_screen_size(Size::new(10, 2))?;
+    let root = canopy.root_id();
+    canopy.with_context(root, |ctx| ctx.notify(NoticePost::info("one")))?;
+    let error = canopy
+        .render(&mut NopBackend::new())
+        .expect_err("the failing hook fails the frame");
+    assert!(error.to_string().contains("hook failed"), "{error}");
+    assert_eq!(
+        FAILING_HOOK_RUNS.with(Cell::get),
+        (1, 1),
+        "the later hook runs after the failure"
+    );
+    canopy.render(&mut NopBackend::new())?;
+    assert_eq!(
+        FAILING_HOOK_RUNS.with(Cell::get),
+        (1, 1),
+        "a failure does not retry the generation"
+    );
+    canopy.with_context(root, |ctx| ctx.notify(NoticePost::info("two")))?;
+    assert!(canopy.render(&mut NopBackend::new()).is_err());
+    assert_eq!(FAILING_HOOK_RUNS.with(Cell::get), (2, 2));
+    Ok(())
+}
+
+#[test]
+fn notify_reads_its_level_and_duration_and_scripts_read_the_log() -> Result<()> {
+    let mut canopy = CanopyBuilder::new().build()?;
+    canopy.eval_script(
+        r#"
+        canopy.notify("saved")
+        canopy.notify("top of repo", { level = "warning", duration = 5 })
+        canopy.notify("top of repo", { level = "warning" })
+        local notices = canopy.notices()
+        canopy.assert(#notices == 2, "a repeat joins its entry")
+        canopy.assert(notices[1].level == "info" and notices[1].repeats == 1)
+        canopy.assert(notices[2].level == "warning" and notices[2].repeats == 2)
+        canopy.assert(notices[2].live, "the toast shows")
+        canopy.assert(notices[1].kind == nil, "a posted notice carries no failure")
+        "#,
+    )?;
+    let notices = canopy.notices();
+    assert_eq!(
+        notices[1].duration,
+        Duration::from_secs(4),
+        "the repeat's own time: a warning's default"
+    );
+    let failed = canopy.eval_script(r#"canopy.notify("x", { level = "loud" })"#);
+    assert!(failed.is_err(), "an unknown level fails");
     Ok(())
 }
 
@@ -1157,6 +1291,53 @@ fn mode_binding_target_switches_modes() -> Result<()> {
             .route_trace()
             .iter()
             .any(|entry| entry.kind == RouteTraceKind::RunBinding)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_widget_enters_and_leaves_a_mode_through_its_context() -> Result<()> {
+    let mut canopy = app();
+    canopy.eval_script(
+        r#"
+        canopy.keymap({
+            mode = "voice",
+            { key = "r", description = "Replace", action = function() canopy.enter_mode("replaced") end },
+        })
+        "#,
+    )?;
+    let ran = |canopy: &Canopy| {
+        canopy
+            .route_trace()
+            .iter()
+            .any(|entry| entry.kind == RouteTraceKind::RunBinding)
+    };
+
+    // Outside the mode, the key binds nothing.
+    canopy.key(None, 'r')?;
+    assert!(!ran(&canopy));
+
+    canopy.with_root_context(|context| context.enter_mode("voice"))?;
+    assert_eq!(canopy.mode(), "voice");
+    canopy.key(None, 'r')?;
+    assert!(ran(&canopy));
+    assert_eq!(canopy.core.input_map.active_modes(), ["replaced", "voice"]);
+
+    canopy.with_root_context(|context| {
+        context.leave_mode("replaced")?;
+        context.leave_mode("voice")?;
+        // Leaving a mode that is not active changes nothing.
+        context.leave_mode("voice")
+    })?;
+    assert_eq!(canopy.mode(), "");
+    canopy.key(None, 'r')?;
+    assert!(!ran(&canopy));
+
+    assert!(
+        canopy
+            .with_root_context(|context| context.enter_mode(""))
+            .is_err(),
+        "an empty name fails"
     );
     Ok(())
 }
@@ -1201,6 +1382,26 @@ fn a_transient_mode_takes_the_next_key_before_widgets() -> Result<()> {
     assert_eq!(canopy.mode(), "");
     assert!(!phases(&canopy).contains(&RouteTraceKind::RunBinding));
     assert!(!phases(&canopy).contains(&RouteTraceKind::Widget));
+    Ok(())
+}
+
+#[test]
+fn a_mode_entered_under_a_menu_is_active_after_the_menu_takes_its_key() -> Result<()> {
+    let mut canopy = app();
+    canopy.eval_script(
+        r#"
+        canopy.keymap({
+            mode = "prefix",
+            { key = "y", description = "Prefix y", action = function() canopy.enter_mode("after") end },
+        })
+        "#,
+    )?;
+    open_menu(&mut canopy, "prefix")?;
+    canopy.enter_mode("insert")?;
+    assert_eq!(canopy.core.input_map.active_modes(), ["prefix", "insert"]);
+    assert!(canopy.enter_mode("prefix").is_err());
+    canopy.key(None, 'y')?;
+    assert_eq!(canopy.core.input_map.active_modes(), ["after", "insert"]);
     Ok(())
 }
 
@@ -1265,6 +1466,58 @@ fn register_default_bindings_is_idempotent_for_identical_scripts() -> Result<()>
         .register_default_bindings("r", "canopy.log(\"twice\")")
         .unwrap_err();
     assert!(matches!(err, error::Error::Invalid(_)));
+    Ok(())
+}
+
+#[test]
+fn bind_rejects_an_unknown_option_field() {
+    let mut canopy = app();
+    let error = canopy
+        .eval_script(r#"canopy.bind("x", {description = "X", mdoe = "m"}, function() end)"#)
+        .expect_err("a misspelt option fails");
+    assert!(
+        error
+            .to_string()
+            .contains("binding options has an unknown field `mdoe`"),
+        "{error}"
+    );
+    assert!(
+        !canopy
+            .core
+            .input_map
+            .bindings()
+            .iter()
+            .any(|binding| binding.description == "X"),
+        "nothing is bound"
+    );
+}
+
+#[test]
+fn a_value_that_is_not_a_node_fails_as_a_type_mismatch_in_rust() {
+    let mut canopy = app();
+    let error = canopy
+        .eval_script("local forged: any = 1\ncanopy.node_info(forged)")
+        .expect_err("a number is not a node handle");
+    assert_eq!(
+        error.script_kind(),
+        ScriptErrorKind::TypeMismatch,
+        "{error}"
+    );
+}
+
+#[test]
+fn unbind_key_rejects_an_unknown_selector_field() -> Result<()> {
+    let mut canopy = app();
+    canopy.eval_script(r#"canopy.bind("x", {description = "X"}, function() end)"#)?;
+    let error = canopy
+        .eval_script(r#"canopy.unbind_key("x", {pth = "a/"})"#)
+        .expect_err("a misspelt selector fails");
+    assert!(
+        error
+            .to_string()
+            .contains("unbind selector has an unknown field `pth`"),
+        "{error}"
+    );
     Ok(())
 }
 
@@ -1564,18 +1817,23 @@ fn tshift_right() -> Result<()> {
     Ok(())
 }
 
+/// Whether `node` is on the focus path, as a widget's context reports it.
+fn on_focus_path(core: &Core, node: NodeId) -> bool {
+    CoreViewContext::new(core, core.root).is_on_focus_path(node)
+}
+
 #[test]
 fn tfoci() -> Result<()> {
     run_ttree(|c, _, tree| {
         assert_eq!(c.core.focus_path(c.core.root), Path::empty());
 
-        assert!(!c.core.is_on_focus_path(tree.root));
-        assert!(!c.core.is_on_focus_path(tree.a));
+        assert!(!on_focus_path(&c.core, tree.root));
+        assert!(!on_focus_path(&c.core, tree.a));
 
         c.core.set_focus(tree.a_a)?;
-        assert!(c.core.is_on_focus_path(tree.root));
-        assert!(c.core.is_on_focus_path(tree.a));
-        assert!(!c.core.is_on_focus_path(tree.b));
+        assert!(on_focus_path(&c.core, tree.root));
+        assert!(on_focus_path(&c.core, tree.a));
+        assert!(!on_focus_path(&c.core, tree.b));
         assert_eq!(
             c.core.focus_path(c.core.root),
             Path::new(&["r", "ba", "ba_la"])
@@ -1936,14 +2194,7 @@ fn send_key_checked_allows_a_widget_to_suppress_an_after_widget_binding() -> Res
 #[test]
 fn send_key_checked_accepts_an_unhandled_route_at_a_modal_boundary() -> Result<()> {
     let mut canopy = app();
-    let modal = focused_leaf(&mut canopy, PredictingLeaf)?;
-    canopy.core.open_modal(ModalOptions {
-        owner: canopy.root_id(),
-        modal,
-        initial_focus: modal,
-        dim_target: None,
-        bindings: ModalBindings::Application,
-    })?;
+    modal_leaf(&mut canopy, ModalBindings::Application)?;
 
     canopy.send_key_checked('u', KeyExpectation::Unhandled)?;
 
@@ -1956,17 +2207,18 @@ fn send_key_checked_accepts_an_unhandled_route_at_a_modal_boundary() -> Result<(
     Ok(())
 }
 
-/// Open a modal over a focused leaf and return the leaf.
-fn modal_leaf(canopy: &mut Canopy, bindings: ModalBindings) -> Result<NodeId> {
+/// Open a modal over a focused leaf and return the leaf and the modal's
+/// token.
+fn modal_leaf(canopy: &mut Canopy, bindings: ModalBindings) -> Result<(NodeId, ModalToken)> {
     let modal = focused_leaf(canopy, PredictingLeaf)?;
-    canopy.core.open_modal(ModalOptions {
+    let token = canopy.core.open_modal(ModalOptions {
         owner: canopy.root_id(),
         modal,
         initial_focus: modal,
         dim_target: None,
         bindings,
     })?;
-    Ok(modal)
+    Ok((modal, token))
 }
 
 /// Open `mode` as a menu that waits for one key, as a menu binding does.
@@ -2320,14 +2572,6 @@ impl Widget for IntentLeaf {
     }
 }
 
-/// Mount one action leaf and give it the keyboard.
-fn mount_action_leaf(canopy: &mut Canopy, leaf: IntentLeaf) -> Result<NodeId> {
-    let node = canopy.core.create_detached(leaf)?;
-    canopy.core.attach(canopy.core.root, node)?;
-    canopy.core.set_focus(node)?;
-    Ok(node)
-}
-
 #[test]
 fn the_rendered_api_narrows_the_action_arm_to_registered_names() -> Result<()> {
     let bare = app();
@@ -2374,7 +2618,7 @@ fn the_rendered_api_narrows_the_action_arm_to_registered_names() -> Result<()> {
 fn an_intent_dispatches_to_its_accepting_consumer() -> Result<()> {
     let mut canopy = clear_intent_app();
     let calls = Arc::new(AtomicUsize::new(0));
-    let leaf = mount_action_leaf(
+    let leaf = focused_leaf(
         &mut canopy,
         IntentLeaf {
             intent: "test.clear",
@@ -2421,7 +2665,7 @@ fn an_intent_dispatches_to_its_accepting_consumer() -> Result<()> {
 fn a_dormant_action_does_not_shadow_the_next_candidate() -> Result<()> {
     let mut canopy = clear_intent_app();
     let raw = Arc::new(AtomicUsize::new(0));
-    let leaf = mount_action_leaf(
+    let leaf = focused_leaf(
         &mut canopy,
         IntentLeaf {
             intent: "test.clear",
@@ -2458,10 +2702,112 @@ fn a_dormant_action_does_not_shadow_the_next_candidate() -> Result<()> {
     Ok(())
 }
 
+/// Focus nodes of the route test, filled once the tree is built.
+#[derive(Default)]
+struct RouteNodes {
+    /// The node the key starts at.
+    start: Cell<Option<NodeId>>,
+    /// The node the start moves the focus to.
+    moved: Cell<Option<NodeId>>,
+}
+
+/// A leaf that moves the focus to its sibling and declines the key.
+struct FocusMover(Rc<RouteNodes>);
+
+impl Widget for FocusMover {
+    fn accept_focus(&self, _context: &dyn ViewContext) -> bool {
+        true
+    }
+
+    fn on_event(&mut self, event: &Event, context: &mut dyn Context) -> Result<EventOutcome> {
+        if matches!(event, Event::Key(_))
+            && let Some(moved) = self.0.moved.get()
+        {
+            context.set_focus(moved)?;
+        }
+        Ok(EventOutcome::Ignore)
+    }
+}
+
+/// A scrollable parent that accepts the down intent only for a route that
+/// starts at its first child.
+struct RouteParent {
+    nodes: Rc<RouteNodes>,
+    calls: Rc<Cell<usize>>,
+}
+
+impl Widget for RouteParent {
+    fn layout(&self) -> Layout {
+        Layout::fill()
+    }
+
+    fn canvas(&self, view: Size, _context: &CanvasContext) -> Size {
+        Size::new(view.w, 100)
+    }
+
+    fn accepts_intent(&self, intent: &str, context: &dyn ViewContext) -> bool {
+        intent == NavIntent::Down.name() && context.focused_node() == self.nodes.start.get()
+    }
+
+    fn on_intent(&mut self, _intent: &str, _context: &mut dyn Context) -> Result<EventOutcome> {
+        self.calls.set(self.calls.get() + 1);
+        Ok(EventOutcome::Handle)
+    }
+}
+
+#[test]
+fn an_intent_dispatches_for_the_route_focus_after_a_widget_moves_focus() -> Result<()> {
+    let mut canopy = app();
+    let nodes = Rc::new(RouteNodes::default());
+    let calls = Rc::new(Cell::new(0));
+    let parent = canopy.core.add_child_to_boxed(
+        canopy.core.root,
+        Box::new(RouteParent {
+            nodes: Rc::clone(&nodes),
+            calls: Rc::clone(&calls),
+        }),
+    )?;
+    canopy.core.set_layout_of(parent, Layout::fill())?;
+    let mut leaves = Vec::new();
+    for _ in 0..2 {
+        let leaf = canopy
+            .core
+            .add_child_to_boxed(parent, Box::new(FocusMover(Rc::clone(&nodes))))?;
+        canopy
+            .core
+            .set_layout_of(leaf, Layout::column().fixed_width(10).fixed_height(1))?;
+        leaves.push(leaf);
+    }
+    nodes.start.set(Some(leaves[0]));
+    nodes.moved.set(Some(leaves[1]));
+    canopy.set_screen_size(Size::new(10, 5))?;
+    canopy.render(&mut TestRender::new())?;
+    canopy.core.set_focus(leaves[0])?;
+    canopy.eval_script(r#"canopy.bind("ctrl-x", {description = "Down"}, "canopy.nav.down")"#)?;
+
+    canopy.key(None, key::Key::parse_spec("ctrl-x")?)?;
+    assert_eq!(
+        canopy.core.focus,
+        Some(leaves[1]),
+        "the first leaf moved focus"
+    );
+    assert_eq!(
+        calls.get(),
+        1,
+        "the parent runs the intent that selection admitted for the route focus"
+    );
+    assert_eq!(
+        canopy.core.nodes[parent].scroll,
+        Point::ZERO,
+        "the navigation fallback does not run"
+    );
+    Ok(())
+}
+
 #[test]
 fn a_dormant_global_action_falls_through_to_the_default_tier() -> Result<()> {
     let mut canopy = clear_intent_app();
-    mount_action_leaf(
+    focused_leaf(
         &mut canopy,
         IntentLeaf {
             intent: "test.clear",
@@ -2497,7 +2843,7 @@ fn a_transient_mode_offers_its_action_before_the_raw_key() -> Result<()> {
     let mut canopy = clear_intent_app();
     let calls = Arc::new(AtomicUsize::new(0));
     let raw = Arc::new(AtomicUsize::new(0));
-    mount_action_leaf(
+    focused_leaf(
         &mut canopy,
         IntentLeaf {
             intent: "test.clear",
@@ -2540,7 +2886,7 @@ fn a_transient_mode_offers_its_action_before_the_raw_key() -> Result<()> {
 fn a_transient_mode_dismisses_a_dormant_action() -> Result<()> {
     let mut canopy = clear_intent_app();
     let raw = Arc::new(AtomicUsize::new(0));
-    mount_action_leaf(
+    focused_leaf(
         &mut canopy,
         IntentLeaf {
             intent: "test.clear",
@@ -2644,6 +2990,77 @@ fn a_declining_child_leaves_an_action_to_its_accepting_ancestor() -> Result<()> 
         BindingVerdict::NoConsumer,
         "the diagnostic follows the same route as dispatch"
     );
+    Ok(())
+}
+
+/// A container that asks, while it predicts a key, which key reaches the
+/// `test.clear` intent.
+struct KeyForAsker {
+    /// Each answer `key_for` gave during a prediction.
+    answers: Rc<RefCell<Vec<Option<key::Key>>>>,
+    /// Whether a `key_for` call is running. Its own discovery predicts keys
+    /// on this widget again, and those nested predictions must not ask.
+    asking: Cell<bool>,
+}
+
+impl Widget for KeyForAsker {
+    fn key_outcome(&self, _key: key::Key, context: &dyn ViewContext) -> EventOutcome {
+        if self.asking.replace(true) {
+            return EventOutcome::Ignore;
+        }
+        let target = BindingTarget::Intent(
+            inputmap::IntentName::new("test.clear").expect("the intent name is valid"),
+        );
+        let answer = context.key_for(&target);
+        self.asking.set(false);
+        self.answers.borrow_mut().push(answer);
+        EventOutcome::Ignore
+    }
+
+    fn name(&self) -> NodeName {
+        NodeName::convert("key_for_asker")
+    }
+}
+
+#[test]
+fn key_for_in_a_prediction_follows_the_predicted_focus() -> Result<()> {
+    let mut canopy = clear_intent_app();
+    let answers = Rc::new(RefCell::new(Vec::new()));
+    let asker = canopy.core.create_detached(KeyForAsker {
+        answers: Rc::clone(&answers),
+        asking: Cell::new(false),
+    })?;
+    canopy.core.attach(canopy.core.root, asker)?;
+    let leaf = |accepted| IntentLeaf {
+        intent: "test.clear",
+        accepted,
+        honest: true,
+        calls: Arc::new(AtomicUsize::new(0)),
+        raw: Arc::new(AtomicUsize::new(0)),
+    };
+    let declining = canopy.core.create_detached(leaf(false))?;
+    let accepting = canopy.core.create_detached(leaf(true))?;
+    canopy.core.attach(asker, declining)?;
+    canopy.core.attach(asker, accepting)?;
+    canopy.core.set_focus(declining)?;
+    let clear = key::Key::parse_spec("ctrl-x")?;
+    bind_intent(
+        &mut canopy,
+        clear,
+        default_options(None, "Clear", None)?,
+        inputmap::IntentName::new("test.clear")?,
+    )?;
+
+    // From the live focus, no node accepts the intent.
+    canopy.explain_key(Some(declining), 'y'.into())?;
+    assert_eq!(answers.borrow().as_slice(), &[None]);
+
+    // The prediction for the other leaf names the key that reaches the intent
+    // there, although the live focus has not moved.
+    answers.borrow_mut().clear();
+    canopy.explain_key(Some(accepting), 'y'.into())?;
+    assert_eq!(answers.borrow().as_slice(), &[Some(clear)]);
+    assert_eq!(canopy.core.focus, Some(declining));
     Ok(())
 }
 
@@ -2774,6 +3191,45 @@ impl Widget for DisabledLeaf {
     }
 }
 
+#[test]
+fn a_mode_follows_the_focus_of_its_holders() -> Result<()> {
+    let mut canopy = app();
+    let root = canopy.core.root;
+    let (a, b) = canopy.with_root_context(|context| {
+        let a: NodeId = context.add_child(root, DisabledLeaf)?.into();
+        let b: NodeId = context.add_child(root, DisabledLeaf)?.into();
+        Ok((a, b))
+    })?;
+    canopy.core.set_focus(a)?;
+    canopy.core.enter_mode("voice", a)?;
+    // Another holder enters and leaves the same mode, as a second editor
+    // does when it starts and ends its own run.
+    canopy.core.enter_mode("voice", b)?;
+    canopy.core.leave_mode("voice", b)?;
+    assert_eq!(
+        canopy.mode(),
+        "voice",
+        "another holder's leave keeps the hold"
+    );
+
+    canopy.core.set_focus(b)?;
+    assert_eq!(
+        canopy.mode(),
+        "",
+        "a holder off the focus path holds nothing"
+    );
+    canopy.core.set_focus(a)?;
+    assert_eq!(canopy.mode(), "voice", "the mode comes back with the focus");
+
+    canopy.with_root_context(|context| context.remove_subtree(a))?;
+    assert_eq!(canopy.mode(), "", "a removed holder holds nothing");
+    assert!(
+        canopy.core.input_map.menu_stack("voice").is_some(),
+        "the removed holder's hold is gone, so the name is free"
+    );
+    Ok(())
+}
+
 /// Build binding options for an action or command in the default tier.
 fn default_options(
     path: Option<&str>,
@@ -2795,7 +3251,7 @@ fn a_disabled_command_claims_the_key_after_a_dormant_action() -> Result<()> {
     let mut canopy = clear_intent_app();
     canopy.core.commands.add(DisabledLeaf::commands())?;
     let calls = Arc::new(AtomicUsize::new(0));
-    let leaf = mount_action_leaf(
+    let leaf = focused_leaf(
         &mut canopy,
         IntentLeaf {
             intent: "test.clear",
@@ -2847,7 +3303,7 @@ fn a_disabled_command_claims_the_key_before_an_accepting_intent() -> Result<()> 
     let mut canopy = clear_intent_app();
     canopy.core.commands.add(DisabledLeaf::commands())?;
     let calls = Arc::new(AtomicUsize::new(0));
-    let leaf = mount_action_leaf(
+    let leaf = focused_leaf(
         &mut canopy,
         IntentLeaf {
             intent: "test.clear",
@@ -2897,7 +3353,7 @@ fn a_disabled_command_claims_the_key_before_an_accepting_intent() -> Result<()> 
 fn an_unreadable_widget_declines_an_action() -> Result<()> {
     let mut canopy = clear_intent_app();
     let calls = Arc::new(AtomicUsize::new(0));
-    let leaf = mount_action_leaf(
+    let leaf = focused_leaf(
         &mut canopy,
         IntentLeaf {
             intent: "test.clear",
@@ -2919,8 +3375,7 @@ fn an_unreadable_widget_declines_an_action() -> Result<()> {
         .core
         .with_widget_dyn_mut(leaf, |_, core| -> Result<()> {
             assert!(
-                core.select_key_binding(leaf, &path, key, leaf, &[])
-                    .is_none(),
+                core.select_key_binding(leaf, &path, key, leaf).is_none(),
                 "a borrowed widget declines the action"
             );
             let explanation = core.explain_key(Some(leaf), key)?;
@@ -2940,7 +3395,7 @@ fn an_unreadable_widget_declines_an_action() -> Result<()> {
 fn checked_dispatch_accepts_an_action_expectation() -> Result<()> {
     let mut canopy = clear_intent_app();
     let calls = Arc::new(AtomicUsize::new(0));
-    mount_action_leaf(
+    focused_leaf(
         &mut canopy,
         IntentLeaf {
             intent: "test.clear",
@@ -2978,7 +3433,7 @@ fn checked_dispatch_accepts_an_action_expectation() -> Result<()> {
 fn an_inconsistent_action_consumer_trips_the_debug_assert() {
     let mut canopy = clear_intent_app();
     let calls = Arc::new(AtomicUsize::new(0));
-    mount_action_leaf(
+    focused_leaf(
         &mut canopy,
         IntentLeaf {
             intent: "test.clear",
@@ -3052,7 +3507,7 @@ fn the_script_api_declares_named_mode_operations_only() -> Result<()> {
 fn a_mouse_menu_cannot_bury_a_waiting_menu() -> Result<()> {
     run_ttree(|c, mut tr, tree| {
         c.render(&mut tr)?;
-        let click = click_on(&c.core, tree.a_a);
+        let click = make_mouse_event(&c.core, tree.a_a);
         let mut options = mouse_options("/r/ba/ba_la/", BindingPhase::BeforeWidget)?;
         options.tier = BindingTier::Global;
         bind(
@@ -3078,4 +3533,108 @@ fn a_mouse_menu_cannot_bury_a_waiting_menu() -> Result<()> {
         assert!(c.active_modes().is_empty(), "one key dismisses the menu");
         Ok(())
     })
+}
+
+#[test]
+fn a_modal_session_closes_through_closing_and_reconciles_to_closed() -> Result<()> {
+    use crate::{core::context::CoreContext, input::ModalSession};
+
+    let mut canopy = app();
+    let (modal, token) = modal_leaf(&mut canopy, ModalBindings::Application)?;
+    let mut session = ModalSession::Closed;
+    session.opened(token, "question");
+    // A close queued in a dispatch leaves the scope until the dispatch
+    // ends: a closing session with its scope still open waits.
+    session = ModalSession::Closing { token };
+    {
+        let ctx = CoreContext::new(&mut canopy.core, modal);
+        assert!(!session.can_open(&ctx));
+    }
+    assert_eq!(session, ModalSession::Closing { token });
+    canopy.core.close_modal_now(token)?;
+    let ctx = CoreContext::new(&mut canopy.core, modal);
+    assert!(session.can_open(&ctx));
+    assert_eq!(session, ModalSession::Closed);
+    Ok(())
+}
+
+#[test]
+fn regression_a_modal_session_waits_while_its_queued_close_drains() -> Result<()> {
+    use crate::{core::context::CoreContext, input::ModalSession};
+
+    let mut canopy = app();
+    let (modal, token) = modal_leaf(&mut canopy, ModalBindings::Application)?;
+    let mut session = ModalSession::Closed;
+    session.opened(token, "question");
+    let mut scope = canopy.core.enter_dispatch();
+    {
+        let mut ctx = CoreContext::new(&mut scope, modal);
+        assert_eq!(session.close(&mut ctx)?, Some("question"));
+        // The modal reads closed at once, but its scope stays until the
+        // dispatch ends, and a reopen now would fail.
+        assert!(!session.can_open(&ctx), "the session waits for the drain");
+        assert_eq!(session, ModalSession::Closing { token });
+    }
+    scope.finish(true)?;
+    let ctx = CoreContext::new(&mut canopy.core, modal);
+    assert!(session.can_open(&ctx));
+    Ok(())
+}
+
+#[test]
+fn regression_a_modal_session_sees_a_close_queued_by_another_route() -> Result<()> {
+    use crate::{core::context::CoreContext, input::ModalSession};
+
+    let mut canopy = app();
+    let (modal, token) = modal_leaf(&mut canopy, ModalBindings::Application)?;
+    let mut session = ModalSession::Closed;
+    session.opened(token, 1);
+    let mut scope = canopy.core.enter_dispatch();
+    {
+        let mut ctx = CoreContext::new(&mut scope, modal);
+        ctx.close_modal(token)?;
+        session.reconcile(&ctx);
+        assert_eq!(session, ModalSession::Closing { token });
+        assert!(!session.can_open(&ctx));
+    }
+    scope.finish(true)?;
+    let ctx = CoreContext::new(&mut canopy.core, modal);
+    session.reconcile(&ctx);
+    assert_eq!(session, ModalSession::Closed);
+    Ok(())
+}
+
+#[test]
+fn a_modal_session_close_returns_its_kind() -> Result<()> {
+    use crate::{core::context::CoreContext, input::ModalSession};
+
+    let mut canopy = app();
+    let (modal, token) = modal_leaf(&mut canopy, ModalBindings::Application)?;
+    let mut session = ModalSession::Closed;
+    session.opened(token, "question");
+    let mut ctx = CoreContext::new(&mut canopy.core, modal);
+    assert_eq!(session.close(&mut ctx)?, Some("question"));
+    assert_eq!(session.kind(), None);
+    assert_eq!(
+        session.close(&mut ctx)?,
+        None,
+        "a second close does nothing"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_modal_session_sees_an_outside_close() -> Result<()> {
+    use crate::{core::context::CoreContext, input::ModalSession};
+
+    let mut canopy = app();
+    let (modal, token) = modal_leaf(&mut canopy, ModalBindings::Application)?;
+    let mut session = ModalSession::Closed;
+    session.opened(token, 1);
+    canopy.core.close_modal_now(token)?;
+    let ctx = CoreContext::new(&mut canopy.core, modal);
+    session.reconcile(&ctx);
+    assert_eq!(session, ModalSession::Closed);
+    assert_eq!(session.kind(), None);
+    Ok(())
 }
